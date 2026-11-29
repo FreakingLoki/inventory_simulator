@@ -17,3 +17,5 @@ __pycache__/
 
 bump_dates.py
 patch_costs.py
+
+.coverage
