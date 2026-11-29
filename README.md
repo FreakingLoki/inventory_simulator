@@ -211,7 +211,7 @@ To run this project locally, follow these steps:
 
 3. **Install Dependencies**
    ```bash
-   pip install pandas pytest
+   pip install pandas pytest pytest-cov
    ```
 
 4. **Run the Application**
