@@ -338,3 +338,117 @@ def test_add_product_dynamic_brand(mock_input, mock_db):
     # 3. Assert the new product is linked to the newly created brand_id
     cursor.execute("SELECT product_name FROM products WHERE brand_id = ?", (new_brand_id,))
     assert cursor.fetchone()[0] == 'Monogram'
+
+
+# --- Warehouse Mapping Integration Tests ---
+
+@patch('builtins.input', side_effect=['100001'])
+def test_view_product_with_bin_assignments(mock_input, mock_db, capsys):
+    """Verify `view_product()` displays pallet multiplier and live Pick/Overstock bin assignments."""
+    cursor = mock_db.cursor()
+    cursor.execute("""
+        INSERT INTO warehouse_locations (location_id, building, floor, room, aisle, rack, level, location_type, pallet_capacity, barcode)
+        VALUES (1, 'MAIN', 'FL1', 'DRY', 'A', '1', 'L1', 'Pick', 2, 'MAIN-FL1-DRY-A-1-L1'),
+               (2, 'MAIN', 'FL1', 'DRY', 'A', '1', 'L2', 'Storage', 4, 'MAIN-FL1-DRY-A-1-L2')
+    """)
+    cursor.execute("""
+        INSERT INTO product_locations (product_id, location_id, is_primary_pick, max_unit_capacity)
+        VALUES (100001, 1, 1, 40),
+               (100001, 2, 0, 80)
+    """)
+    mock_db.commit()
+
+    inventory.view_product()
+    output = capsys.readouterr().out
+
+    assert "Pallet Qty  : 20 Squares / pallet" in output
+    assert "Pick Bin    : MAIN-FL1-DRY-A-1-L1 (Max: 40)" in output
+    assert "Overstock   : MAIN-FL1-DRY-A-1-L2 (Max: 80)" in output
+
+
+@patch('builtins.input', side_effect=['100001', '', '', '', '30'])
+def test_update_product_syncs_bin_capacity(mock_input, mock_db):
+    """Verify updating `units_per_pallet` recalculates `product_locations.max_unit_capacity`."""
+    cursor = mock_db.cursor()
+    cursor.execute("""
+        INSERT INTO warehouse_locations (location_id, building, floor, room, aisle, rack, level, location_type, pallet_capacity, barcode)
+        VALUES (1, 'MAIN', 'FL1', 'DRY', 'A', '1', 'L1', 'Pick', 2, 'MAIN-FL1-DRY-A-1-L1')
+    """)
+    cursor.execute("""
+        INSERT INTO product_locations (product_id, location_id, is_primary_pick, max_unit_capacity)
+        VALUES (100001, 1, 1, 40)
+    """)
+    mock_db.commit()
+
+    # Change units_per_pallet from 20 -> 30; 30 * 2 pallets = 60 max units
+    inventory.update_product()
+
+    cursor.execute("SELECT max_unit_capacity FROM product_locations WHERE product_id = 100001 AND location_id = 1")
+    assert cursor.fetchone()[0] == 60
+
+
+@patch('builtins.input', side_effect=['100001'])
+def test_delete_product_cascades_bin_assignments(mock_input, mock_db):
+    """Verify `delete_product()` cascades cleanup to `product_locations` when deleting an unsold SKU."""
+    cursor = mock_db.cursor()
+    cursor.execute("""
+        INSERT INTO warehouse_locations (location_id, building, floor, room, aisle, rack, level, location_type, pallet_capacity, barcode)
+        VALUES (1, 'MAIN', 'FL1', 'DRY', 'A', '1', 'L1', 'Pick', 2, 'MAIN-FL1-DRY-A-1-L1')
+    """)
+    cursor.execute("""
+        INSERT INTO product_locations (product_id, location_id, is_primary_pick, max_unit_capacity)
+        VALUES (100001, 1, 1, 40)
+    """)
+    mock_db.commit()
+
+    inventory.delete_product()
+
+    cursor.execute("SELECT COUNT(*) FROM products WHERE product_id = 100001")
+    assert cursor.fetchone()[0] == 0
+    cursor.execute("SELECT COUNT(*) FROM product_locations WHERE product_id = 100001")
+    assert cursor.fetchone()[0] == 0
+
+
+@patch('builtins.input', side_effect=[
+    'Vertex Premium',      # 1. Brand search
+    'Siding',              # 2. Category search
+    'Hero',                # 3. Sub-Category search
+    'Cedar Shake Siding',  # 4. Product Name
+    'Weathered Grey',      # 5. Sub-Type
+    'Square',              # 6. Unit of Measure
+    '320.00',              # 7. Unit Price
+    '190.00',              # 8. Base Cost
+    '40',                  # 9. Initial Qty on Hand
+    '0',                   # 10. Incoming Qty
+    '10',                  # 11. Units Per Pallet
+    '',                    # 12. Expected Restock Date
+    'y',                   # 13. Assign to bin immediately
+    'MAIN-FL1-DRY-B-2-L1', # 14. Destination Barcode
+    'y'                    # 15. Mark as Primary Pick
+])
+def test_add_product_with_immediate_bin_assignment(mock_input, mock_db):
+    """Verify `add_product()` can hand off directly to `warehouse.assign_product_to_bin()`."""
+    cursor = mock_db.cursor()
+    cursor.execute("""
+        INSERT INTO warehouse_locations (location_id, building, floor, room, aisle, rack, level, location_type, pallet_capacity, barcode)
+        VALUES (10, 'MAIN', 'FL1', 'DRY', 'B', '2', 'L1', 'Pick', 3, 'MAIN-FL1-DRY-B-2-L1')
+    """)
+    mock_db.commit()
+
+    inventory.add_product()
+
+    cursor.execute("SELECT product_id FROM products WHERE product_name = 'Cedar Shake Siding'")
+    new_id = cursor.fetchone()[0]
+
+    cursor.execute("""
+        SELECT location_id, is_primary_pick, max_unit_capacity
+        FROM product_locations
+        WHERE product_id = ?
+    """, (new_id,))
+    mapping = cursor.fetchone()
+
+    assert mapping is not None
+    assert mapping[0] == 10
+    assert mapping[1] == 1
+    assert mapping[2] == 30  # 10 units/pallet * 3 pallets
+
