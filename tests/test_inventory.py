@@ -101,21 +101,22 @@ def test_view_product(mock_input, mock_db, capsys):
     assert "Total Sold  : 0 Squares (Lifetime)" in output
 
 
-@patch('builtins.input', side_effect=['100001', 'Premium Vinyl Siding', 'Midnight Blue', 'Box'])
+@patch('builtins.input', side_effect=['100001', 'Premium Vinyl Siding', 'Midnight Blue', 'Box', '25'])
 def test_update_product(mock_input, mock_db):
-    """Verify `update_product()` persists modified product name, sub-type, and unit."""
+    """Verify `update_product()` persists modified product name, sub-type, unit, and units_per_pallet."""
     # 1. Execute update_product() with mocked prompts
     inventory.update_product()
 
     # 2. Query updated catalog row
     cursor = mock_db.cursor()
-    cursor.execute("SELECT product_name, sub_type, unit FROM products WHERE product_id = 100001")
-    name, sub_type, unit = cursor.fetchone()
+    cursor.execute("SELECT product_name, sub_type, unit, units_per_pallet FROM products WHERE product_id = 100001")
+    name, sub_type, unit, units_per_pallet = cursor.fetchone()
 
     # 3. Assert changes were saved
     assert name == 'Premium Vinyl Siding'
     assert sub_type == 'Midnight Blue'
     assert unit == 'Box'
+    assert units_per_pallet == 25
 
 
 @patch('builtins.input', side_effect=['100001'])
@@ -268,7 +269,8 @@ def test_add_sub_category_existing(mock_input, mock_db, capsys):
     '275.00',          # 7. Unit Price
     '50',              # 8. Initial Qty on Hand
     '20',              # 9. Incoming Qty
-    '2030-05-15'       # 10. Expected Restock Date
+    '15',              # 10. Units Per Pallet
+    '2030-05-15'       # 11. Expected Restock Date
 ])
 def test_add_product_existing_hierarchy(mock_input, mock_db):
     """Verify `add_product()` inserts both catalog and logistics rows for an existing hierarchy."""
@@ -278,7 +280,7 @@ def test_add_product_existing_hierarchy(mock_input, mock_db):
     # 2. Query the products catalog for the newly added item
     cursor = mock_db.cursor()
     cursor.execute(
-        "SELECT product_id, product_name, sub_type, unit_price FROM products WHERE product_name = 'Single-7 Siding'")
+        "SELECT product_id, product_name, sub_type, unit_price, units_per_pallet FROM products WHERE product_name = 'Single-7 Siding'")
     product = cursor.fetchone()
 
     # 3. Assert static catalog details saved correctly
@@ -287,6 +289,7 @@ def test_add_product_existing_hierarchy(mock_input, mock_db):
     assert product[1] == 'Single-7 Siding'
     assert product[2] == 'Matte Black'
     assert product[3] == 275.0
+    assert product[4] == 15
 
     # 4. Query and assert the detached inventory_status logistics row
     cursor.execute(
@@ -311,7 +314,8 @@ def test_add_product_existing_hierarchy(mock_input, mock_db):
     '300.00',       # 8. Unit Price
     '100',          # 9. Initial Qty on Hand
     '0',            # 10. Incoming Qty
-    ''              # 11. Expected Restock Date (blank -> None)
+    '24',           # 11. Units Per Pallet
+    ''              # 12. Expected Restock Date (blank -> None)
 ])
 def test_add_product_dynamic_brand(mock_input, mock_db):
     """Verify `add_product()` dynamically creates a missing brand and links the new product to it."""

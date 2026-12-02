@@ -46,7 +46,8 @@ CREATE TABLE products (
     unit TEXT,                       -- Sellable unit of measure (Square, Bundle, Sheet, Bag, PC)
     unit_price REAL,
     base_cost REAL DEFAULT 0.0,      -- Wholesale material cost before freight
-    avg_freight_cost REAL DEFAULT 0.0 -- Moving-average inbound freight cost per unit
+    avg_freight_cost REAL DEFAULT 0.0, -- Moving-average inbound freight cost per unit
+    units_per_pallet INTEGER DEFAULT 0 -- Units fitting on a single pallet (used for bin capacity math)
 );
 
 -- -----------------------------------------------------------------------------

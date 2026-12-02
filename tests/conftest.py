@@ -70,7 +70,8 @@ def mock_db():
             unit TEXT, 
             unit_price REAL,
             base_cost REAL DEFAULT 0.0,
-            avg_freight_cost REAL DEFAULT 0.0
+            avg_freight_cost REAL DEFAULT 0.0,
+            units_per_pallet INTEGER DEFAULT 0
         );
         
         CREATE TABLE inventory_status (
@@ -138,8 +139,8 @@ def mock_db():
         INSERT INTO categories (category_id, category_name) VALUES (1, 'Siding');
         INSERT INTO sub_categories (sub_category_id, category_id, sub_category_name) VALUES (1, 1, 'Hero');
 
-        INSERT INTO products (product_id, brand_id, sub_category_id, product_name, sub_type, unit, unit_price, base_cost, avg_freight_cost) 
-        VALUES (100001, 1, 1, 'Double-4 Siding', 'Snow White', 'Square', 252.0, 150.0, 15.0);
+        INSERT INTO products (product_id, brand_id, sub_category_id, product_name, sub_type, unit, unit_price, base_cost, avg_freight_cost, units_per_pallet) 
+        VALUES (100001, 1, 1, 'Double-4 Siding', 'Snow White', 'Square', 252.0, 150.0, 15.0, 20);
 
         INSERT INTO inventory_status (product_id, quantity_on_hand, quantity_incoming, expected_restock_date)
         VALUES (100001, 87, 62, '2030-04-28');
