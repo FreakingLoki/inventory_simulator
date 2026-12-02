@@ -67,6 +67,13 @@ CREATE TABLE order_items (
     cost_at_sale REAL DEFAULT 0.0
 );
 
+CREATE TABLE payments (
+    payment_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_number INTEGER,
+    payment_amount REAL,
+    payment_date TEXT
+);
+
 CREATE TABLE storage_locations (
     location_id INTEGER PRIMARY KEY AUTOINCREMENT,
     product_id INTEGER UNIQUE,

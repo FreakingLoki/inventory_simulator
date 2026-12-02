@@ -19,17 +19,6 @@ def initialize_local_database():
         connection = sqlite3.connect(DB_FILE)
         cursor = connection.cursor()
 
-        # Ensure the payments table exists
-        cursor.execute("""
-                    CREATE TABLE IF NOT EXISTS payments (
-                        payment_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        account_number INTEGER,
-                        payment_amount REAL,
-                        payment_date TEXT
-                    )
-                """)
-        connection.commit()
-
         # pandas rulebook initialization
         if os.path.exists('requirements.csv'):
             requirements_df = pd.read_csv('requirements.csv')
@@ -62,7 +51,7 @@ def check_setup():
             tables = [row[0] for row in cursor.fetchall()]
 
             expected_tables = ['brands', 'categories', 'sub_categories', 'products',
-                               'inventory_status', 'customers', 'orders', 'order_items']
+                               'inventory_status', 'customers', 'orders', 'order_items', 'payments', 'storage_locations']
 
             if all(table in tables for table in expected_tables):
                 print("Database: All core normalized tables found\nDatabase Integrity: Good")

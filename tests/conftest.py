@@ -87,6 +87,17 @@ def mock_db():
             payment_amount REAL,
             payment_date TEXT
         );
+        
+        CREATE TABLE storage_locations (
+            location_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            product_id INTEGER NOT NULL,
+            location_type TEXT NOT NULL, 
+            zone TEXT NOT NULL,
+            bin_number TEXT NOT NULL,
+            pallet_capacity INTEGER NOT NULL,
+            max_unit_capacity INTEGER NOT NULL,
+            FOREIGN KEY (product_id) REFERENCES products(product_id) ON DELETE CASCADE
+        );
 
         INSERT INTO brands (brand_id, brand_name) VALUES (1, 'Vertex Premium');
         INSERT INTO categories (category_id, category_name) VALUES (1, 'Siding');
