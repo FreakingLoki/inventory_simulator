@@ -267,10 +267,12 @@ def test_add_sub_category_existing(mock_input, mock_db, capsys):
     'Matte Black',     # 5. Sub-Type (Color/Style)
     'Square',          # 6. Unit of Measure
     '275.00',          # 7. Unit Price
-    '50',              # 8. Initial Qty on Hand
-    '20',              # 9. Incoming Qty
-    '15',              # 10. Units Per Pallet
-    '2030-05-15'       # 11. Expected Restock Date
+    '160.00',          # 8. Base Cost (Wholesale)
+    '50',              # 9. Initial Qty on Hand
+    '20',              # 10. Incoming Qty
+    '15',              # 11. Units Per Pallet
+    '2030-05-15',      # 12. Expected Restock Date
+    'n'                # 13. Skip immediate bin assignment
 ])
 def test_add_product_existing_hierarchy(mock_input, mock_db):
     """Verify `add_product()` inserts both catalog and logistics rows for an existing hierarchy."""
@@ -280,7 +282,7 @@ def test_add_product_existing_hierarchy(mock_input, mock_db):
     # 2. Query the products catalog for the newly added item
     cursor = mock_db.cursor()
     cursor.execute(
-        "SELECT product_id, product_name, sub_type, unit_price, units_per_pallet FROM products WHERE product_name = 'Single-7 Siding'")
+        "SELECT product_id, product_name, sub_type, unit_price, base_cost, units_per_pallet FROM products WHERE product_name = 'Single-7 Siding'")
     product = cursor.fetchone()
 
     # 3. Assert static catalog details saved correctly
@@ -289,7 +291,8 @@ def test_add_product_existing_hierarchy(mock_input, mock_db):
     assert product[1] == 'Single-7 Siding'
     assert product[2] == 'Matte Black'
     assert product[3] == 275.0
-    assert product[4] == 15
+    assert product[4] == 160.0
+    assert product[5] == 15
 
     # 4. Query and assert the detached inventory_status logistics row
     cursor.execute(
@@ -312,10 +315,12 @@ def test_add_product_existing_hierarchy(mock_input, mock_db):
     'Pacific Blue', # 6. Sub-Type
     'Square',       # 7. Unit of Measure
     '300.00',       # 8. Unit Price
-    '100',          # 9. Initial Qty on Hand
-    '0',            # 10. Incoming Qty
-    '24',           # 11. Units Per Pallet
-    ''              # 12. Expected Restock Date (blank -> None)
+    '',             # 9. Base Cost (blank -> defaults to 0.0)
+    '100',          # 10. Initial Qty on Hand
+    '0',            # 11. Incoming Qty
+    '24',           # 12. Units Per Pallet
+    '',             # 13. Expected Restock Date (blank -> None)
+    'n'             # 14. Skip immediate bin assignment
 ])
 def test_add_product_dynamic_brand(mock_input, mock_db):
     """Verify `add_product()` dynamically creates a missing brand and links the new product to it."""

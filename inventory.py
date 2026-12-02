@@ -9,6 +9,7 @@ and `inventory_status`).
 """
 
 import sqlite3
+import warehouse
 
 # Path to the primary normalized SQLite database file
 DB_FILE = 'wms_normalized.db'
@@ -304,6 +305,7 @@ def add_product():
 
         try:
             unit_price = float(input("Unit Price: $"))
+            base_cost = float(input("Base Cost (Wholesale, or Enter for 0.0): $") or 0.0)
             qty_on_hand = int(input("Initial Quantity on Hand: "))
             qty_incoming = int(input("Incoming Quantity: "))
         except ValueError:
@@ -326,9 +328,9 @@ def add_product():
         new_product_id = (max_id + 1) if max_id else 100001
 
         cursor.execute("""
-                INSERT INTO products (product_id, brand_id, sub_category_id, product_name, sub_type, unit, unit_price, units_per_pallet)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """, (new_product_id, brand_id, sub_id, product_name, sub_type, unit, unit_price, units_per_pallet))
+                INSERT INTO products (product_id, brand_id, sub_category_id, product_name, sub_type, unit, unit_price, base_cost, units_per_pallet)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (new_product_id, brand_id, sub_id, product_name, sub_type, unit, unit_price, base_cost, units_per_pallet))
 
         # Detached logistical tracking insert keeps live stock separate from static catalog data
         cursor.execute("""
@@ -343,9 +345,15 @@ def add_product():
         if connection:
             connection.rollback()
         print(f"Database Error: Transaction rolled back to prevent corruption.\n{e}")
+        return
     finally:
         if connection:
             connection.close()
+
+    # 6. Optional Putaway Handoff: allow immediate bin assignment after closing the write connection
+    assign_now = input("Would you like to assign this product to a warehouse bin now? (y/n): ").strip().lower()
+    if assign_now == 'y':
+        warehouse.assign_product_to_bin(new_product_id)
 
 
 def add_brand():
@@ -521,7 +529,7 @@ def view_product():
         cursor.execute("""
                 SELECT 
                     p.product_id, b.brand_name, c.category_name, sc.sub_category_name, 
-                    p.product_name, p.sub_type, p.unit, p.unit_price,
+                    p.product_name, p.sub_type, p.unit, p.unit_price, p.units_per_pallet,
                     i.quantity_on_hand, i.quantity_incoming, i.expected_restock_date,
                     COALESCE(SUM(oi.quantity), 0) as total_sold
                 FROM products p
@@ -540,6 +548,25 @@ def view_product():
             print(f"[!] Product ID #{prod_id} not found in the catalog.")
             return
 
+        # Query active warehouse bin assignments (Primary Pick vs. Overstock)
+        cursor.execute("""
+                SELECT wl.barcode, pl.max_unit_capacity, pl.is_primary_pick
+                FROM product_locations pl
+                JOIN warehouse_locations wl ON pl.location_id = wl.location_id
+                WHERE pl.product_id = ?
+                ORDER BY pl.is_primary_pick DESC, wl.barcode ASC
+            """, (prod_id,))
+        locations = cursor.fetchall()
+
+        pick_bins = [
+            f"{loc['barcode']} (Max: {loc['max_unit_capacity']})"
+            for loc in locations if loc['is_primary_pick']
+        ]
+        overstock_bins = [
+            f"{loc['barcode']} (Max: {loc['max_unit_capacity']})"
+            for loc in locations if not loc['is_primary_pick']
+        ]
+
         # Format and print the product profile card
         print(f"\n==========================================================")
         print(f" ITEM PROFILE: #{product['product_id']} | {product['brand_name']}")
@@ -547,6 +574,7 @@ def view_product():
         print(f" Description : {product['product_name']} ({product['sub_type']})")
         print(f" Hierarchy   : {product['category_name']} > {product['sub_category_name']}")
         print(f" Unit/Price  : {product['unit']} / ${product['unit_price']:,.2f}")
+        print(f" Pallet Qty  : {product['units_per_pallet']} {product['unit']}s / pallet")
         print(f"----------------------------------------------------------")
         print(f" INVENTORY STATUS")
         print(f"----------------------------------------------------------")
@@ -559,8 +587,8 @@ def view_product():
         print(f"----------------------------------------------------------")
         print(f" WAREHOUSE MAPPING")
         print(f"----------------------------------------------------------")
-        print(f" Pick Bin    : [Bin Assignment Pending]")
-        print(f" Overstock   : [Bin Assignment Pending]")
+        print(f" Pick Bin    : {', '.join(pick_bins) if pick_bins else '[Unassigned]'}")
+        print(f" Overstock   : {', '.join(overstock_bins) if overstock_bins else '[None]'}")
         print(f"==========================================================\n")
 
     except sqlite3.Error as e:
@@ -623,6 +651,18 @@ def update_product():
                 WHERE product_id = ?
             """, (new_name, new_sub, new_unit, new_pallet, prod_id))
 
+        # Keep mapped warehouse bin unit capacities in sync if units_per_pallet changed
+        if new_pallet != product['units_per_pallet']:
+            cursor.execute("""
+                UPDATE product_locations
+                SET max_unit_capacity = ? * (
+                    SELECT pallet_capacity
+                    FROM warehouse_locations
+                    WHERE warehouse_locations.location_id = product_locations.location_id
+                )
+                WHERE product_id = ?
+            """, (new_pallet, prod_id))
+
         connection.commit()
         print(f"\n[SUCCESS] Catalog ID #{prod_id} has been updated.")
 
@@ -656,6 +696,8 @@ def delete_product():
     try:
         connection = sqlite3.connect(DB_FILE)
         cursor = connection.cursor()
+        # Enable foreign key enforcement so ON DELETE CASCADE cleans up product_locations
+        cursor.execute("PRAGMA foreign_keys = ON;")
 
         # Verify the product exists before attempting safeguards or deletion
         cursor.execute("SELECT product_name, sub_type FROM products WHERE product_id = ?", (prod_id,))
