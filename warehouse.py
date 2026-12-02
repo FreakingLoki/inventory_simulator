@@ -171,12 +171,26 @@ def update_location():
             WHERE location_id = ?
         """, (new_type, new_zone, new_capacity, location['location_id']))
 
+        # Keep mapped product capacities in sync if the bin's pallet capacity changed
+        if new_capacity != location['pallet_capacity']:
+            cursor.execute("""
+                UPDATE product_locations
+                SET max_unit_capacity = ? * (
+                    SELECT units_per_pallet
+                    FROM products
+                    WHERE products.product_id = product_locations.product_id
+                )
+                WHERE location_id = ?
+            """, (new_capacity, location['location_id']))
+
         connection.commit()
         print(f"\n[SUCCESS] Location '{barcode}' has been updated.")
 
     except ValueError:
         print("[!] Invalid entry. Capacity must be a number.")
     except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
         print(f"Database Error:\n{e}")
     finally:
         if connection:
@@ -234,21 +248,28 @@ def delete_location():
             connection.close()
 
 
-def assign_product_to_bin():
+def assign_product_to_bin(prod_id=None):
     """
     Map a catalog product to a physical warehouse bin (Putaway workflow).
 
     Validates both the product and destination bin, dynamically calculates the
     bin's `max_unit_capacity` (`units_per_pallet * pallet_capacity`), prompts
-    whether the slot serves as the product's primary pick location, and records
-    the mapping in the `product_locations` junction table.
+    whether the slot serves as the product's primary pick location (demoting
+    any prior primary pick slot for the same product to enforce a single
+    primary pick bin per SKU), and records the mapping in `product_locations`.
+
+    Args:
+        prod_id (int | None): Optional Product Catalog ID to pre-select when
+            invoked from another workflow (e.g., `inventory.add_product()`).
+            If None, prompts the user interactively.
     """
     print("\n--- Bin Assignment (Putaway) ---")
-    try:
-        prod_id = int(input("Enter Product ID to assign: "))
-    except ValueError:
-        print("[!] Invalid entry. Product ID must be a number.")
-        return
+    if prod_id is None:
+        try:
+            prod_id = int(input("Enter Product ID to assign: "))
+        except ValueError:
+            print("[!] Invalid entry. Product ID must be a number.")
+            return
 
     connection = None
     try:
@@ -289,6 +310,14 @@ def assign_product_to_bin():
         # 4. Determine whether this bin acts as the primary pick face or overstock storage
         is_primary = input("Is this the primary pick location for this product? (y/n): ").strip().lower() == 'y'
 
+        # Enforce a single primary pick slot per product by demoting any previous primary bin
+        if is_primary:
+            cursor.execute("""
+                UPDATE product_locations
+                SET is_primary_pick = 0
+                WHERE product_id = ? AND is_primary_pick = 1
+            """, (prod_id,))
+
         # 5. Persist the putaway mapping in the junction table
         cursor.execute("""
             INSERT INTO product_locations (product_id, location_id, is_primary_pick, max_unit_capacity)
@@ -300,8 +329,66 @@ def assign_product_to_bin():
 
     except sqlite3.IntegrityError:
         # Composite primary key (product_id, location_id) prevents duplicate bin assignments
+        if connection:
+            connection.rollback()
         print(f"\n[!] Error: This product is already assigned to this specific bin.")
     except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        print(f"Database Error:\n{e}")
+    finally:
+        if connection:
+            connection.close()
+
+
+def remove_product_from_bin():
+    """
+    Unassign a catalog product from a specific physical warehouse bin.
+
+    Looks up the target bin by barcode and deletes the matching row from
+    `product_locations`, allowing warehouse staff to clear bins before
+    re-slotting products or decommissioning racks via `delete_location()`.
+    """
+    print("\n--- Remove Product from Bin ---")
+    try:
+        prod_id = int(input("Enter Product ID to remove: "))
+    except ValueError:
+        print("[!] Invalid entry. Product ID must be a number.")
+        return
+
+    barcode = input("Enter Location Barcode (e.g., MAIN-FL1-DRY-A-1-L1): ").strip().upper()
+
+    connection = None
+    try:
+        connection = sqlite3.connect(DB_FILE)
+        cursor = connection.cursor()
+
+        # Resolve the location_id from the entered barcode
+        cursor.execute("SELECT location_id FROM warehouse_locations WHERE barcode = ?", (barcode,))
+        location = cursor.fetchone()
+
+        if not location:
+            print(f"[!] Location '{barcode}' not found.")
+            return
+
+        location_id = location[0]
+
+        # Delete the specific product-bin assignment
+        cursor.execute("""
+            DELETE FROM product_locations
+            WHERE product_id = ? AND location_id = ?
+        """, (prod_id, location_id))
+
+        if cursor.rowcount == 0:
+            print(f"[!] Product ID #{prod_id} is not currently assigned to '{barcode}'.")
+            return
+
+        connection.commit()
+        print(f"\n[SUCCESS] Product ID #{prod_id} has been removed from '{barcode}'.")
+
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
         print(f"Database Error:\n{e}")
     finally:
         if connection:
@@ -313,7 +400,7 @@ def facility_management_menu():
     Display and handle the interactive Facility Management submenu.
 
     Loops until the user selects '99' to return to the Main Menu, exposing
-    warehouse bin CRUD operations and product putaway assignment.
+    warehouse bin CRUD operations and product putaway/removal tools.
     """
     while True:
         print("\n--- Facility Management ---")
@@ -322,6 +409,7 @@ def facility_management_menu():
         print("03: Update Location Specs")
         print("04: Decommission Location")
         print("05: Assign Product to Bin (Putaway)")
+        print("06: Remove Product from Bin")
         print("99: Return to Main Menu")
 
         choice = input("\nEnter Selection: ").strip()
@@ -337,6 +425,8 @@ def facility_management_menu():
                 delete_location()
             case '05':
                 assign_product_to_bin()
+            case '06':
+                remove_product_from_bin()
             case '99':
                 break
             case _:
