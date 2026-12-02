@@ -50,8 +50,8 @@ def check_setup():
             cursor.execute("SELECT name FROM sqlite_master WHERE type='table';")
             tables = [row[0] for row in cursor.fetchall()]
 
-            expected_tables = ['brands', 'categories', 'sub_categories', 'products',
-                               'inventory_status', 'customers', 'orders', 'order_items', 'payments', 'storage_locations']
+            expected_tables = ['brands', 'categories', 'sub_categories', 'products', 'inventory_status', 'customers',
+                               'orders', 'order_items', 'payments', 'warehouse_locations', 'product_locations']
 
             if all(table in tables for table in expected_tables):
                 print("Database: All core normalized tables found\nDatabase Integrity: Good")

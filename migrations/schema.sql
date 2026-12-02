@@ -74,11 +74,25 @@ CREATE TABLE payments (
     payment_date TEXT
 );
 
-CREATE TABLE storage_locations (
+CREATE TABLE warehouse_locations (
     location_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    product_id INTEGER UNIQUE,
-    zone TEXT NOT NULL,
-    bin_number TEXT NOT NULL,
-    max_capacity INTEGER NOT NULL,
-    FOREIGN KEY (product_id) REFERENCES products(product_id) ON DELETE CASCADE
+    building TEXT NOT NULL,
+    floor TEXT,
+    room TEXT,
+    aisle TEXT,
+    rack TEXT,
+    level TEXT,
+    location_type TEXT NOT NULL,
+    pallet_capacity INTEGER NOT NULL,
+    barcode TEXT UNIQUE NOT NULL
+);
+
+CREATE TABLE product_locations (
+    product_id INTEGER NOT NULL,
+    location_id INTEGER NOT NULL,
+    is_primary_pick BOOLEAN DEFAULT 0,
+    max_unit_capacity INTEGER NOT NULL,
+    FOREIGN KEY (product_id) REFERENCES products(product_id) ON DELETE CASCADE,
+    FOREIGN KEY (location_id) REFERENCES warehouse_locations(location_id) ON DELETE CASCADE,
+    PRIMARY KEY (product_id, location_id)
 );
