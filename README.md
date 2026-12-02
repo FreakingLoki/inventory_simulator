@@ -71,10 +71,23 @@ invoice, ensuring that future freight cost increases do not artificially shrink 
 
 ### Inventory Control & Product Catalog CRUD
 The application includes a comprehensive suite of inventory and catalog management tools:
-- **Product Management:** Inventory specialists can Create, Read, Update, and (soft) Delete products from the catalog
-directly via the terminal.
+- **Product Management:** Inventory specialists can Create, Read, Update, and Delete products from the catalog
+directly via the terminal (with referential safeguards blocking deletion of items with historical invoices, and
+cascading cleanup across inventory and warehouse bin mappings).
 - **Logistics:** Users can check stock levels, process incoming shipments (including partial deliveries), and perform
 physical cycle counts to manually adjust inventory discrepancies.
+
+### Warehouse Mapping & Putaway Tools
+Physical warehouse infrastructure is decoupled from the product catalog via dedicated facility mapping tables:
+- **Facility Layout CRUD:** Users can create, inspect, update, and decommission physical bin locations identified by
+unique RF-scannable barcodes (`BUILDING-FLOOR-ROOM-AISLE-RACK-LEVEL`), distinguishing active `Pick` faces from bulk
+`Storage` racks.
+- **Putaway & Capacity Tracking:** Products are mapped to bins with dynamically calculated `max_unit_capacity`
+(`units_per_pallet * pallet_capacity`), enforced single primary pick slots per SKU, and automatic capacity
+recalculation whenever either a product's pallet multiplier or a bin's pallet capacity changes.
+- **Catalog Integration & Batch Utilities:** Product lookups (`view_product()`) display live Primary Pick and Overstock
+bin assignments, new products can be slotted immediately upon creation, and `generate_warehouse.py` / `mass_putaway.py`
+provide bulk layout generation and initial slotting.
 
 ## Technical Architecture
 
@@ -83,16 +96,19 @@ Python 3.x and standard built-in `sqlite3` for pure SQL transaction handling (wi
 initializing basic operational rule sets).
 
 ### Data Model
-The project relies on a 3NF relational layout with 8 core tables:
+The project relies on a 3NF relational layout with 11 core tables:
 - **Lookup Tables (`brands`, `categories`, `sub_categories`):** Independent structures defining hierarchies so
 categories can exist without products.
 - **`products`:** The core catalog containing static descriptions (`id`, `brand_id`, `sub_category_id`, `name`,
-`sub_type`, `unit`, `unit_price`, `base_cost`, `avg_freight_cost`).
+`sub_type`, `unit`, `unit_price`, `base_cost`, `avg_freight_cost`, `units_per_pallet`).
 - **`inventory_status`:** The logistical layer tracking fluid data independently (`product_id`, `quantity_on_hand`,
 `quantity_incoming`, `expected_restock_date`).
-- **`customers`:** Client profiles and active credit/balance ledgers.
+- **`customers` & `payments`:** Client profiles, active credit/balance ledgers, and immutable payment transaction records.
 - **`orders` & `order_items`:** Transactional headers and specific line items tracking historical point-of-sale prices
 and locked-in landed costs.
+- **`warehouse_locations` & `product_locations`:** The physical facility grid (buildings, floors, rooms, aisles, racks,
+levels, pallet capacities, and unique barcodes) and the "Putaway" junction table mapping products to Primary Pick and
+Overstock bins with calculated unit capacities.
 
 The `requirements.csv` and `category_rules.csv` continue to serve as the local "rulebooks" determining how many
 accessories map to hero products and how color matching is handled per material type.
@@ -105,8 +121,9 @@ and checks the integrity of the required SQLite database tables. If any structur
 ### Automated Testing
 The application employs a comprehensive unit testing suite built with `pytest`. To protect the integrity of the live
 data, tests are configured to use an isolated, in-memory SQLite database (`sqlite3.connect(':memory:')`) initialized
-via a shared `conftest.py` fixture. This ensures the complex business logic—like push order date constraints and landed
-cost calculations—remains stable as new features are added.
+via a shared `conftest.py` fixture. This ensures complex business logic—including push order date constraints, landed
+cost calculations, catalog CRUD safeguards, and warehouse bin capacity synchronization—remains stable as new features
+are added.
 
 ## Challenges and Solutions
 
@@ -140,13 +157,14 @@ without forcing attributes that didn't make sense.
 
 ### The Separation of Concerns Update
 After adding receiving tools and inventory control tools, I started having trouble keeping track of where each function
-lived in the growing `main.py` file. To address this, I separated each function into five new modules which only contain
-functions and classes related to their concerns. 
+lived in the growing `main.py` file. To address this, I separated each function into dedicated domain modules which only
+contain functions and classes related to their concerns:
 - `database.py`: Handles initialization of the database and integrity checks.
 - `customers.py`: Handles customer lookup and credit check functions, as well as account management.
 - `inventory.py`: Handles all inventory control functions like receiving, cycle counts, and catalog CRUD operations.
 - `orders.py`: Houses order history functions and invoice lookup/management tools.
-- `quotes.py`: Contains all quote generation logic. 
+- `quotes.py`: Contains all quote generation logic.
+- `warehouse.py`: Manages physical bin location CRUD, putaway assignments, capacity synchronization, and bin removal.
 
 This modular approach significantly improves both readability and maintainability.
 
@@ -158,19 +176,13 @@ a suite of data analysis tools. I plan to build automated reporting that visuali
 variance, and historical sales trends for the simulated business.
 
 ### Advanced Inventory Control Tools
-While basic inventory manipulation is built, I still need to add a "generate purchase order" flow and a "cycle count
-book" generator that randomly selects a group of items and requests the inventory control worker to go out and
-physically count them.
+While basic inventory manipulation and physical bin capacity tracking are built, I still need to add a "generate
+purchase order" flow and a "cycle count book" generator that randomly selects a group of items and requests the
+inventory control worker to go out and physically count them.
 
-I also need to implement storage space allocation. If the company has the space to store 40 pallets of a specific
-product, users should be able to track that constraint and reallocate space from one product to another as seasonal
-demand shifts.
-
-### Warehouse Mapping Tools
-All organized warehouse operations employ structural mapping so warehouse staff can easily find products to fulfill
-orders. This update will introduce `storage_locations` to the schema. The goal is to assign a "pick slot" or "bin"
-location to an item, along with a "maximum capacity" limit for that physical space. These features will be beneficial
-to order fulfillment, receiving personnel, and purchasing personnel.
+I also plan to build seasonal space reallocation and pick-path optimization on top of the warehouse mapping layer,
+allowing staff to shift bin allocations as demand changes and generate geographically optimized pick tickets for order
+selectors.
 
 ### Order Allocation vs. Fulfillment
 A big issue I've encountered in the industry is the timing discrepancy between items being ordered and physically
