@@ -232,6 +232,11 @@ def add_product():
             print("[!] Invalid numeric entry. Aborting product creation.")
             return
 
+        try:
+            units_per_pallet = int(input("Enter units per pallet (or 0 if not applicable): ") or 0)
+        except ValueError:
+            units_per_pallet = 0
+
         restock_date = input("Expected Restock Date (YYYY-MM-DD) or press Enter to skip: ").strip()
         if not restock_date:
             restock_date = None
@@ -242,9 +247,9 @@ def add_product():
         new_product_id = (max_id + 1) if max_id else 100001
 
         cursor.execute("""
-                INSERT INTO products (product_id, brand_id, sub_category_id, product_name, sub_type, unit, unit_price)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (new_product_id, brand_id, sub_id, product_name, sub_type, unit, unit_price))
+                INSERT INTO products (product_id, brand_id, sub_category_id, product_name, sub_type, unit, unit_price, units_per_pallet)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (new_product_id, brand_id, sub_id, product_name, sub_type, unit, unit_price, units_per_pallet))
 
         # Detached logistical tracking insert
         cursor.execute("""
@@ -464,7 +469,8 @@ def update_product():
         connection.row_factory = sqlite3.Row
         cursor = connection.cursor()
 
-        cursor.execute("SELECT product_name, sub_type, unit FROM products WHERE product_id = ?", (prod_id,))
+        cursor.execute("SELECT product_name, sub_type, unit, units_per_pallet FROM products WHERE product_id = ?",
+                       (prod_id,))
         product = cursor.fetchone()
 
         if not product:
@@ -477,11 +483,21 @@ def update_product():
         new_sub = input(f"Sub-Type [{product['sub_type']}]: ").strip() or product['sub_type']
         new_unit = input(f"Unit of Measure [{product['unit']}]: ").strip() or product['unit']
 
+        new_pallet_input = input(f"Units Per Pallet [{product['units_per_pallet']}]: ").strip()
+        if new_pallet_input:
+            try:
+                new_pallet = int(new_pallet_input)
+            except ValueError:
+                print("[!] Invalid entry for pallets. Keeping previous value.")
+                new_pallet = product['units_per_pallet']
+        else:
+            new_pallet = product['units_per_pallet']
+
         cursor.execute("""
                 UPDATE products 
-                SET product_name = ?, sub_type = ?, unit = ?
+                SET product_name = ?, sub_type = ?, unit = ?, units_per_pallet = ?
                 WHERE product_id = ?
-            """, (new_name, new_sub, new_unit, prod_id))
+            """, (new_name, new_sub, new_unit, new_pallet, prod_id))
 
         connection.commit()
         print(f"\n[SUCCESS] Catalog ID #{prod_id} has been updated.")
