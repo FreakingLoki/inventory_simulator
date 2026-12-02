@@ -1,9 +1,30 @@
+"""
+Inventory Control & Product Catalog CRUD Module.
+
+Houses all warehouse logistics operations—stock lookups, receiving incoming POs
+(with partial delivery support and moving-average landed freight tracking),
+and physical cycle-count adjustments—alongside full CRUD management for the
+3NF product catalog (`products`, `brands`, `categories`, `sub_categories`,
+and `inventory_status`).
+"""
+
 import sqlite3
 
+# Path to the primary normalized SQLite database file
 DB_FILE = 'wms_normalized.db'
 
 
 def get_stock_level(product_id):
+    """
+    Retrieve the current on-hand quantity for a specific product.
+
+    Args:
+        product_id (int | str): Catalog ID of the product.
+
+    Returns:
+        int | None: Quantity on hand if the product exists, or None if not found
+                    or a database error occurs.
+    """
     connection = None
     try:
         connection = sqlite3.connect(DB_FILE)
@@ -20,6 +41,16 @@ def get_stock_level(product_id):
 
 
 def get_restock_info(product_id):
+    """
+    Retrieve incoming shipment quantity and expected restock date for a product.
+
+    Args:
+        product_id (int | str): Catalog ID of the product.
+
+    Returns:
+        tuple[int | None, str | None] | None: (quantity_incoming, expected_restock_date)
+            if found, (None, None) if not found, or None on database error.
+    """
     connection = None
     try:
         connection = sqlite3.connect(DB_FILE)
@@ -37,11 +68,23 @@ def get_restock_info(product_id):
 
 
 def display_inventory_list(only_heroes=True):
+    """
+    Print a formatted catalog table of products to the terminal.
+
+    Reconstructs normalized catalog attributes (category, brand, name, sub-type)
+    via SQL JOINs across `products`, `brands`, `categories`, and `sub_categories`.
+
+    Args:
+        only_heroes (bool): When True (default), filters output to primary 'Hero'
+                            products only; when False, displays the entire catalog.
+    """
     connection = None
     try:
         connection = sqlite3.connect(DB_FILE)
         connection.row_factory = sqlite3.Row
         cursor = connection.cursor()
+
+        # Reconstruct flat catalog view from 3NF lookup tables
         query = """
             SELECT p.product_id as id, c.category_name as category, 
                    b.brand_name as brand, p.product_name as name, p.sub_type 
@@ -55,6 +98,7 @@ def display_inventory_list(only_heroes=True):
 
         cursor.execute(query)
         rows = cursor.fetchall()
+
         print(f"\n{'ID':<7} | {'Category':<10} | {'Brand':<15} | {'Name':<30} | {'Sub-Type'}")
         print("-" * 80)
         for row in rows:
@@ -68,11 +112,24 @@ def display_inventory_list(only_heroes=True):
 
 
 def receive_po():
+    """
+    Process an incoming dock delivery (Purchase Order) for a product.
+
+    Supports both partial and full deliveries:
+    - Captures outside carrier freight charges and updates the product's
+      moving-average `avg_freight_cost` (`(current_avg + freight_per_unit) / 2`)
+      so future orders lock in accurate landed costs.
+    - For partial deliveries (`received_qty < incoming`), increments on-hand stock
+      and decrements the remaining incoming pipeline while preserving the restock date.
+    - For full deliveries (`received_qty >= incoming`), adds all received units
+      to on-hand stock, zeroes `quantity_incoming`, and clears `expected_restock_date`.
+    """
     product_id = input("\nEnter Product ID to receive: ").strip()
     connection = sqlite3.connect(DB_FILE)
     cursor = connection.cursor()
 
     try:
+        # Look up the product's currently scheduled incoming pipeline
         cursor.execute("SELECT quantity_incoming, expected_restock_date FROM inventory_status WHERE product_id = ?",
                        (product_id,))
         result = cursor.fetchone()
@@ -91,12 +148,13 @@ def receive_po():
         try:
             received_qty = int(input(f"Enter quantity received (Expected: {incoming}): "))
 
+            # Capture outside carrier freight cost to maintain moving-average landed cost
             freight_bill = float(input("Enter total outside carrier freight cost for this shipment: $") or 0)
 
             if freight_bill > 0:
                 freight_per_unit = freight_bill / received_qty
 
-                # update the moving average freight cost in the products table
+                # Update the moving-average freight cost in the products catalog
                 cursor.execute("""
                     UPDATE products
                     SET avg_freight_cost = ((avg_freight_cost + ?) / 2)
@@ -104,6 +162,7 @@ def receive_po():
                     """, (freight_per_unit, product_id))
                 connection.commit()
 
+            # Apply inventory receipt: partial delivery vs. complete fulfillment of the PO
             if received_qty > 0:
                 if received_qty < incoming:
                     cursor.execute("""
@@ -136,11 +195,19 @@ def receive_po():
 
 
 def cycle_count():
+    """
+    Perform a manual physical inventory audit (cycle count) for a single product.
+
+    Displays the system's recorded `quantity_on_hand`, prompts for the actual
+    counted quantity on the warehouse floor, and overwrites the system record
+    if a discrepancy is found.
+    """
     product_id = input("\nEnter Product ID to audit: ").strip()
     connection = sqlite3.connect(DB_FILE)
     cursor = connection.cursor()
 
     try:
+        # Retrieve current system stock level for comparison
         cursor.execute("SELECT quantity_on_hand FROM inventory_status WHERE product_id = ?", (product_id,))
         result = cursor.fetchone()
 
@@ -151,6 +218,7 @@ def cycle_count():
         current_stock = result[0]
         print(f"System shows {current_stock} units on hand.")
 
+        # Capture physical floor count and reconcile any variance
         try:
             new_stock = int(input("Enter actual physical count: "))
             if new_stock != current_stock:
@@ -168,15 +236,25 @@ def cycle_count():
     finally:
         connection.close()
 
+
 def add_product():
-    """adds a new product within an existing brand, category, and sub-category"""
+    """
+    Interactively create a new product and initialize its inventory status record.
+
+    Walks through the 3NF hierarchy (Brand -> Category -> Sub-Category),
+    dynamically diverting to `add_brand()`, `add_category()`, or
+    `add_sub_category()` if any parent lookup entity does not yet exist.
+    Collects product details (including `units_per_pallet` for warehouse
+    capacity calculations), assigns the next sequential `product_id`, and
+    atomically inserts into both `products` and `inventory_status`.
+    """
     print("\n--- Add New Product ---")
     connection = None
     try:
         connection = sqlite3.connect(DB_FILE)
         cursor = connection.cursor()
 
-        # 1. Brand Resolution
+        # 1. Brand Resolution (case-insensitive lookup; create dynamically if missing)
         brand_name = input("Enter Brand Name to search: ").strip()
         cursor.execute("SELECT brand_id FROM brands WHERE LOWER(brand_name) = LOWER(?)", (brand_name,))
         brand_res = cursor.fetchone()
@@ -189,7 +267,7 @@ def add_product():
             brand_id = add_brand()
             if not brand_id: return
 
-        # 2. Category Resolution
+        # 2. Category Resolution (case-insensitive lookup; create dynamically if missing)
         cat_name = input("\nEnter Category Name to search (e.g. Siding, Roofing): ").strip()
         cursor.execute("SELECT category_id FROM categories WHERE LOWER(category_name) = LOWER(?)", (cat_name,))
         cat_res = cursor.fetchone()
@@ -202,7 +280,7 @@ def add_product():
             cat_id = add_category()
             if not cat_id: return
 
-        # 3. Sub-Category Resolution
+        # 3. Sub-Category Resolution (scoped to the resolved parent category)
         sub_name = input("\nEnter Sub-Category Name to search (e.g. Hero, J-Channel): ").strip()
         cursor.execute("""
                 SELECT sub_category_id FROM sub_categories 
@@ -218,7 +296,7 @@ def add_product():
             sub_id = add_sub_category(cat_id)
             if not sub_id: return
 
-        # 4. Product Details Entry
+        # 4. Product Profile & Initial Logistics Entry
         print("\n--- Enter Product Details ---")
         product_name = input("Product Name (e.g. Double-4 Siding): ").strip()
         sub_type = input("Sub-Type (e.g. Snow White, R-13, Type X): ").strip()
@@ -232,6 +310,7 @@ def add_product():
             print("[!] Invalid numeric entry. Aborting product creation.")
             return
 
+        # Optional pallet multiplier used by warehouse.py to calculate bin unit capacity
         try:
             units_per_pallet = int(input("Enter units per pallet (or 0 if not applicable): ") or 0)
         except ValueError:
@@ -241,7 +320,7 @@ def add_product():
         if not restock_date:
             restock_date = None
 
-        # 5. Generate Safe Product ID and Insert
+        # 5. Generate Safe Product ID and Insert into Both Catalog & Logistics Tables
         cursor.execute("SELECT MAX(product_id) FROM products")
         max_id = cursor.fetchone()[0]
         new_product_id = (max_id + 1) if max_id else 100001
@@ -251,7 +330,7 @@ def add_product():
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """, (new_product_id, brand_id, sub_id, product_name, sub_type, unit, unit_price, units_per_pallet))
 
-        # Detached logistical tracking insert
+        # Detached logistical tracking insert keeps live stock separate from static catalog data
         cursor.execute("""
                 INSERT INTO inventory_status (product_id, quantity_on_hand, quantity_incoming, expected_restock_date)
                 VALUES (?, ?, ?, ?)
@@ -270,7 +349,16 @@ def add_product():
 
 
 def add_brand():
-    """adds a new brand with appropriate categories and sub-categories"""
+    """
+    Create a new brand record in the `brands` lookup table.
+
+    Performs a case-insensitive check to prevent duplicate brands; if the brand
+    already exists, returns its existing `brand_id` so callers (such as
+    `add_product()`) can continue seamlessly.
+
+    Returns:
+        int | None: Newly inserted or existing `brand_id`, or None on blank input/error.
+    """
     print("\n--- Add New Brand ---")
     new_brand = input("Enter the new brand name: ").strip()
 
@@ -309,7 +397,15 @@ def add_brand():
 
 
 def add_category():
-    """adds a new category to the database"""
+    """
+    Create a new top-level product category in the `categories` lookup table.
+
+    Prevents case-insensitive duplicates by returning the existing `category_id`
+    if a matching category is already present.
+
+    Returns:
+        int | None: Newly inserted or existing `category_id`, or None on blank input/error.
+    """
     print("\n--- Add New Category ---")
     new_cat = input("Enter the category name (e.g., Siding, Roofing): ").strip()
 
@@ -322,6 +418,7 @@ def add_category():
         connection = sqlite3.connect(DB_FILE)
         cursor = connection.cursor()
 
+        # Prevent duplicate category names regardless of casing
         cursor.execute("SELECT category_id, category_name FROM categories WHERE LOWER(category_name) = LOWER(?)",
                        (new_cat,))
         existing = cursor.fetchone()
@@ -346,7 +443,18 @@ def add_category():
 
 
 def add_sub_category(category_id):
-    """adds a new sub-category to the database"""
+    """
+    Create a new sub-category under a specified parent category.
+
+    Enforces uniqueness within the parent category (`category_id`), returning
+    the existing `sub_category_id` if already defined.
+
+    Args:
+        category_id (int): Foreign key ID of the parent category.
+
+    Returns:
+        int | None: Newly inserted or existing `sub_category_id`, or None on blank input/error.
+    """
     print("\n--- Add New Sub-Category ---")
     new_sub = input("Enter the sub-category name (e.g., Hero, J-Channel): ").strip()
 
@@ -388,7 +496,14 @@ def add_sub_category(category_id):
 
 
 def view_product():
-    """displays all relevant details of a product including bin location and pricing"""
+    """
+    Display a comprehensive profile card for a single product by Catalog ID.
+
+    Executes a multi-table JOIN across `products`, `brands`, `sub_categories`,
+    `categories`, `inventory_status`, and `order_items` (left-joined for lifetime
+    units sold) to display catalog hierarchy, pricing, live stock/incoming ETA,
+    sales history, and warehouse bin mapping placeholders.
+    """
     print("\n--- Product Lookup ---")
     try:
         prod_id = int(input("Enter Product Catalog ID: "))
@@ -402,7 +517,7 @@ def view_product():
         connection.row_factory = sqlite3.Row
         cursor = connection.cursor()
 
-        # Complex JOIN to reconstruct the 3NF data and calculate total sales
+        # Complex JOIN to reconstruct the 3NF data and aggregate lifetime units sold
         cursor.execute("""
                 SELECT 
                     p.product_id, b.brand_name, c.category_name, sc.sub_category_name, 
@@ -425,6 +540,7 @@ def view_product():
             print(f"[!] Product ID #{prod_id} not found in the catalog.")
             return
 
+        # Format and print the product profile card
         print(f"\n==========================================================")
         print(f" ITEM PROFILE: #{product['product_id']} | {product['brand_name']}")
         print(f"==========================================================")
@@ -455,7 +571,13 @@ def view_product():
 
 
 def update_product():
-    """updates any aspect of a product's details except for pricing"""
+    """
+    Update non-pricing metadata for an existing catalog product.
+
+    Allows editing `product_name`, `sub_type`, `unit`, and `units_per_pallet`
+    while keeping existing values whenever the user presses Enter without input.
+    Pricing is intentionally excluded to protect catalog pricing controls.
+    """
     print("\n--- Update Product Details ---")
     try:
         prod_id = int(input("Enter Product Catalog ID to update: "))
@@ -469,6 +591,7 @@ def update_product():
         connection.row_factory = sqlite3.Row
         cursor = connection.cursor()
 
+        # Load current field values to display as defaults
         cursor.execute("SELECT product_name, sub_type, unit, units_per_pallet FROM products WHERE product_id = ?",
                        (prod_id,))
         product = cursor.fetchone()
@@ -483,6 +606,7 @@ def update_product():
         new_sub = input(f"Sub-Type [{product['sub_type']}]: ").strip() or product['sub_type']
         new_unit = input(f"Unit of Measure [{product['unit']}]: ").strip() or product['unit']
 
+        # Parse optional integer update for pallet capacity multiplier
         new_pallet_input = input(f"Units Per Pallet [{product['units_per_pallet']}]: ").strip()
         if new_pallet_input:
             try:
@@ -512,8 +636,15 @@ def update_product():
 
 
 def delete_product():
-    """removes a product from availability, only possible if there is none of this product left in inventory"""
-    # currently this function can only remove products if they have never been sold due to the nature of the database schema
+    """
+    Permanently delete a product and its inventory record if it has no sales history.
+
+    Enforces a referential integrity safeguard: if the product appears on any
+    historical invoice in `order_items`, deletion is blocked so financial records
+    remain intact. Otherwise, removes matching rows from both `inventory_status`
+    and `products` inside a single transaction.
+    """
+    # Currently this function can only hard-delete products with zero sales history
     print("\n--- Delete Product ---")
     try:
         prod_id = int(input("Enter the Catalog ID of the product to delete: "))
@@ -526,7 +657,7 @@ def delete_product():
         connection = sqlite3.connect(DB_FILE)
         cursor = connection.cursor()
 
-        # Verify the product exists
+        # Verify the product exists before attempting safeguards or deletion
         cursor.execute("SELECT product_name, sub_type FROM products WHERE product_id = ?", (prod_id,))
         product = cursor.fetchone()
 
@@ -534,7 +665,7 @@ def delete_product():
             print(f"[!] Product ID #{prod_id} not found.")
             return
 
-        # SAFEGUARD: Check for historical sales data
+        # SAFEGUARD: Block deletion if any historical order lines reference this product
         cursor.execute("SELECT COUNT(*) FROM order_items WHERE product_id = ?", (prod_id,))
         sales_count = cursor.fetchone()[0]
 
@@ -545,7 +676,7 @@ def delete_product():
                 "    To remove it from the active catalog, an 'is_active' status must be added to the database schema.")
             return
 
-        # Delete from both tables to prevent orphaned inventory counts
+        # Delete from inventory_status first, then products, to prevent orphaned records
         cursor.execute("DELETE FROM inventory_status WHERE product_id = ?", (prod_id,))
         cursor.execute("DELETE FROM products WHERE product_id = ?", (prod_id,))
 
@@ -562,6 +693,12 @@ def delete_product():
 
 
 def remove_brand():
+    """
+    Remove a brand from the `brands` lookup table if no products depend on it.
+
+    Performs a case-insensitive lookup and verifies that zero rows in `products`
+    reference the brand before executing the DELETE.
+    """
     print("\n--- Remove Brand ---")
     brand_name = input("Enter the exact brand name to remove: ").strip()
 
@@ -579,7 +716,7 @@ def remove_brand():
 
         brand_id = brand[0]
 
-        # SAFEGUARD: Check for existing products
+        # SAFEGUARD: Prevent deleting brands that still own active catalog products
         cursor.execute("SELECT COUNT(*) FROM products WHERE brand_id = ?", (brand_id,))
         if cursor.fetchone()[0] > 0:
             print("[!] ERROR: Cannot delete. There are active products linked to this brand.")
@@ -597,6 +734,12 @@ def remove_brand():
 
 
 def remove_category():
+    """
+    Remove a category from the `categories` lookup table if it has no sub-categories.
+
+    Performs a case-insensitive lookup and checks `sub_categories` to ensure no
+    child hierarchy nodes would be orphaned before deleting.
+    """
     print("\n--- Remove Category ---")
     cat_name = input("Enter the exact category name to remove: ").strip()
 
@@ -614,7 +757,7 @@ def remove_category():
 
         cat_id = cat[0]
 
-        # SAFEGUARD: Check for existing sub-categories
+        # SAFEGUARD: Prevent deleting categories that still contain sub-categories
         cursor.execute("SELECT COUNT(*) FROM sub_categories WHERE category_id = ?", (cat_id,))
         if cursor.fetchone()[0] > 0:
             print("[!] ERROR: Cannot delete. There are sub-categories linked to this parent category.")
@@ -632,6 +775,12 @@ def remove_category():
 
 
 def remove_sub_category():
+    """
+    Remove a sub-category from `sub_categories` if no products depend on it.
+
+    Performs a case-insensitive lookup and checks `products` to ensure no active
+    catalog items reference the sub-category before deleting.
+    """
     print("\n--- Remove Sub-Category ---")
     sub_name = input("Enter the exact sub-category name to remove: ").strip()
 
@@ -650,7 +799,7 @@ def remove_sub_category():
 
         sub_id = sub[0]
 
-        # SAFEGUARD: Check for existing products
+        # SAFEGUARD: Prevent deleting sub-categories that still own catalog products
         cursor.execute("SELECT COUNT(*) FROM products WHERE sub_category_id = ?", (sub_id,))
         if cursor.fetchone()[0] > 0:
             print("[!] ERROR: Cannot delete. There are active products linked to this sub-category.")
@@ -668,6 +817,12 @@ def remove_sub_category():
 
 
 def inventory_management_menu():
+    """
+    Display and handle the interactive Inventory Management submenu.
+
+    Loops until the user selects '99' to return to the Main Menu, providing
+    access to product lookups, PO receiving, cycle counts, and catalog CRUD.
+    """
     while True:
         print(f"\n --- Inventory Management ---")
         print("01: View Product Details")

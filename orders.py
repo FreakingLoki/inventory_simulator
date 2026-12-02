@@ -1,13 +1,33 @@
+"""
+Order Submission, Fulfillment Feasibility & Invoice History Module.
+
+Executes the transactional lifecycle of converting quotes into finalized orders:
+validating inventory feasibility and "Push Order Dates" for backordered items,
+locking in point-of-sale prices and fully landed costs (`base_cost + avg_freight_cost`),
+deducting warehouse stock, charging customer credit ledgers, and rendering
+historical sales ledgers and invoices.
+"""
+
 import sqlite3
 import math
 from datetime import datetime
 import quotes
 import customers
 
+# Path to the primary normalized SQLite database file
 DB_FILE = 'wms_normalized.db'
 
 
 def get_next_invoice_number():
+    """
+    Determine the next sequential invoice number for a new order.
+
+    Queries the current maximum `invoice_number` in the `orders` table and
+    increments it by 1, defaulting to 1001 if no orders exist yet.
+
+    Returns:
+        int: Next available unique invoice number.
+    """
     connection = sqlite3.connect(DB_FILE)
     cursor = connection.cursor()
     cursor.execute("SELECT MAX(invoice_number) FROM orders;")
@@ -17,11 +37,32 @@ def get_next_invoice_number():
 
 
 def check_order_feasibility(quote_data):
+    """
+    Evaluate whether an order can be fulfilled immediately, delayed, or rejected.
+
+    Compares required quantities for the hero item and every accessory against
+    current on-hand stock plus incoming shipments:
+    - If any item exceeds `on_hand + incoming`, the order is rejected.
+    - If any item exceeds `on_hand` alone but is covered by `incoming`, the
+      order requires a delay and the fulfillment date is pushed to the latest
+      `restock_date` across all backordered items.
+    - Otherwise, the order is ready for immediate fulfillment today.
+
+    Args:
+        quote_data (dict): Quote payload returned by `quotes.generate_quote()`.
+
+    Returns:
+        tuple[bool, str | None, str]:
+            - is_possible (bool): True if fulfillable now or on a pushed date.
+            - order_date (str | None): ISO date ('YYYY-MM-DD') of fulfillment, or None if rejected.
+            - status_msg (str): 'READY NOW', 'DELAY REQUIRED', or a detailed 'REJECTED: ...' reason.
+    """
     latest_restock_date = datetime.now()
     requires_delay = False
     hero = quote_data['hero']
     hero_needed = quote_data['quantity']
 
+    # Evaluate hero product stock availability
     if hero_needed > hero['inventory']:
         if not hero['incoming'] or hero_needed > (hero['inventory'] + hero['incoming']):
             return False, None, f"REJECTED: '{hero['name']}' requires {hero_needed}, but warehouse only has {hero['inventory']} on hand and {hero['incoming'] or 0} incoming."
@@ -29,6 +70,7 @@ def check_order_feasibility(quote_data):
         hero_date = datetime.strptime(hero['restock_date'], '%Y-%m-%d') if hero['restock_date'] else datetime.now()
         latest_restock_date = max(latest_restock_date, hero_date)
 
+    # Evaluate each accessory's stock availability and track the latest bottleneck ETA
     if quote_data['accessories'] != "None":
         for acc in quote_data['accessories']:
             acc_needed = math.ceil(quote_data['quantity'] * acc['quantity_multiplier'])
@@ -45,17 +87,46 @@ def check_order_feasibility(quote_data):
 
 
 def submit_order(quote_data, customer, grand_total, order_date):
+    """
+    Atomically persist a finalized order, deduct stock, and bill the customer.
+
+    Within a single SQLite transaction (with foreign keys enabled):
+    1. Creates the invoice header in `orders`.
+    2. Inserts hero and accessory line items into `order_items`, permanently
+       locking in both `price_at_sale` and fully landed `cost_at_sale`
+       (`base_cost + avg_freight_cost`) for accurate historical gross profit reporting.
+    3. Deducts stock from `inventory_status` (drawing down `quantity_on_hand`
+       first, and spilling any remainder into `quantity_incoming` for pushed orders).
+    4. Adds `grand_total` to the customer's `unpaid_balance` if not a Guest order.
+
+    Rolls back the entire transaction if any database error occurs.
+
+    Args:
+        quote_data (dict): Quote payload containing hero, quantity, and accessories.
+        customer (dict | None): Customer record dict, or None for Guest checkouts.
+        grand_total (float): Total dollar value of the finalized order.
+        order_date (str): Fulfillment/invoice date in 'YYYY-MM-DD' format.
+    """
     connection = sqlite3.connect(DB_FILE)
     cursor = connection.cursor()
     cursor.execute("PRAGMA foreign_keys = ON;")
     invoice_nbr = get_next_invoice_number()
+    # Guest orders are logged under account number 0
     acct_num = customer['account_number'] if customer else 0
 
     try:
+        # 1. Insert the order header record
         cursor.execute("INSERT INTO orders (invoice_number, account_number, order_date) VALUES (?, ?, ?)",
                        (invoice_nbr, acct_num, order_date))
 
         def deduct_inventory(item_id, qty_needed):
+            """
+            Deduct required units from on-hand stock, spilling into incoming stock if needed.
+
+            Args:
+                item_id (int): Product ID to deduct.
+                qty_needed (float | int): Quantity to allocate/deduct.
+            """
             cursor.execute("SELECT quantity_on_hand, quantity_incoming FROM inventory_status WHERE product_id = ?",
                            (item_id,))
             on_hand, incoming = cursor.fetchone()
@@ -64,6 +135,7 @@ def submit_order(quote_data, customer, grand_total, order_date):
                     "UPDATE inventory_status SET quantity_on_hand = quantity_on_hand - ? WHERE product_id = ?",
                     (qty_needed, item_id))
             else:
+                # Zero out on-hand stock and reserve the shortfall from the incoming pipeline
                 remainder = qty_needed - on_hand
                 cursor.execute("""
                     UPDATE inventory_status 
@@ -71,9 +143,8 @@ def submit_order(quote_data, customer, grand_total, order_date):
                     WHERE product_id = ?
                 """, (remainder, item_id))
 
-        # hero product insert
+        # 2. Log the hero product line item with locked-in POS price and landed cost
         hero_id = int(quote_data['hero']['id'])
-        # calculate landed cost
         hero_landed_cost = quote_data['hero']['base_cost'] + quote_data['hero']['avg_freight_cost']
         cursor.execute(
             "INSERT INTO order_items (invoice_number, product_id, quantity, price_at_sale, cost_at_sale) VALUES (?, ?, ?, ?, ?)",
@@ -81,12 +152,12 @@ def submit_order(quote_data, customer, grand_total, order_date):
         )
         deduct_inventory(hero_id, quote_data['quantity'])
 
-        # Accessory products insert
+        # 3. Log each accessory line item and deduct its inventory
         if quote_data['accessories'] != "None":
             for acc in quote_data['accessories']:
                 acc_id = int(acc['id'])
                 qty_needed = math.ceil(quote_data['quantity'] * acc['quantity_multiplier'])
-                # Calculate landed cost
+                # Lock in the accessory's fully landed cost at point of sale
                 acc_landed_cost = acc['base_cost'] + acc['avg_freight_cost']
 
                 cursor.execute(
@@ -95,6 +166,7 @@ def submit_order(quote_data, customer, grand_total, order_date):
                 )
                 deduct_inventory(acc_id, qty_needed)
 
+        # 4. Update the customer's unpaid balance ledger (skipped for Guest checkouts)
         if customer:
             cursor.execute("UPDATE customers SET unpaid_balance = unpaid_balance + ? WHERE account_number = ?",
                            (grand_total, acct_num))
@@ -110,7 +182,20 @@ def submit_order(quote_data, customer, grand_total, order_date):
 
 
 def handle_quote_actions(quote_data, customer=None):
+    """
+    Present a generated quote to the user and handle submission or disposal.
+
+    Recalculates the grand total on each loop iteration, displays the quote
+    summary, and prompts the user to submit, modify (planned), or discard.
+    Before submitting, enforces customer credit-limit checks, stock feasibility
+    checks, and explicit user confirmation if a "Push Order Date" delay is needed.
+
+    Args:
+        quote_data (dict): Quote payload produced by `quotes.generate_quote()`.
+        customer (dict | None): Associated customer record, or None for Guest.
+    """
     while True:
+        # Compute grand total across the hero item and any rounded-up accessory counts
         hero_total = quote_data['hero']['price'] * quote_data['quantity']
         accessory_total = 0
         if quote_data['accessories'] != "None":
@@ -129,17 +214,20 @@ def handle_quote_actions(quote_data, customer=None):
         choice = input("\nEnter Selection: ")
         match choice:
             case "01":
+                # Gate 1: Verify customer credit availability (Guest accounts bypass credit check)
                 if customer:
                     allowed, message = customers.check_credit_status(customer, grand_total)
                     if not allowed:
                         print(f"\n{message}")
                         continue
 
+                # Gate 2: Verify warehouse + incoming stock can cover the entire order
                 is_possible, order_date, status_msg = check_order_feasibility(quote_data)
                 if not is_possible:
                     print(f"\n[!] ORDER BLOCKED: {status_msg}\nPlease modify quantities or discard the quote.")
                     continue
 
+                # Gate 3: If stock requires waiting for an incoming truck, confirm pushed date
                 if order_date != datetime.now().strftime('%Y-%m-%d'):
                     print(
                         f"\n[!] INVENTORY SHORTAGE: This order exceeds current on-hand stock.\nThe earliest we can fulfill this entire order is: {order_date}")
@@ -158,12 +246,20 @@ def handle_quote_actions(quote_data, customer=None):
 
 
 def start_quote_flow():
+    """
+    Initiate the end-to-end interactive quote-to-order workflow.
+
+    Prompts for a target hero Product ID and optional Customer Account Number
+    (or 0 for Guest), delegates calculation to `quotes.generate_quote()`, and
+    hands off the resulting quote payload to `handle_quote_actions()`.
+    """
     product_id = input("Enter Product ID: ").strip()
     if not product_id:
         print("Invalid Product ID.")
         return
     print("\n ----- Customer Selection -----")
     account_number = input("Enter Customer Account Number or 0 for Guest: ").strip()
+    # Resolve registered customer profile; treat '0' or blank input as a Guest checkout
     current_customer = customers.find_customer(account_number) if account_number and account_number != "0" else None
 
     quote_data = quotes.generate_quote(product_id)
@@ -172,6 +268,20 @@ def start_quote_flow():
 
 
 def get_invoice_data(invoice_number):
+    """
+    Fetch all header and line-item details for a single historical invoice.
+
+    Joins `orders`, `order_items`, `products`, `brands`, and (left-joined)
+    `customers` so Guest invoices without a customer row still resolve cleanly.
+    Line totals are computed dynamically from locked-in `price_at_sale`.
+
+    Args:
+        invoice_number (int | str): Invoice number to retrieve.
+
+    Returns:
+        list[dict] | None: List of line-item dicts for the invoice, or None if
+                           not found or a database error occurs.
+    """
     connection = None
     try:
         connection = sqlite3.connect(DB_FILE)
@@ -201,9 +311,17 @@ def get_invoice_data(invoice_number):
 
 
 def display_invoice(invoice_data):
+    """
+    Render a formatted single-invoice receipt to the terminal.
+
+    Args:
+        invoice_data (list[dict] | None): Line-item records returned by `get_invoice_data()`.
+    """
     if not invoice_data:
         print("\n[!] No invoice data to display.")
         return
+
+    # Extract shared header metadata from the first line item
     header = invoice_data[0]
     customer = header['customer_name'] if header['customer_name'] else "GUEST"
 
@@ -213,6 +331,7 @@ def display_invoice(invoice_data):
     print(f"{'Customer: ' + customer:^60}")
     print("=" * 60)
 
+    # Print each line item and accumulate the invoice grand total
     grand_total = 0
     for row in invoice_data:
         print(
@@ -225,6 +344,17 @@ def display_invoice(invoice_data):
 
 
 def get_recent_orders_summary():
+    """
+    Query an aggregated summary of all historical orders, newest first.
+
+    Groups `order_items` by `invoice_number` to compute each order's total
+    revenue using locked-in `price_at_sale` values, substituting 'GUEST'
+    for orders with no matching customer record.
+
+    Returns:
+        list[dict] | None: List of order summary dicts ordered descending by
+                           invoice number, or None on database error.
+    """
     connection = None
     try:
         connection = sqlite3.connect(DB_FILE)
@@ -251,6 +381,12 @@ def get_recent_orders_summary():
 
 
 def display_order_ledger(summary_data):
+    """
+    Print the formatted historical Sales Ledger table to the terminal.
+
+    Args:
+        summary_data (list[dict]): Order summary rows from `get_recent_orders_summary()`.
+    """
     print("\n" + "=" * 70)
     print(f"{'SALES LEDGER / ORDER HISTORY':^70}")
     print("=" * 70)
@@ -263,6 +399,13 @@ def display_order_ledger(summary_data):
 
 
 def order_history_manager():
+    """
+    Run the interactive Order History & Invoice Drill-Down viewer.
+
+    Continuously refreshes and displays the sales ledger, allowing the user to
+    inspect any individual invoice by number until they enter 'q' (or blank)
+    to return to the Main Menu.
+    """
     while True:
         summary = get_recent_orders_summary()
         if not summary:
@@ -274,6 +417,7 @@ def order_history_manager():
         if choice.lower() == 'q' or not choice:
             break
 
+        # Drill down into the requested invoice's itemized receipt
         invoice_data = get_invoice_data(choice)
         if invoice_data:
             display_invoice(invoice_data)

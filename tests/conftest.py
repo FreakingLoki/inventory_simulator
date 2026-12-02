@@ -1,7 +1,16 @@
+"""
+Shared Pytest Fixtures & In-Memory Database Sandbox Configuration.
+
+Intercepts all `sqlite3.connect` calls during test execution and redirects
+them to a shared in-memory SQLite instance (`file::memory:?cache=shared`)
+seeded with a baseline 3NF schema and sample product data. This guarantees
+fast, isolated test runs without touching the live `wms_normalized.db` file.
+"""
+
 import sys
 import os
 
-# Point Python to the root directory so it can find your application modules
+# Add the project root to sys.path so test modules can import application packages directly
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 import sqlite3
@@ -11,17 +20,30 @@ from unittest.mock import patch
 
 @pytest.fixture
 def mock_db():
-    # 1. Create a shared in-memory database URI
+    """
+    Provide an isolated, pre-seeded in-memory SQLite database for a single test.
+
+    Holds a master connection open to keep the shared-cache in-memory database
+    alive across multiple `sqlite3.connect()` calls made by application code
+    (which opens and closes its own connections per operation). Patches
+    `sqlite3.connect` for the duration of the test and tears down the in-memory
+    database when the test finishes.
+
+    Yields:
+        sqlite3.Connection: Master connection to the seeded in-memory database
+                            for direct test setup and state assertions.
+    """
+    # 1. Create a shared in-memory database URI so multiple connections see the same state
     db_uri = 'file::memory:?cache=shared'
 
-    # Save the real connect function before we patch it
+    # Capture the real sqlite3.connect before monkey-patching it below
     real_connect = sqlite3.connect
 
-    # 2. Hold a master connection open using the REAL connect function
+    # 2. Keep a master connection open so SQLite does not drop the in-memory DB between calls
     master_conn = real_connect(db_uri, uri=True, check_same_thread=False)
     cursor = master_conn.cursor()
 
-    # 3. Build the core 3NF schema structure
+    # 3. Build the core 3NF schema structure and seed one baseline Hero product (#100001)
     cursor.executescript("""
         CREATE TABLE brands (
             brand_id INTEGER PRIMARY KEY,
@@ -82,7 +104,7 @@ def mock_db():
         );
         
         CREATE TABLE payments (
-        payment_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            payment_id INTEGER PRIMARY KEY AUTOINCREMENT,
             account_number INTEGER,
             payment_amount REAL,
             payment_date TEXT
@@ -111,6 +133,7 @@ def mock_db():
             PRIMARY KEY (product_id, location_id)
         );
 
+        -- Seed baseline hierarchy and Hero product (#100001) used across unit tests
         INSERT INTO brands (brand_id, brand_name) VALUES (1, 'Vertex Premium');
         INSERT INTO categories (category_id, category_name) VALUES (1, 'Siding');
         INSERT INTO sub_categories (sub_category_id, category_id, sub_category_name) VALUES (1, 1, 'Hero');
@@ -123,12 +146,13 @@ def mock_db():
     """)
     master_conn.commit()
 
-    # 4. Patch sqlite3.connect to yield a NEW connection using the REAL connect reference
+    # 4. Patch sqlite3.connect so application modules transparently connect to the shared memory DB
     def mock_connect(*args, **kwargs):
+        """Return a new connection pointing to the shared in-memory test database."""
         return real_connect(db_uri, uri=True)
 
     with patch('sqlite3.connect', side_effect=mock_connect):
-        yield master_conn  # Hand the master connection to the tests
+        yield master_conn  # Hand the master connection to the test function
 
-    # 5. Teardown: close the master connection, erasing the shared memory database
+    # 5. Teardown: close the master connection, erasing the in-memory database completely
     master_conn.close()

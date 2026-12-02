@@ -1,10 +1,18 @@
+"""
+Unit Tests for Order Feasibility & Push-Date Logic (`orders.check_order_feasibility`).
+
+Verifies the three fulfillment outcomes: immediate approval ('READY NOW'),
+backorder deferral to an incoming restock ETA ('DELAY REQUIRED'), and hard
+rejection ('REJECTED') when total demand exceeds on-hand plus incoming stock.
+"""
+
 import pytest
 from datetime import datetime
 import orders
 
 
 def test_order_feasibility_ready_now(mock_db):
-    """Test that an order requiring less than the on-hand quantity is approved immediately."""
+    """Verify an order covered entirely by on-hand stock is approved for today's date."""
     quote_data = {
         'hero': {
             'id': 100001,
@@ -25,7 +33,7 @@ def test_order_feasibility_ready_now(mock_db):
 
 
 def test_order_feasibility_push_date(mock_db):
-    """Test that an order exceeding on-hand stock but covered by incoming stock is delayed."""
+    """Verify an order exceeding on-hand stock but covered by incoming stock pushes to restock ETA."""
     quote_data = {
         'hero': {
             'id': 100001,
@@ -34,7 +42,7 @@ def test_order_feasibility_push_date(mock_db):
             'incoming': 62,
             'restock_date': '2030-04-28'
         },
-        'quantity': 100,
+        'quantity': 100,  # Exceeds 87 on-hand, but fits within 87 + 62 = 149 total
         'accessories': "None"
     }
 
@@ -46,7 +54,7 @@ def test_order_feasibility_push_date(mock_db):
 
 
 def test_order_feasibility_rejected(mock_db):
-    """Test that an order exceeding all available and incoming stock is rejected."""
+    """Verify an order exceeding combined on-hand and incoming stock is rejected."""
     quote_data = {
         'hero': {
             'id': 100001,
@@ -55,7 +63,7 @@ def test_order_feasibility_rejected(mock_db):
             'incoming': 62,
             'restock_date': '2030-04-28'
         },
-        'quantity': 200,
+        'quantity': 200,  # Exceeds 87 + 62 = 149 maximum fulfillable units
         'accessories': "None"
     }
 

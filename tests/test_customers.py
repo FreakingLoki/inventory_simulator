@@ -1,23 +1,32 @@
+"""
+Unit Tests for Customer Account & Ledger Operations (`customers.py`).
+
+Validates customer onboarding, account lookup, credit-limit evaluation, and
+transactional payment recording against the isolated in-memory `mock_db`.
+"""
+
 import pytest
 from unittest.mock import patch
 import customers
 
+
 def test_add_customer(mock_db):
-    """Test adding a new customer successfully."""
-    # Patch intercepts the two input() calls and feeds them these strings in order
+    """Verify `add_customer()` creates a new account starting at #1001 with $0 balance."""
+    # Patch intercepts the two input() calls (name, credit_limit) in order
     with patch('builtins.input', side_effect=['Delta Lumber', '750']):
         customers.add_customer()
 
-    # Verify the customer was saved to the database correctly
+    # Confirm the customer record was persisted with expected defaults
     customer = customers.find_customer(1001)
     assert customer is not None
     assert customer['customer_name'] == 'Delta Lumber'
     assert customer['credit_limit'] == 750.0
     assert customer['unpaid_balance'] == 0.0
 
+
 def test_find_customer(mock_db):
-    """Test finding an existing customer."""
-    # Setup: manually insert "Fred's Lumer" to match your CSV seed data
+    """Verify `find_customer()` retrieves an existing customer profile by account number."""
+    # Setup: manually insert a sample customer record into the in-memory DB
     cursor = mock_db.cursor()
     cursor.execute("""
         INSERT INTO customers (account_number, customer_name, credit_limit, unpaid_balance, last_payment_date) 
@@ -30,40 +39,42 @@ def test_find_customer(mock_db):
     assert customer['customer_name'] == "Fred's Lumer"
     assert customer['unpaid_balance'] == 1565.48
 
+
 def test_check_credit_status():
-    """Test the credit check logic directly (no database required)."""
-    # Using Circuit Contractor Supply's baseline numbers
+    """Verify `check_credit_status()` approves orders under limit and denies overages."""
+    # Pure business-logic test using a mock customer dict (no DB needed)
     mock_customer = {'credit_limit': 5000.0, 'unpaid_balance': 1673.06}
 
-    # Order under limit (5000 - 1673.06 = 3326.94 available)
+    # Order under remaining credit limit ($5,000 - $1,673.06 = $3,326.94 available)
     approved, msg = customers.check_credit_status(mock_customer, 1000.0)
     assert approved is True
     assert msg == "Credit approved."
 
-    # Order over limit
+    # Order exceeding remaining credit limit
     denied, msg = customers.check_credit_status(mock_customer, 4000.0)
     assert denied is False
     assert "Credit Denied" in msg
 
+
 def test_record_payment(mock_db):
-    """Test recording a payment updates the ledger and creates a transaction record."""
+    """Verify `record_payment()` reduces unpaid balance and logs an audit row in `payments`."""
     cursor = mock_db.cursor()
-    # Setup: insert Juniper Lumber
+    # Setup: insert a customer with an active unpaid balance
     cursor.execute("""
         INSERT INTO customers (account_number, customer_name, credit_limit, unpaid_balance) 
         VALUES (1010, 'Juniper Lumber', 25000, 6190.8)
     """)
     mock_db.commit()
 
-    # Mock inputs: Account Number (1010), then Payment Amount (190.80)
+    # Mock inputs: Account Number (1010), followed by Payment Amount ($190.80)
     with patch('builtins.input', side_effect=['1010', '190.80']):
         customers.record_payment()
 
-    # Verify customer balance decreased to exactly 6000
+    # Verify customer unpaid balance decreased to exactly $6,000.00
     updated_cust = customers.find_customer(1010)
     assert updated_cust['unpaid_balance'] == 6000.0
 
-    # Verify the payments table logged the permanent transaction
+    # Verify the immutable payments ledger logged the transaction
     cursor.execute("SELECT payment_amount FROM payments WHERE account_number = 1010")
     payment = cursor.fetchone()
     assert payment is not None

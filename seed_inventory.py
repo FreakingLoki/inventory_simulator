@@ -1,35 +1,74 @@
+"""
+Legacy Catalog & Rulebook Seeder Utility.
+
+Generates the initial flat `products.csv` catalog and `requirements.csv`
+accessory multiplier rulebook using category-specific generator classes
+(`SidingCategory`, `RoofingCategory`, `SheetrockCategory`, `InsulationCategory`).
+Products are assigned structured ID blocks by category and brand tier.
+"""
+
 # ----- IMPORTS SECTION -----
 
 import csv
 
+
 # ----- CLASS DEFINITIONS -----
 
 class BaseCategory:
-    """The base blueprint for all product categories. Al products have a brand, a markup level, and an id number"""
+    """
+    Base blueprint for all building-product category generators.
+
+    Manages brand-level pricing markup, sequential ID allocation within a
+    category/brand ID block, and standardized product record formatting.
+    """
 
     def __init__(self, brand_name, markup, start_id):
-        """The init method sets the default values for the included parameters"""
+        """
+        Initialize a category generator for a specific brand tier.
 
+        Args:
+            brand_name (str): Display name of the manufacturer/brand.
+            markup (float): Pricing multiplier applied to base product prices.
+            start_id (int): Starting numeric ID offset for this brand/category block.
+        """
         self.brand_name = brand_name
         self.markup = markup
-        # start_id allows for separating the "id number blocks" in a logical manner
+        # start_id separates catalog ID blocks logically by category and brand tier
         self.current_id = start_id
         self.products = []
 
     def get_next_id(self):
-        """This method is used to define the product id number"""
+        """
+        Increment and return the next sequential product ID in this block.
 
-        # siding starts at      100000
-        # roofing starts at     200000
-        # sheetrock starts at   300000
-        # insulation starts at  400000
+        ID block conventions:
+            - Siding:     100000+
+            - Roofing:    200000+
+            - Sheetrock:  300000+
+            - Insulation: 400000+
+
+        Returns:
+            int: Next unique product ID.
+        """
         self.current_id += 1
         return self.current_id
 
     def add_product(self, category, sub_category, name, sub_type, unit, base_price, inventory=50):
-        """ Helper method to format and store a product entry"""
+        """
+        Format and append a single product dictionary to `self.products`.
 
-        # add the product to the main product list with all of the required details
+        Applies the brand's `markup` to `base_price` and initializes default
+        placeholder values for incoming stock and restock date.
+
+        Args:
+            category (str): Top-level category (e.g., 'Siding').
+            sub_category (str): Role or accessory type (e.g., 'Hero', 'J-Channel').
+            name (str): Descriptive product name.
+            sub_type (str): Color, R-Value, thickness, or 'Universal' modifier.
+            unit (str): Unit of measure (e.g., 'Square', 'Bundle', 'PC', 'Bag').
+            base_price (float): Base price before brand markup.
+            inventory (int): Default starting on-hand count (defaults to 50).
+        """
         self.products.append({
             "id": self.get_next_id(),
             "brand": self.brand_name,
@@ -46,39 +85,38 @@ class BaseCategory:
 
 
 class SidingCategory(BaseCategory):
-    """Specific logic for generating Siding and its unique accessories."""
+    """Generator for vinyl and stone-style siding panels and color-matched trim accessories."""
 
     def generate_siding(self):
-        """This method generates each siding profile in the various brands and colors in which it is available"""
-
-        # the main panel profiles available for the vinyl siding
+        """
+        Populate all siding hero profiles, standard color-matched accessories,
+        and specialty stone-style siding panels with their dedicated accessories.
+        """
+        # Main vinyl siding panel profiles and their base prices per Square
         profiles = {
             "Double-4": 180.00,
             "Board and Batten": 210.00,
             "Dutchlap": 195.00,
             "Shake-Style": 280.00
         }
-        # the available colors of the siding products
+        # Standard color palette shared by vinyl panels and matching trim accessories
         standard_colors = ["Snow White", "Pebble", "Sandstone", "Midnight Blue", "Sage Green", "Honeycrisp", "Iron Grey",
                            "Sky Blue", "Coffe", "Olive", "Burgundy", "Sunset"]
 
-        # 1. generate "hero" profiles, aka the main siding panels and add them to the product list
+        # 1. Generate "Hero" vinyl siding panels across all profiles and colors
         for profile, price in profiles.items():
             for color in standard_colors:
                 self.add_product("Siding", "Hero", f"{profile} Siding", color, "Square", price)
 
-        # 2. generate the siding accessories and add them to the product list
+        # 2. Generate color-matched siding trim & fastener accessories
         acc_types = {"J-Channel": 12.50, "Finish Trim": 15.00, "Starter Strip": 10.00, "Trim Nails (1lb)": 8.50,
                      "Outside Corner Post": 17.50, "Inside Corner Post": 16.50}
         for acc, price in acc_types.items():
             for color in standard_colors:
                 self.add_product("Siding", acc, acc, color, "PC", price, inventory=100)
 
-        # 3. generate the special stone-style siding panels and the accessories that go with them
-        # the stone panels are only available in three colors
+        # 3. Generate luxury stone-style siding panels (limited to 3 stone colors) and stone-specific trim
         stone_colors = ["Dark Grey", "Light Grey", "Sandy Tan"]
-
-        # add the stone panel product to the product list
         for color in stone_colors:
             self.add_product("Siding", "Hero", "Luxury Stone-Style Siding", color, "Square", 450.00)
             # Stone-specific accessories
@@ -87,58 +125,58 @@ class SidingCategory(BaseCategory):
 
 
 class RoofingCategory(BaseCategory):
-    """Specific logic for generating Shingle Roofing and accessories."""
+    """Generator for asphalt/slate-style roofing shingles and roofing accessories."""
 
     def generate_roofing(self):
-        """This is the method that generates the roofing products and accessories"""
+        """
+        Populate roofing hero shingles (tiered by brand markup) along with
+        color-matched Ridge Cap and Universal rolled underlayment/starter items.
+        """
+        # Every brand tier carries basic 3-Tab shingles
+        styles = {"3-Tab": 90.00}
 
-        # Define styles based on brand tier
-        # use the markup to determine which brands offer which shingle styles
-        styles = {"3-Tab": 90.00}  # every brand offers the basic three-tab style
-
-        # Mid-tier and Premium get the fancy stuff
+        # Mid-tier and Premium brands (markup >= 1.15) unlock higher-end shingle lines
         if self.markup >= 1.15:
             styles["Architectural"] = 125.00
             styles["Executive Slate-Style"] = 210.00
 
         colors = ["Onyx Black", "Estate Grey", "Weathered Wood", "Brick Red", "Forest Green", "Desert Tan"]
 
-        # 1. generate the "hero" products, aka the shingles and add them to the product list
+        # 1. Generate "Hero" shingle bundles (3 bundles = 1 roofing Square)
         for style, price in styles.items():
             for color in colors:
-                # Shingles are sold by the bundle (usually 3 bundles per square)
                 self.add_product("Roofing", "Hero", f"{style} Shingles", color, "Bundle", price)
 
-        # 2. generate the shingle accessories
-        # These are usually standard colors or universal
+        # 2. Generate roofing accessories (color-matched Ridge Cap + Universal rolled goods)
         accessories = {
-            # ridge cap typically color matches the shingles
+            # Ridge cap color-matches the primary shingle color
             "Ridge Cap": 45.00,
-            # shingle starter is always black/universal, need to call this shingle starter instead of the
-            # industry standard starter strip to differentiate from the vinyl accessory with the same name
+            # Named "Shingle Starter" to distinguish from vinyl siding's "Starter Strip"
             "Shingle Starter": 35.00,
-            # the rolled goods
+            # Rolled waterproof/protective membranes
             "Ice and Water Shield": 85.00,
             "Synthetic Underlayment": 110.00
         }
 
-        # add the accessories to the product list
         for acc, price in accessories.items():
             if acc == "Ridge Cap":
                 for color in colors:
                     self.add_product("Roofing", acc, acc, color, "Bundle", price)
             else:
-                # These are universal items, usually don't need color matching
+                # Universal items match any shingle color during quote accessory resolution
                 self.add_product("Roofing", acc, acc, "Universal", "Roll", price)
 
+
 class SheetrockCategory(BaseCategory):
-    """Specific logic for generating Drywall/Sheetrock and accessories."""
+    """Generator for drywall/sheetrock panels and finishing accessories."""
 
     def generate_sheetrock(self):
-        """This method generates the sheetrock hero products and accessories"""
-
-        # 1. generate the boards (Hero Products)
-        # Structure: {Sub-category: (Base Price, Thickness/Description, Sub-Type)}
+        """
+        Populate drywall board profiles (using spec/type as `sub_type`) along
+        with matching screws, joint compound (mud), and universal fiberglass tape.
+        """
+        # 1. Generate drywall board Hero products
+        # Structure: {Profile Name: (Base Price, Dimensions, Sub-Type Spec)}
         boards = {
             "Thin Profile": (14.50, "1/4-inch x 4x8", "Standard"),
             "Standard Profile": (16.00, "1/2-inch x 4x8", "Standard"),
@@ -146,7 +184,6 @@ class SheetrockCategory(BaseCategory):
             "Fire Resistant": (24.00, "5/8-inch x 4x8", "Type X")
         }
 
-        # add the sheetrock boards to the product list
         for sub, details in boards.items():
             price, size, sub_type = details
             self.add_product(
@@ -158,7 +195,7 @@ class SheetrockCategory(BaseCategory):
                 base_price=price
             )
 
-        # 2. generate the sheetrock accessories and add them to the product list
+        # 2. Generate spec-matched and universal drywall accessories
         # Screws
         self.add_product("Sheetrock", "Screws", "1-1/4 inch Drywall Screws", "Standard", "Box", 12.00)
         self.add_product("Sheetrock", "Screws", "1-5/8 inch Drywall Screws", "Type X", "Box", 12.00)
@@ -169,30 +206,30 @@ class SheetrockCategory(BaseCategory):
                          22.00)  # Optional secondary
         self.add_product("Sheetrock", "Mud", "Moisture Resistant Mud", "Green", "Bucket", 28.00)
 
-        # Tape
+        # Tape (Universal across all board specs)
         self.add_product("Sheetrock", "Tape", "Fiberglass Mesh Tape", "Universal", "Roll", 7.50)
 
+
 class InsulationCategory(BaseCategory):
-    """Logic for generating various insulation types and accessories."""
+    """Generator for thermal insulation products (keyed by R-Value) and installation accessories."""
 
     def generate_insulation(self):
-        """This is the method that generates the insulation products and accessories"""
-
-        # 1. generate the "hero" products
-        # use a dictionary formatted as:
-        # Material: (Base Price, Unit, List of R-Values)
+        """
+        Populate insulation Hero products across multiple R-Values along with
+        Universal vapor barriers, backing fabric, and support wires.
+        """
+        # 1. Generate Hero insulation lines: {Material: (Base Price, Unit, [R-Values])}
         styles = {
             "Fiberglass Batt": (45.00, "Bag", ["R-13", "R-19", "R-30"]),
-            "Woodfiber Batt": (65.00, "Bag", ["R-13", "R-21", "R-30"]), # TimberHP style
+            "Woodfiber Batt": (65.00, "Bag", ["R-13", "R-21", "R-30"]),  # TimberHP style
             "Blowing Wool": (35.00, "Bag", ["R-38", "R-49", "R-60"]),
             "Rigid Foamboard": (32.00, "Sheet", ["R-5", "R-7.5", "R-10"])
         }
 
-        # add the hero products to the product list
         for style, details in styles.items():
             price, unit, r_values = details
             for r in r_values:
-                # use the R-Value is the 'sub_type'
+                # Store R-Value in the flexible `sub_type` attribute
                 self.add_product(
                     category="Insulation",
                     sub_category="Hero",
@@ -202,23 +239,27 @@ class InsulationCategory(BaseCategory):
                     base_price=price
                 )
 
-        # 2. generate the accessories
+        # 2. Generate Universal insulation accessories
         accessories = {
             "6-mil Poly Vapor Barrier": (95.00, "Roll"),
             "Insulation Fabric Backing": (120.00, "Roll"),
             "Insulation Support Wires": (15.00, "Box")
         }
 
-        # add the accessories to the product list
         for acc, details in accessories.items():
             price, unit = details
             self.add_product("Insulation", acc, acc, "Universal", unit, price)
 
+
 # ----- FUNCTION DEFINITIONS -----
 
 def write_requirements():
-    """ a function for populating the requirements.csv file with the "default" option quote multipliers"""
+    """
+    Write default hero-to-accessory quantity multipliers to `requirements.csv`.
 
+    These multipliers power the Standard Estimate (Mode 1) in `quotes.py` and
+    accessory stock scaling in `randomize_inventory.py`.
+    """
     reqs = [
         # Siding
         {"category": "Siding", "required_accessory": "Starter Strip", "quantity_multiplier": 2.0},
@@ -239,25 +280,24 @@ def write_requirements():
         {"category": "Sheetrock", "required_accessory": "Mud", "quantity_multiplier": 0.33},
         {"category": "Sheetrock", "required_accessory": "Tape", "quantity_multiplier": 0.10},
 
-         # Insulation
+        # Insulation
         {"category": "Insulation", "required_accessory": "6-mil Poly Vapor Barrier", "quantity_multiplier": 0.05},
         {"category": "Insulation", "required_accessory": "Insulation Fabric Backing", "quantity_multiplier": 0.05},
         {"category": "Insulation", "required_accessory": "Insulation Support Wires", "quantity_multiplier": 0.10}
     ]
 
-    # add the accessory quote multipliers to the requirement.csv file
     with open('requirements.csv', 'w', newline='') as f:
         writer = csv.DictWriter(f, fieldnames=["category", "required_accessory", "quantity_multiplier"])
         writer.writeheader()
         writer.writerows(reqs)
+
 
 # ----- EXECUTION BLOCK -----
 
 if __name__ == "__main__":
     all_data = []
 
-    # define the brands with blocks of id numbers reserved for each brand within the main blocks of id numbers for
-    # each product category
+    # Define brand tiers and their reserved catalog ID ranges per product category
     brands = [
         {"name": "Vertex Premium", "markup": 1.40, "s_id": 100000, "r_id": 200000},
         {"name": "Summit Mid-Tier", "markup": 1.15, "s_id": 130000, "r_id": 230000},
@@ -265,7 +305,7 @@ if __name__ == "__main__":
     ]
 
     for b in brands:
-        # Siding & Roofing for all
+        # All brands carry Siding and Roofing lines
         siding = SidingCategory(b['name'], b['markup'], b['s_id'])
         siding.generate_siding()
         all_data.extend(siding.products)
@@ -274,7 +314,7 @@ if __name__ == "__main__":
         roofing.generate_roofing()
         all_data.extend(roofing.products)
 
-        # Budget-specific lines
+        # EcoShield Budget exclusively carries the Sheetrock and Insulation lines
         if b['name'] == "EcoShield Budget":
             # Sheetrock (300k range)
             drywall = SheetrockCategory(b['name'], b['markup'], 300000)
@@ -286,7 +326,7 @@ if __name__ == "__main__":
             insul.generate_insulation()
             all_data.extend(insul.products)
 
-    # write to the CSV file
+    # Export generated product catalog to products.csv
     if all_data:
         with open('products.csv', 'w', newline='') as f:
             writer = csv.DictWriter(f, fieldnames=all_data[0].keys())
@@ -294,5 +334,5 @@ if __name__ == "__main__":
             writer.writerows(all_data)
         print(f"Success! {len(all_data)} products generated using Class-Based logic.")
 
-    # add the requirements.csv information
+    # Export standard quote multipliers to requirements.csv
     write_requirements()

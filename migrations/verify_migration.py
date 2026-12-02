@@ -1,6 +1,15 @@
+"""
+Post-Migration Data Validation Utility.
+
+Cross-checks the normalized SQLite database (`wms_normalized.db`) against the
+legacy source CSV files to verify that the ETL migration preserved exact row
+counts, total on-hand inventory quantities, and multi-table JOIN integrity.
+"""
+
 import sqlite3
 import csv
 
+# Source CSVs and target SQLite database paths (relative to migrations/)
 DB_FILE = "../wms_normalized.db"
 PRODUCTS_CSV = "products.csv"
 CUSTOMERS_CSV = "customers.csv"
@@ -8,17 +17,26 @@ ORDERS_CSV = "orders.csv"
 
 
 def run_verification():
+    """
+    Execute a 3-stage integrity check comparing legacy CSVs to the SQLite DB.
+
+    Checks performed:
+        1. Record Counts: Verifies products, customers, and order_items row totals match.
+        2. Inventory Metrics: Verifies summed on-hand stock matches `products.csv`.
+        3. Relational Join Integrity: Runs a 5-table JOIN to confirm foreign-key
+           links reconstruct human-readable product records accurately.
+    """
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
 
     print("=== STARTING DATA VALIDATION ===\n")
 
     # ---------------------------------------------------------
-    # TEST 1: Record Counts
+    # TEST 1: Record Counts (CSV vs. SQLite)
     # ---------------------------------------------------------
     print("Checking Record Counts...")
 
-    # Count rows in CSVs
+    # Count total data rows in each legacy CSV
     with open(PRODUCTS_CSV, 'r', encoding='utf-8') as f:
         csv_prod_count = sum(1 for row in csv.DictReader(f))
     with open(CUSTOMERS_CSV, 'r', encoding='utf-8') as f:
@@ -26,7 +44,7 @@ def run_verification():
     with open(ORDERS_CSV, 'r', encoding='utf-8') as f:
         csv_order_items_count = sum(1 for row in csv.DictReader(f))
 
-    # Count rows in DB
+    # Count total rows in the corresponding normalized SQLite tables
     db_prod_count = cursor.execute("SELECT COUNT(*) FROM products;").fetchone()[0]
     db_cust_count = cursor.execute("SELECT COUNT(*) FROM customers;").fetchone()[0]
     db_items_count = cursor.execute("SELECT COUNT(*) FROM order_items;").fetchone()[0]
@@ -39,7 +57,7 @@ def run_verification():
         f"  Order Lines: CSV = {csv_order_items_count} | DB = {db_items_count} -> {'PASS' if csv_order_items_count == db_items_count else 'FAIL'}")
 
     # ---------------------------------------------------------
-    # TEST 2: Inventory Log Integrity
+    # TEST 2: Inventory Log Integrity (Total Stock Conservation)
     # ---------------------------------------------------------
     print("\nChecking Inventory Metrics...")
 
@@ -52,12 +70,12 @@ def run_verification():
         f"  Total Stock: CSV = {csv_total_stock} | DB = {db_total_stock} -> {'PASS' if csv_total_stock == db_total_stock else 'FAIL'}")
 
     # ---------------------------------------------------------
-    # TEST 3: Relational Join Integrity (The Ultimate Test)
+    # TEST 3: Relational Join Integrity (Multi-Table Reconstruction)
     # ---------------------------------------------------------
     print("\nTesting Relational Database Reconstruction...")
     print("Rebuilding product names via JOINs to see if data maps correctly...")
 
-    # This query forces SQLite to jump across all 4 product/category tables to find an item
+    # Query across all 5 catalog & logistics tables to verify foreign-key alignment
     sample_query = """
         SELECT b.brand_name, c.category_name, p.product_name, p.sub_type, i.quantity_on_hand
         FROM products p
