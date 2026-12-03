@@ -191,3 +191,56 @@ def test_get_open_orders_flags_ready_vs_awaiting_stock(mock_db):
     assert open_orders[0]['is_ready'] == 1
     assert open_orders[1]['invoice_number'] == 1002
     assert open_orders[1]['is_ready'] == 0
+
+
+def test_display_open_orders_and_pick_ticket(mock_db, capsys):
+    """Verify `display_open_orders()` and `display_pick_ticket()` handle empty, ready, and short cases."""
+    # Empty open orders queue + missing pick ticket
+    fulfillment.display_open_orders()
+    fulfillment.display_pick_ticket(9999)
+    empty_out = capsys.readouterr().out
+    assert "No open (allocated) orders" in empty_out
+    assert "Invoice #9999 not found" in empty_out
+
+    # Submit one ready order (10) and one backordered order (100)
+    orders.submit_order(_sample_quote(qty=10), None, 2520.0, '2030-01-10')
+    orders.submit_order(_sample_quote(qty=100), None, 25200.0, '2030-04-28')
+
+    fulfillment.display_open_orders()
+    queue_out = capsys.readouterr().out
+    assert "READY TO SHIP" in queue_out
+    assert "AWAITING STOCK" in queue_out
+
+    fulfillment.display_pick_ticket(1002)
+    ticket_out = capsys.readouterr().out
+    assert "WAREHOUSE PICK TICKET: INV #1002" in ticket_out
+    assert "[UNSLOTTED]" in ticket_out
+    assert "SHORT (87 on hand)" in ticket_out
+
+
+def test_fulfill_and_cancel_missing_invoice(mock_db, capsys):
+    """Verify `fulfill_order()` and `cancel_order()` return False for non-existent invoices."""
+    assert fulfillment.fulfill_order(9999) is False
+    assert fulfillment.cancel_order(9999) is False
+    assert "not found" in capsys.readouterr().out
+
+
+def test_fulfillment_menu_routes_all_options(capsys):
+    """Verify `fulfillment_menu()` dispatches options 01-04 (including cancel abort/confirm) and 99."""
+    inputs = ['01', '02', '1001', '03', '1001', '04', '1001', 'n', '04', '1001', 'y', 'bad', '99']
+
+    with patch('builtins.input', side_effect=inputs), \
+         patch('fulfillment.display_open_orders') as mock_open, \
+         patch('fulfillment.display_pick_ticket') as mock_pick, \
+         patch('fulfillment.fulfill_order') as mock_ship, \
+         patch('fulfillment.cancel_order') as mock_cancel:
+        fulfillment.fulfillment_menu()
+
+    mock_open.assert_called_once()
+    mock_pick.assert_called_once_with('1001')
+    mock_ship.assert_called_once_with('1001')
+    mock_cancel.assert_called_once_with('1001')
+    out = capsys.readouterr().out
+    assert "Cancellation aborted" in out
+    assert "Invalid selection" in out
+

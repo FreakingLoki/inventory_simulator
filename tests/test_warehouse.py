@@ -173,3 +173,113 @@ def test_add_location_validation(mock_db, capsys):
     cursor.execute("SELECT COUNT(*) FROM warehouse_locations")
     assert cursor.fetchone()[0] == 0
 
+
+def test_warehouse_error_and_edge_paths(mock_db, capsys):
+    """Verify validation and not-found edge cases across `warehouse.py` operations."""
+    # add_location: blank coordinate and non-numeric capacity
+    with patch('builtins.input', side_effect=['MAIN', '', 'DRY', 'A', '1', 'L1']):
+        warehouse.add_location()
+    with patch('builtins.input', side_effect=['MAIN', 'FL1', 'DRY', 'A', '1', 'L1', 'Pick', 'abc']):
+        warehouse.add_location()
+    out = capsys.readouterr().out
+    assert "coordinate fields are required" in out
+    assert "Invalid capacity" in out
+
+    # Seed empty bin #1
+    _seed_location(mock_db, loc_id=1, aisle='A', rack='1', level='L1')
+
+    # view_location: missing bin + empty bin
+    with patch('builtins.input', side_effect=['MISSING', 'MAIN-FL1-DRY-A-1-L1']):
+        warehouse.view_location()
+        warehouse.view_location()
+    view_out = capsys.readouterr().out
+    assert "not found" in view_out
+    assert "[Empty - No products assigned]" in view_out
+
+    # update_location: missing bin, invalid type, non-positive cap, non-numeric cap
+    with patch('builtins.input', side_effect=[
+        'MISSING',
+        'MAIN-FL1-DRY-A-1-L1', 'Overflow',
+        'MAIN-FL1-DRY-A-1-L1', '', '', '0',
+        'MAIN-FL1-DRY-A-1-L1', '', '', 'abc',
+    ]):
+        for _ in range(4):
+            warehouse.update_location()
+    upd_out = capsys.readouterr().out
+    assert "not found" in upd_out
+    assert "Must be 'Pick' or 'Storage'" in upd_out
+    assert "greater than zero" in upd_out
+    assert "Capacity must be a number" in upd_out
+
+    # delete_location: missing bin + cancelled confirmation ('n')
+    with patch('builtins.input', side_effect=['MISSING', 'MAIN-FL1-DRY-A-1-L1', 'n']):
+        warehouse.delete_location()
+        warehouse.delete_location()
+    del_out = capsys.readouterr().out
+    assert "not found" in del_out
+    assert "Deletion cancelled" in del_out
+
+
+def test_assign_and_remove_bin_edge_cases(mock_db, capsys):
+    """Verify edge cases for `assign_product_to_bin()` and `remove_product_from_bin()`."""
+    _seed_location(mock_db, loc_id=1, aisle='A', rack='1', level='L1', loc_type='Pick', capacity=2)
+    cursor = mock_db.cursor()
+    # Add a product with 0 units_per_pallet
+    cursor.execute("""
+        INSERT INTO products (product_id, brand_id, sub_category_id, product_name, sub_type, unit, unit_price, units_per_pallet)
+        VALUES (100002, 1, 1, 'Custom Trim', 'White', 'PC', 15.0, 0)
+    """)
+    mock_db.commit()
+
+    # assign_product_to_bin: invalid id, missing product, missing bin, 0-pallet warning + duplicate IntegrityError
+    with patch('builtins.input', side_effect=[
+        'abc',
+        '999999',
+        '100001', 'NO-SUCH-BIN',
+        '100002', 'MAIN-FL1-DRY-A-1-L1', 'n',
+        '100002', 'MAIN-FL1-DRY-A-1-L1', 'n',
+    ]):
+        for _ in range(5):
+            warehouse.assign_product_to_bin()
+    assign_out = capsys.readouterr().out
+    assert "Product ID must be a number" in assign_out
+    assert "Product ID #999999 not found" in assign_out
+    assert "Location 'NO-SUCH-BIN' not found" in assign_out
+    assert "0 units per pallet" in assign_out
+    assert "already assigned to this specific bin" in assign_out
+
+    # remove_product_from_bin: invalid id, missing bin, product not assigned to bin
+    with patch('builtins.input', side_effect=[
+        'abc',
+        '100001', 'NO-SUCH-BIN',
+        '100001', 'MAIN-FL1-DRY-A-1-L1',
+    ]):
+        for _ in range(3):
+            warehouse.remove_product_from_bin()
+    rem_out = capsys.readouterr().out
+    assert "Product ID must be a number" in rem_out
+    assert "Location 'NO-SUCH-BIN' not found" in rem_out
+    assert "not currently assigned" in rem_out
+
+
+def test_facility_management_menu_routes_all_options(capsys):
+    """Verify `facility_management_menu()` dispatches options 01-06, invalid choice, and 99."""
+    inputs = ['01', '02', '03', '04', '05', '06', 'bad', '99']
+    with patch('builtins.input', side_effect=inputs), \
+         patch('warehouse.view_location') as m1, \
+         patch('warehouse.add_location') as m2, \
+         patch('warehouse.update_location') as m3, \
+         patch('warehouse.delete_location') as m4, \
+         patch('warehouse.assign_product_to_bin') as m5, \
+         patch('warehouse.remove_product_from_bin') as m6:
+        warehouse.facility_management_menu()
+
+    m1.assert_called_once()
+    m2.assert_called_once()
+    m3.assert_called_once()
+    m4.assert_called_once()
+    m5.assert_called_once()
+    m6.assert_called_once()
+    assert "Invalid selection" in capsys.readouterr().out
+
+

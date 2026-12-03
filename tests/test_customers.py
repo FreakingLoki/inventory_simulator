@@ -102,3 +102,55 @@ def test_add_customer_validation_and_case_insensitive_duplicate(mock_db, capsys)
     cursor.execute("SELECT COUNT(*) FROM customers")
     assert cursor.fetchone()[0] == 1
 
+
+def test_add_customer_non_numeric_limit_and_payment_guards(mock_db, capsys):
+    """Verify invalid numeric inputs and missing-customer guards in `customers.py`."""
+    # Non-numeric credit limit
+    with patch('builtins.input', side_effect=['Acme Builders', 'not-a-num']):
+        customers.add_customer()
+    assert "whole number" in capsys.readouterr().out
+
+    # Payment for missing account
+    with patch('builtins.input', side_effect=['9999']):
+        customers.record_payment()
+    assert "Customer not found" in capsys.readouterr().out
+
+    # Seed account 1010 and test 0 payment + non-numeric payment
+    cursor = mock_db.cursor()
+    cursor.execute("""
+        INSERT INTO customers (account_number, customer_name, credit_limit, unpaid_balance)
+        VALUES (1010, 'Juniper Lumber', 25000, 1000.0)
+    """)
+    mock_db.commit()
+
+    with patch('builtins.input', side_effect=['1010', '0', '1010', 'abc']):
+        customers.record_payment()
+        customers.record_payment()
+    out = capsys.readouterr().out
+    assert "greater than zero" in out
+    assert "valid dollar amount" in out
+
+
+def test_customer_management_menu_routes_all_options(mock_db, capsys):
+    """Verify `customer_management_menu()` handles lookup (found/not found), add, payment, and exit."""
+    cursor = mock_db.cursor()
+    cursor.execute("""
+        INSERT INTO customers (account_number, customer_name, credit_limit, unpaid_balance)
+        VALUES (1001, 'Delta Lumber', 5000.0, 250.0)
+    """)
+    mock_db.commit()
+
+    inputs = ['01', '1001', '01', '9999', '02', '03', 'bad', '04']
+    with patch('builtins.input', side_effect=inputs), \
+         patch('customers.add_customer') as mock_add, \
+         patch('customers.record_payment') as mock_pay:
+        customers.customer_management_menu()
+
+    mock_add.assert_called_once()
+    mock_pay.assert_called_once()
+    out = capsys.readouterr().out
+    assert "Customer: Delta Lumber" in out
+    assert "Customer not found" in out
+    assert "Invalid selection" in out
+
+

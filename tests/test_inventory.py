@@ -537,4 +537,148 @@ def test_cycle_count_warns_below_allocated(mock_input, mock_db, capsys):
     assert cursor.fetchone()[0] == 20
 
 
+def test_display_inventory_list_hero_vs_all(mock_db, capsys):
+    """Verify `display_inventory_list()` filters to Heroes when requested and shows all otherwise."""
+    cursor = mock_db.cursor()
+    cursor.executescript("""
+        INSERT INTO sub_categories (sub_category_id, category_id, sub_category_name) VALUES (2, 1, 'J-Channel');
+        INSERT INTO products (product_id, brand_id, sub_category_id, product_name, sub_type, unit, unit_price)
+        VALUES (100002, 1, 2, 'J-Channel Trim', 'Snow White', 'PC', 17.5);
+    """)
+    mock_db.commit()
+
+    inventory.display_inventory_list(only_heroes=True)
+    hero_out = capsys.readouterr().out
+    assert "Double-4 Siding" in hero_out
+    assert "J-Channel Trim" not in hero_out
+
+    inventory.display_inventory_list(only_heroes=False)
+    all_out = capsys.readouterr().out
+    assert "Double-4 Siding" in all_out
+    assert "J-Channel Trim" in all_out
+
+
+def test_inventory_logistics_and_crud_edge_paths(mock_db, capsys):
+    """Verify error handling and edge cases across `inventory.py` logistics and CRUD helpers."""
+    # receive_po: missing product, negative freight, non-numeric qty, and 0-incoming product
+    cursor = mock_db.cursor()
+    cursor.execute("""
+        INSERT INTO products (product_id, brand_id, sub_category_id, product_name, sub_type, unit, unit_price)
+        VALUES (100002, 1, 1, 'No Incoming Item', 'White', 'PC', 10.0)
+    """)
+    cursor.execute("""
+        INSERT INTO inventory_status (product_id, quantity_on_hand, quantity_incoming, expected_restock_date)
+        VALUES (100002, 10, 0, NULL)
+    """)
+    mock_db.commit()
+
+    with patch('builtins.input', side_effect=[
+        '999999',
+        '100002',
+        '100001', '10', '-50',
+        '100001', 'abc',
+    ]):
+        for _ in range(4):
+            inventory.receive_po()
+    rec_out = capsys.readouterr().out
+    assert "not found in inventory" in rec_out
+    assert "No incoming stock expected" in rec_out
+    assert "Freight cost cannot be negative" in rec_out
+    assert "Must be a whole number" in rec_out
+
+    # cycle_count: missing product, matching count, non-numeric count
+    with patch('builtins.input', side_effect=['999999', '100001', '87', '100001', 'abc']):
+        for _ in range(3):
+            inventory.cycle_count()
+    cc_out = capsys.readouterr().out
+    assert "not found" in cc_out
+    assert "Count matches system" in cc_out
+    assert "Must be a whole number" in cc_out
+
+    # view_product / update_product / delete_product invalid & missing IDs
+    with patch('builtins.input', side_effect=['abc', '999999', 'abc', '999999', 'abc', '999999']):
+        inventory.view_product()
+        inventory.view_product()
+        inventory.update_product()
+        inventory.update_product()
+        inventory.delete_product()
+        inventory.delete_product()
+    crud_out = capsys.readouterr().out
+    assert "Product ID must be a number" in crud_out
+    assert "not found" in crud_out
+
+    # check_stock_status: missing product and 0-incoming product
+    with patch('builtins.input', side_effect=['999999', '100002']):
+        inventory.check_stock_status()
+        inventory.check_stock_status()
+    stock_out = capsys.readouterr().out
+    assert "not found in inventory" in stock_out
+    assert "Incoming Shipment: None scheduled" in stock_out
+
+
+def test_add_product_dynamic_category_and_lookup_edge_cases(mock_db, capsys):
+    """Verify dynamic category/sub-category creation in `add_product()` and empty/missing lookup helpers."""
+    with patch('builtins.input', side_effect=[
+        'Vertex Premium', # Brand found
+        'Gutters',        # Category missing -> diverts to add_category()
+        'Gutters',        # add_category() prompt
+        'Downspout',      # Sub-Category missing -> diverts to add_sub_category()
+        'Downspout',      # add_sub_category() prompt
+        '3x4 Downspout',  # Product Name
+        'White',          # Sub-Type
+        'PC',             # Unit
+        '22.50',          # Price
+        '12.00',          # Base Cost
+        '40',             # Qty On Hand
+        '10',             # Qty Incoming
+        'not-a-num',      # Units per pallet (falls back to 0)
+        '',               # Restock date -> None
+        'n',              # Skip bin assignment
+    ]):
+        inventory.add_product()
+
+    cursor = mock_db.cursor()
+    cursor.execute("SELECT product_name, units_per_pallet FROM products WHERE product_name = '3x4 Downspout'")
+    assert cursor.fetchone() == ('3x4 Downspout', 0)
+
+    # Blank inputs and missing lookups for brand/category/sub-category helpers
+    with patch('builtins.input', side_effect=['', '', '']):
+        assert inventory.add_brand() is None
+        assert inventory.add_category() is None
+        assert inventory.add_sub_category(1) is None
+
+    with patch('builtins.input', side_effect=['GhostBrand', 'GhostCat', 'Siding', 'GhostSub', 'Siding', 'Hero']):
+        inventory.remove_brand()
+        inventory.remove_category()
+        inventory.remove_sub_category()
+        inventory.remove_sub_category()
+    rem_out = capsys.readouterr().out
+    assert "Brand not found" in rem_out
+    assert "Category not found" in rem_out
+    assert "not found" in rem_out
+    assert "Cannot delete" in rem_out
+
+
+def test_inventory_management_menu_routes_all_options(capsys):
+    """Verify `inventory_management_menu()` dispatches options 01-10, invalid selection, and 99."""
+    inputs = ['01', '02', '03', '04', '05', '06', '07', '08', '09', '10', 'bad', '99']
+    with patch('builtins.input', side_effect=inputs), \
+         patch('inventory.view_product') as m1, \
+         patch('inventory.receive_po') as m2, \
+         patch('inventory.cycle_count') as m3, \
+         patch('inventory.add_product') as m4, \
+         patch('inventory.update_product') as m5, \
+         patch('inventory.delete_product') as m6, \
+         patch('inventory.remove_brand') as m7, \
+         patch('inventory.remove_category') as m8, \
+         patch('inventory.remove_sub_category') as m9, \
+         patch('inventory.check_stock_status') as m10:
+        inventory.inventory_management_menu()
+
+    for m in (m1, m2, m3, m4, m5, m6, m7, m8, m9, m10):
+        m.assert_called_once()
+    assert "Invalid selection" in capsys.readouterr().out
+
+
+
 
