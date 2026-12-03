@@ -7,15 +7,20 @@ lookup hierarchies (`brands`, `categories`, `sub_categories`), and populates
 the relational catalog, inventory, customer, and order tables.
 """
 
+import os
 import sqlite3
 import csv
 from datetime import datetime
 
-# Define source CSV files and target SQLite database path (relative to migrations/)
-DB_FILE = "../wms_normalized.db"
-PRODUCTS_CSV = "products.csv"
-CUSTOMERS_CSV = "customers.csv"
-ORDERS_CSV = "orders.csv"
+# Resolve paths relative to this script so migration works from any working directory
+MIGRATIONS_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.dirname(MIGRATIONS_DIR)
+
+DB_FILE = os.path.join(PROJECT_ROOT, "wms_normalized.db")
+SCHEMA_FILE = os.path.join(MIGRATIONS_DIR, "schema.sql")
+PRODUCTS_CSV = os.path.join(PROJECT_ROOT, "products.csv")
+CUSTOMERS_CSV = os.path.join(PROJECT_ROOT, "customers.csv")
+ORDERS_CSV = os.path.join(PROJECT_ROOT, "orders.csv")
 
 
 def format_date(date_str):
@@ -59,7 +64,7 @@ def migrate_data():
     cursor = conn.cursor()
 
     print("--- Step 1: Initializing Schema ---")
-    with open("schema.sql", "r", encoding="utf-8") as schema_file:
+    with open(SCHEMA_FILE, "r", encoding="utf-8") as schema_file:
         schema_script = schema_file.read()
         cursor.executescript(schema_script)
     print("Database tables created successfully from schema.sql.")
@@ -113,24 +118,31 @@ def migrate_data():
         for row in reader:
             p_id = int(row['id'])
             b_name = row['brand'].strip()
+            cat_name = row['category'].strip()
             sub_cat_name = row['sub_category'].strip()
             price = float(row['price'])
 
             # Save baseline catalog price for Step 2C order resolution
             product_price_map[p_id] = price
 
-            # Resolve foreign key integer IDs from lookup tables
+            # Resolve foreign key integer IDs from lookup tables (scoping sub_category by parent category)
             cursor.execute("SELECT brand_id FROM brands WHERE brand_name = ?;", (b_name,))
             brand_id = cursor.fetchone()[0]
 
-            cursor.execute("SELECT sub_category_id FROM sub_categories WHERE sub_category_name = ?;", (sub_cat_name,))
+            cursor.execute("SELECT category_id FROM categories WHERE category_name = ?;", (cat_name,))
+            cat_id = cursor.fetchone()[0]
+
+            cursor.execute(
+                "SELECT sub_category_id FROM sub_categories WHERE sub_category_name = ? AND category_id = ?;",
+                (sub_cat_name, cat_id)
+            )
             sub_cat_id = cursor.fetchone()[0]
 
-            # Populate the static 3NF 'products' catalog table
+            # Populate the static 3NF 'products' catalog table including unit_price
             cursor.execute(
-                """INSERT INTO products (product_id, brand_id, sub_category_id, product_name, sub_type, unit) 
-                   VALUES (?, ?, ?, ?, ?, ?);""",
-                (p_id, brand_id, sub_cat_id, row['name'].strip(), row['sub_type'].strip(), row['unit'].strip())
+                """INSERT INTO products (product_id, brand_id, sub_category_id, product_name, sub_type, unit, unit_price) 
+                   VALUES (?, ?, ?, ?, ?, ?, ?);""",
+                (p_id, brand_id, sub_cat_id, row['name'].strip(), row['sub_type'].strip(), row['unit'].strip(), price)
             )
 
             # Populate the detached 'inventory_status' logistics layer

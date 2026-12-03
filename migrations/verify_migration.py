@@ -6,14 +6,16 @@ legacy source CSV files to verify that the ETL migration preserved exact row
 counts, total on-hand inventory quantities, and multi-table JOIN integrity.
 """
 
+import os
 import sqlite3
 import csv
 
-# Source CSVs and target SQLite database paths (relative to migrations/)
-DB_FILE = "../wms_normalized.db"
-PRODUCTS_CSV = "products.csv"
-CUSTOMERS_CSV = "customers.csv"
-ORDERS_CSV = "orders.csv"
+# Resolve paths relative to this script so verification works from any working directory
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DB_FILE = os.path.join(PROJECT_ROOT, "wms_normalized.db")
+PRODUCTS_CSV = os.path.join(PROJECT_ROOT, "products.csv")
+CUSTOMERS_CSV = os.path.join(PROJECT_ROOT, "customers.csv")
+ORDERS_CSV = os.path.join(PROJECT_ROOT, "orders.csv")
 
 
 def run_verification():
