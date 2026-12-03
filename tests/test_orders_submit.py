@@ -6,10 +6,8 @@ cost (`base_cost + avg_freight_cost`) into `order_items.cost_at_sale` for both
 hero-only orders and orders bundled with accessories.
 """
 
-import sqlite3
 from datetime import datetime
 import orders
-import customers
 
 
 def test_submit_order_hero_only(mock_db):

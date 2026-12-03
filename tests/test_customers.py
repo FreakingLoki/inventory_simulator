@@ -5,7 +5,6 @@ Validates customer onboarding, account lookup, credit-limit evaluation, and
 transactional payment recording against the isolated in-memory `mock_db`.
 """
 
-import pytest
 from unittest.mock import patch
 import customers
 
@@ -30,13 +29,13 @@ def test_find_customer(mock_db):
     cursor = mock_db.cursor()
     cursor.execute("""
         INSERT INTO customers (account_number, customer_name, credit_limit, unpaid_balance, last_payment_date) 
-        VALUES (1006, 'Fred''s Lumer', 6000, 1565.48, '2026-03-12')
+        VALUES (1006, 'Fred''s Lumber', 6000, 1565.48, '2026-03-12')
     """)
     mock_db.commit()
 
     customer = customers.find_customer(1006)
     assert customer is not None
-    assert customer['customer_name'] == "Fred's Lumer"
+    assert customer['customer_name'] == "Fred's Lumber"
     assert customer['unpaid_balance'] == 1565.48
 
 

@@ -75,10 +75,16 @@ def add_customer():
     """
     print(f"\n--- Adding a new customer ---")
     new_customer_name = input("Enter the customer's name: ").strip()
+    if not new_customer_name:
+        print("[!] Customer name cannot be empty.")
+        return
 
-    # Validate that the credit limit is a whole number
+    # Validate that the credit limit is a non-negative whole number
     try:
         new_customer_credit_limit = int(input("Enter the customer's credit limit: "))
+        if new_customer_credit_limit < 0:
+            print("[!] Credit limit cannot be negative.")
+            return
     except ValueError:
         print("Invalid entry. Credit limit must be a whole number.")
         return
@@ -88,8 +94,8 @@ def add_customer():
         connection = sqlite3.connect(DB_FILE)
         cursor = connection.cursor()
 
-        # Prevent duplicate accounts under the same customer name
-        cursor.execute("SELECT * FROM customers WHERE customer_name = ?", (new_customer_name,))
+        # Prevent duplicate accounts under the same customer name (case-insensitive)
+        cursor.execute("SELECT * FROM customers WHERE LOWER(customer_name) = LOWER(?)", (new_customer_name,))
         existing_customer = cursor.fetchone()
 
         if existing_customer is None:

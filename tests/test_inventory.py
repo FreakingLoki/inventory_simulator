@@ -7,7 +7,6 @@ lookups, catalog updates, referential-integrity deletion safeguards, and
 dynamic Brand/Category/Sub-Category creation flows.
 """
 
-import pytest
 from unittest.mock import patch
 import inventory
 

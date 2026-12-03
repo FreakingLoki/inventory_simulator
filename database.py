@@ -34,7 +34,6 @@ def initialize_local_database():
     connection = None
     try:
         connection = sqlite3.connect(DB_FILE)
-        cursor = connection.cursor()
 
         # Load CSV rulebooks into SQLite tables via pandas for SQL-based quote lookups
         if os.path.exists('requirements.csv'):

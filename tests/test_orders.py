@@ -6,7 +6,6 @@ backorder deferral to an incoming restock ETA ('DELAY REQUIRED'), and hard
 rejection ('REJECTED') when total demand exceeds on-hand plus incoming stock.
 """
 
-import pytest
 from datetime import datetime
 import orders
 

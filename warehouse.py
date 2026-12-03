@@ -31,11 +31,21 @@ def add_location():
     rack = input("Rack Number: ").strip()
     level = input("Level (e.g., L1, L2): ").strip().upper()
 
-    location_type = input("Location Type (Pick or Storage): ").strip().capitalize()
+    if not all([building, floor, room, aisle, rack, level]):
+        print("[!] All location coordinate fields are required.")
+        return
 
-    # Validate that pallet capacity is an integer
+    location_type = input("Location Type (Pick or Storage): ").strip().capitalize()
+    if location_type not in ("Pick", "Storage"):
+        print("[!] Invalid location type. Must be 'Pick' or 'Storage'.")
+        return
+
+    # Validate that pallet capacity is a positive integer
     try:
         pallet_capacity = int(input("Pallet Capacity (e.g., 2, 4): "))
+        if pallet_capacity <= 0:
+            print("[!] Pallet capacity must be greater than zero.")
+            return
     except ValueError:
         print("[!] Invalid capacity. Must be a whole number.")
         return
@@ -159,10 +169,16 @@ def update_location():
         print("\nEnter new values, or press Enter to keep the current value.")
         new_type = input(f"Location Type [{location['location_type']}]: ").strip().capitalize() or location[
             'location_type']
+        if new_type not in ("Pick", "Storage"):
+            print("[!] Invalid location type. Must be 'Pick' or 'Storage'.")
+            return
         new_zone = input(f"Room/Zone [{location['room']}]: ").strip().upper() or location['room']
 
         new_cap_input = input(f"Pallet Capacity [{location['pallet_capacity']}]: ").strip()
         new_capacity = int(new_cap_input) if new_cap_input else location['pallet_capacity']
+        if new_capacity <= 0:
+            print("[!] Pallet capacity must be greater than zero.")
+            return
 
         # Persist the updated bin specifications
         cursor.execute("""
