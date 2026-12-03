@@ -1,11 +1,12 @@
 """
-Order Submission, Fulfillment Feasibility & Invoice History Module.
+Order Submission, Soft Allocation Feasibility & Invoice History Module.
 
-Executes the transactional lifecycle of converting quotes into finalized orders:
-validating inventory feasibility and "Push Order Dates" for backordered items,
-locking in point-of-sale prices and fully landed costs (`base_cost + avg_freight_cost`),
-deducting warehouse stock, charging customer credit ledgers, and rendering
-historical sales ledgers and invoices.
+Executes the transactional lifecycle of converting quotes into allocated orders:
+validating Available-To-Promise (ATP) inventory feasibility and "Push Order Dates"
+for backordered items, locking in point-of-sale prices and fully landed costs
+(`base_cost + avg_freight_cost`), soft-allocating warehouse stock (`quantity_allocated`)
+awaiting physical shipment in `fulfillment.py`, charging customer credit ledgers,
+and rendering historical sales ledgers and invoices.
 """
 
 import sqlite3
@@ -38,12 +39,14 @@ def get_next_invoice_number():
 
 def check_order_feasibility(quote_data):
     """
-    Evaluate whether an order can be fulfilled immediately, delayed, or rejected.
+    Evaluate whether an order can be allocated immediately, delayed, or rejected.
 
-    Compares required quantities for the hero item and every accessory against
-    current on-hand stock plus incoming shipments:
-    - If any item exceeds `on_hand + incoming`, the order is rejected.
-    - If any item exceeds `on_hand` alone but is covered by `incoming`, the
+    Computes Available-To-Promise (ATP) stock by subtracting already-allocated
+    units from on-hand stock (`available = inventory - allocated`) and comparing
+    required quantities for the hero item and every accessory against
+    `available` and `available + incoming`:
+    - If any item exceeds `available + incoming`, the order is rejected.
+    - If any item exceeds `available` alone but is covered by `incoming`, the
       order requires a delay and the fulfillment date is pushed to the latest
       `restock_date` across all backordered items.
     - Otherwise, the order is ready for immediate fulfillment today.
@@ -61,22 +64,36 @@ def check_order_feasibility(quote_data):
     requires_delay = False
     hero = quote_data['hero']
     hero_needed = quote_data['quantity']
+    hero_allocated = hero.get('allocated', 0)
+    hero_available = hero['inventory'] - hero_allocated
+    hero_incoming = hero['incoming'] or 0
 
-    # Evaluate hero product stock availability
-    if hero_needed > hero['inventory']:
-        if not hero['incoming'] or hero_needed > (hero['inventory'] + hero['incoming']):
-            return False, None, f"REJECTED: '{hero['name']}' requires {hero_needed}, but warehouse only has {hero['inventory']} on hand and {hero['incoming'] or 0} incoming."
+    # Evaluate hero product unallocated availability and incoming ATP pipeline
+    if hero_needed > hero_available:
+        if not hero_incoming or hero_needed > (hero_available + hero_incoming):
+            return False, None, (
+                f"REJECTED: '{hero['name']}' requires {hero_needed}, but warehouse only has "
+                f"{max(0, hero_available)} available ({hero['inventory']} on hand, {hero_allocated} allocated) "
+                f"and {hero_incoming} incoming."
+            )
         requires_delay = True
         hero_date = datetime.strptime(hero['restock_date'], '%Y-%m-%d') if hero['restock_date'] else datetime.now()
         latest_restock_date = max(latest_restock_date, hero_date)
 
-    # Evaluate each accessory's stock availability and track the latest bottleneck ETA
+    # Evaluate each accessory's unallocated availability and track the latest bottleneck ETA
     if quote_data['accessories'] != "None":
         for acc in quote_data['accessories']:
             acc_needed = math.ceil(quote_data['quantity'] * acc['quantity_multiplier'])
-            if acc_needed > acc['inventory']:
-                if not acc['incoming'] or acc_needed > (acc['inventory'] + acc['incoming']):
-                    return False, None, f"REJECTED: '{acc['name']}' requires {acc_needed}, but warehouse only has {acc['inventory']} on hand and {acc['incoming'] or 0} incoming."
+            acc_allocated = acc.get('allocated', 0)
+            acc_available = acc['inventory'] - acc_allocated
+            acc_incoming = acc['incoming'] or 0
+            if acc_needed > acc_available:
+                if not acc_incoming or acc_needed > (acc_available + acc_incoming):
+                    return False, None, (
+                        f"REJECTED: '{acc['name']}' requires {acc_needed}, but warehouse only has "
+                        f"{max(0, acc_available)} available ({acc['inventory']} on hand, {acc_allocated} allocated) "
+                        f"and {acc_incoming} incoming."
+                    )
                 requires_delay = True
                 acc_date = datetime.strptime(acc['restock_date'], '%Y-%m-%d') if acc['restock_date'] else datetime.now()
                 latest_restock_date = max(latest_restock_date, acc_date)
@@ -88,15 +105,16 @@ def check_order_feasibility(quote_data):
 
 def submit_order(quote_data, customer, grand_total, order_date):
     """
-    Atomically persist a finalized order, deduct stock, and bill the customer.
+    Atomically persist an allocated order, soft-reserve stock, and bill the customer.
 
     Within a single SQLite transaction (with foreign keys enabled):
-    1. Creates the invoice header in `orders`.
+    1. Creates the invoice header in `orders` with `order_status = 'ALLOCATED'`.
     2. Inserts hero and accessory line items into `order_items`, permanently
        locking in both `price_at_sale` and fully landed `cost_at_sale`
        (`base_cost + avg_freight_cost`) for accurate historical gross profit reporting.
-    3. Deducts stock from `inventory_status` (drawing down `quantity_on_hand`
-       first, and spilling any remainder into `quantity_incoming` for pushed orders).
+    3. Soft-allocates stock by incrementing `inventory_status.quantity_allocated`
+       without touching physical `quantity_on_hand` or `quantity_incoming`
+       (physical stock is deducted later upon truck loading via `fulfillment.py`).
     4. Adds `grand_total` to the customer's `unpaid_balance` if not a Guest order.
 
     Rolls back the entire transaction if any database error occurs.
@@ -105,7 +123,7 @@ def submit_order(quote_data, customer, grand_total, order_date):
         quote_data (dict): Quote payload containing hero, quantity, and accessories.
         customer (dict | None): Customer record dict, or None for Guest checkouts.
         grand_total (float): Total dollar value of the finalized order.
-        order_date (str): Fulfillment/invoice date in 'YYYY-MM-DD' format.
+        order_date (str): Target fulfillment/order date in 'YYYY-MM-DD' format.
     """
     connection = sqlite3.connect(DB_FILE)
     cursor = connection.cursor()
@@ -122,33 +140,24 @@ def submit_order(quote_data, customer, grand_total, order_date):
                 VALUES (0, 'GUEST', 0.0, 0.0)
             """)
 
-        # 1. Insert the order header record
-        cursor.execute("INSERT INTO orders (invoice_number, account_number, order_date) VALUES (?, ?, ?)",
-                       (invoice_nbr, acct_num, order_date))
+        # 1. Insert the order header record in ALLOCATED status (awaiting truck loading)
+        cursor.execute(
+            "INSERT INTO orders (invoice_number, account_number, order_date, order_status) VALUES (?, ?, ?, 'ALLOCATED')",
+            (invoice_nbr, acct_num, order_date)
+        )
 
-        def deduct_inventory(item_id, qty_needed):
+        def allocate_inventory(item_id, qty_needed):
             """
-            Deduct required units from on-hand stock, spilling into incoming stock if needed.
+            Soft-allocate required units without deducting physical on-hand stock.
 
             Args:
-                item_id (int): Product ID to deduct.
-                qty_needed (float | int): Quantity to allocate/deduct.
+                item_id (int): Product ID to soft-reserve.
+                qty_needed (float | int): Quantity to add to `quantity_allocated`.
             """
-            cursor.execute("SELECT quantity_on_hand, quantity_incoming FROM inventory_status WHERE product_id = ?",
-                           (item_id,))
-            on_hand, incoming = cursor.fetchone()
-            if qty_needed <= on_hand:
-                cursor.execute(
-                    "UPDATE inventory_status SET quantity_on_hand = quantity_on_hand - ? WHERE product_id = ?",
-                    (qty_needed, item_id))
-            else:
-                # Zero out on-hand stock and reserve the shortfall from the incoming pipeline
-                remainder = qty_needed - on_hand
-                cursor.execute("""
-                    UPDATE inventory_status 
-                    SET quantity_on_hand = 0, quantity_incoming = quantity_incoming - ? 
-                    WHERE product_id = ?
-                """, (remainder, item_id))
+            cursor.execute(
+                "UPDATE inventory_status SET quantity_allocated = quantity_allocated + ? WHERE product_id = ?",
+                (qty_needed, item_id)
+            )
 
         # 2. Log the hero product line item with locked-in POS price and landed cost
         hero_id = int(quote_data['hero']['id'])
@@ -157,9 +166,9 @@ def submit_order(quote_data, customer, grand_total, order_date):
             "INSERT INTO order_items (invoice_number, product_id, quantity, price_at_sale, cost_at_sale) VALUES (?, ?, ?, ?, ?)",
             (invoice_nbr, hero_id, quote_data['quantity'], quote_data['hero']['price'], hero_landed_cost)
         )
-        deduct_inventory(hero_id, quote_data['quantity'])
+        allocate_inventory(hero_id, quote_data['quantity'])
 
-        # 3. Log each accessory line item and deduct its inventory
+        # 3. Log each accessory line item and soft-allocate its inventory
         if quote_data['accessories'] != "None":
             for acc in quote_data['accessories']:
                 acc_id = int(acc['id'])
@@ -171,7 +180,7 @@ def submit_order(quote_data, customer, grand_total, order_date):
                     "INSERT INTO order_items (invoice_number, product_id, quantity, price_at_sale, cost_at_sale) VALUES (?, ?, ?, ?, ?)",
                     (invoice_nbr, acc_id, qty_needed, acc['price'], acc_landed_cost)
                 )
-                deduct_inventory(acc_id, qty_needed)
+                allocate_inventory(acc_id, qty_needed)
 
         # 4. Update the customer's unpaid balance ledger (skipped for Guest checkouts)
         if customer:
@@ -179,8 +188,8 @@ def submit_order(quote_data, customer, grand_total, order_date):
                            (grand_total, acct_num))
 
         connection.commit()
-        print(f"\n[SUCCESS] Invoice #{invoice_nbr} successfully logged for {order_date}.")
-        print(f"Inventory updated and ${grand_total:,.2f} charged to record.")
+        print(f"\n[SUCCESS] Invoice #{invoice_nbr} successfully logged for {order_date} (Status: ALLOCATED).")
+        print(f"Stock soft-allocated (awaiting truck loading) and ${grand_total:,.2f} charged to record.")
     except sqlite3.Error as e:
         connection.rollback()
         print(f"Transaction failed! Changes rolled back. Error: {e}")
@@ -301,8 +310,8 @@ def get_invoice_data(invoice_number):
         connection.row_factory = sqlite3.Row
         cursor = connection.cursor()
         sql_query = """
-            SELECT o.invoice_number, o.order_date as date, o.account_number, 
-                   b.brand_name as brand, p.product_name as name, 
+            SELECT o.invoice_number, o.order_date as date, o.order_status, o.shipped_date,
+                   o.account_number, b.brand_name as brand, p.product_name as name, 
                    oi.quantity, p.unit, (oi.quantity * oi.price_at_sale) as line_total,
                    c.customer_name
             FROM orders o
@@ -337,10 +346,15 @@ def display_invoice(invoice_data):
     # Extract shared header metadata from the first line item
     header = invoice_data[0]
     customer = header['customer_name'] if header['customer_name'] else "GUEST"
+    status = header.get('order_status', 'SHIPPED')
+    shipped_date = header.get('shipped_date')
 
     print("\n" + "=" * 60)
     print(f"{'INVOICE: #' + str(header['invoice_number']):^60}")
     print(f"{'Date: ' + header['date']:^60}")
+    print(f"{'Status: ' + status:^60}")
+    if shipped_date:
+        print(f"{'Shipped: ' + shipped_date:^60}")
     print(f"{'Customer: ' + customer:^60}")
     print("=" * 60)
 
@@ -374,7 +388,7 @@ def get_recent_orders_summary():
         connection.row_factory = sqlite3.Row
         cursor = connection.cursor()
         sql_query = """
-            SELECT o.invoice_number, o.order_date as date, 
+            SELECT o.invoice_number, o.order_date as date, o.order_status as status,
                    COALESCE(c.customer_name, 'GUEST') as customer,
                    SUM(oi.quantity * oi.price_at_sale) as order_total
             FROM orders o
@@ -400,15 +414,15 @@ def display_order_ledger(summary_data):
     Args:
         summary_data (list[dict]): Order summary rows from `get_recent_orders_summary()`.
     """
-    print("\n" + "=" * 70)
-    print(f"{'SALES LEDGER / ORDER HISTORY':^70}")
-    print("=" * 70)
-    print(f"{'INV #':<10} | {'Date':<12} | {'Customer':<25} | {'Total'}")
-    print("-" * 70)
+    print("\n" + "=" * 82)
+    print(f"{'SALES LEDGER / ORDER HISTORY':^82}")
+    print("=" * 82)
+    print(f"{'INV #':<10} | {'Date':<12} | {'Status':<10} | {'Customer':<25} | {'Total'}")
+    print("-" * 82)
     for row in summary_data:
-        print(f"{row['invoice_number']:<10} | {row['date']:<12} | "
+        print(f"{row['invoice_number']:<10} | {row['date']:<12} | {row['status']:<10} | "
               f"{row['customer']:<25} | ${row['order_total']:>10,.2f}")
-    print("=" * 70)
+    print("=" * 82)
 
 
 def order_history_manager():

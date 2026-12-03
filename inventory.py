@@ -41,6 +41,32 @@ def get_stock_level(product_id):
             connection.close()
 
 
+def get_allocation_level(product_id):
+    """
+    Retrieve the current soft-allocated quantity for a specific product.
+
+    Args:
+        product_id (int | str): Catalog ID of the product.
+
+    Returns:
+        int | None: Quantity currently reserved by open allocated orders, or
+                    None if not found or a database error occurs.
+    """
+    connection = None
+    try:
+        connection = sqlite3.connect(DB_FILE)
+        connection.row_factory = sqlite3.Row
+        cursor = connection.cursor()
+        cursor.execute("SELECT quantity_allocated FROM inventory_status WHERE product_id = ?", (product_id,))
+        item = cursor.fetchone()
+        return item['quantity_allocated'] if item else None
+    except sqlite3.Error as e:
+        print(f"Error: {e}")
+    finally:
+        if connection:
+            connection.close()
+
+
 def get_restock_info(product_id):
     """
     Retrieve incoming shipment quantity and expected restock date for a product.
@@ -213,16 +239,17 @@ def cycle_count():
     cursor = connection.cursor()
 
     try:
-        # Retrieve current system stock level for comparison
-        cursor.execute("SELECT quantity_on_hand FROM inventory_status WHERE product_id = ?", (product_id,))
+        # Retrieve current system stock and soft-allocated levels for comparison
+        cursor.execute("SELECT quantity_on_hand, quantity_allocated FROM inventory_status WHERE product_id = ?", (product_id,))
         result = cursor.fetchone()
 
         if not result:
             print(f"[!] Product ID {product_id} not found.")
             return
 
-        current_stock = result[0]
-        print(f"System shows {current_stock} units on hand.")
+        current_stock, allocated = result
+        available = max(0, current_stock - allocated)
+        print(f"System shows {current_stock} units on hand ({allocated} allocated, {available} available).")
 
         # Capture physical floor count and reconcile any variance
         try:
@@ -230,6 +257,11 @@ def cycle_count():
             if new_stock < 0:
                 print("[!] Physical count cannot be negative.")
                 return
+            if new_stock < allocated:
+                print(
+                    f"[!] WARNING: New physical count ({new_stock}) is below currently allocated stock ({allocated}). "
+                    "Review open orders in Fulfillment."
+                )
             if new_stock != current_stock:
                 cursor.execute("UPDATE inventory_status SET quantity_on_hand = ? WHERE product_id = ?",
                                (new_stock, product_id))
@@ -538,7 +570,7 @@ def view_product():
                 SELECT 
                     p.product_id, b.brand_name, c.category_name, sc.sub_category_name, 
                     p.product_name, p.sub_type, p.unit, p.unit_price, p.units_per_pallet,
-                    i.quantity_on_hand, i.quantity_incoming, i.expected_restock_date,
+                    i.quantity_on_hand, i.quantity_allocated, i.quantity_incoming, i.expected_restock_date,
                     COALESCE(SUM(oi.quantity), 0) as total_sold
                 FROM products p
                 JOIN brands b ON p.brand_id = b.brand_id
@@ -576,6 +608,7 @@ def view_product():
         ]
 
         # Format and print the product profile card
+        available_qty = max(0, product['quantity_on_hand'] - product['quantity_allocated'])
         print(f"\n==========================================================")
         print(f" ITEM PROFILE: #{product['product_id']} | {product['brand_name']}")
         print(f"==========================================================")
@@ -587,6 +620,8 @@ def view_product():
         print(f" INVENTORY STATUS")
         print(f"----------------------------------------------------------")
         print(f" On-Hand     : {product['quantity_on_hand']} {product['unit']}s")
+        print(f" Allocated   : {product['quantity_allocated']} {product['unit']}s")
+        print(f" Available   : {available_qty} {product['unit']}s")
 
         incoming_str = f"{product['quantity_incoming']} (ETA: {product['expected_restock_date']})" if product[
                                                                                                           'quantity_incoming'] > 0 else "0"
@@ -874,10 +909,11 @@ def remove_sub_category():
 
 def check_stock_status():
     """
-    Display a quick stock-on-hand and incoming restock ETA lookup for a product.
+    Display a quick stock-on-hand, allocated, available, and incoming restock ETA lookup.
 
-    Delegates database reads to `get_stock_level()` and `get_restock_info()`
-    for a lightweight operational check without pulling full catalog/sales JOINs.
+    Delegates database reads to `get_stock_level()`, `get_allocation_level()`,
+    and `get_restock_info()` for a lightweight operational check without pulling
+    full catalog/sales JOINs.
     """
     print("\n--- Quick Stock & Restock ETA Check ---")
     product_id = input("Enter Product ID: ").strip()
@@ -887,8 +923,10 @@ def check_stock_status():
         print(f"[!] Product ID {product_id} not found in inventory.")
         return
 
+    allocated = get_allocation_level(product_id) or 0
+    available = max(0, on_hand - allocated)
     incoming, restock_date = get_restock_info(product_id)
-    print(f"Product #{product_id} | On-Hand: {on_hand} units")
+    print(f"Product #{product_id} | On-Hand: {on_hand} units | Allocated: {allocated} | Available: {available}")
     if incoming and incoming > 0:
         print(f"Incoming Shipment: {incoming} units (ETA: {restock_date or 'TBD'})")
     else:

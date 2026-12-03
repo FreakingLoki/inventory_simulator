@@ -295,7 +295,7 @@ def generate_quote(product_id):
                    sc.sub_category_name as sub_category, p.product_name as name, 
                    p.sub_type, p.unit, p.unit_price as price, 
                    p.base_cost, p.avg_freight_cost, -- NEW COST COLUMNS
-                   i.quantity_on_hand as inventory, 
+                   i.quantity_on_hand as inventory, i.quantity_allocated as allocated,
                    i.quantity_incoming as incoming, i.expected_restock_date as restock_date
             FROM products p
             JOIN brands b ON p.brand_id = b.brand_id
@@ -326,7 +326,7 @@ def generate_quote(product_id):
             SELECT p.product_id as id, b.brand_name as brand, p.product_name as name, 
                    p.unit_price as price, 
                    p.base_cost, p.avg_freight_cost, -- NEW COST COLUMNS
-                   i.quantity_on_hand as inventory, 
+                   i.quantity_on_hand as inventory, i.quantity_allocated as allocated,
                    i.quantity_incoming as incoming, i.expected_restock_date as restock_date, 
                    sc.sub_category_name as sub_category, p.unit, p.sub_type
             FROM products p
@@ -384,20 +384,28 @@ def generate_quote(product_id):
                     final_accessories.append(acc_dict)
 
         # --- Smart Inventory Shortage Checks ---
-        # Flag hero shortage and include incoming restock ETA if a shipment is scheduled
-        if final_hero_qty > item['inventory']:
+        # Compare against unallocated available stock (on_hand - allocated)
+        hero_avail = max(0, item['inventory'] - item['allocated'])
+        if final_hero_qty > hero_avail:
             in_qty, in_date = item['incoming'], item['restock_date']
-            msg = f"MAIN ITEM: {item['name']} - Need {final_hero_qty}, only {item['inventory']} on hand."
+            msg = (
+                f"MAIN ITEM: {item['name']} - Need {final_hero_qty}, only {hero_avail} available "
+                f"({item['inventory']} on hand, {item['allocated']} allocated)."
+            )
             if in_qty and int(in_qty) > 0:
                 msg += f" ({in_qty} arriving {in_date})"
             stock_warnings.append(msg)
 
-        # Flag shortages across all quoted accessories
+        # Flag shortages across all quoted accessories using unallocated stock
         if final_accessories != "None":
             for acc in final_accessories:
                 needed = math.ceil(final_hero_qty * acc['quantity_multiplier'])
-                if needed > acc['inventory']:
-                    msg = f"ACCESSORY: {acc['name']} - Need {needed}, only {acc['inventory']} on hand."
+                acc_avail = max(0, acc['inventory'] - acc['allocated'])
+                if needed > acc_avail:
+                    msg = (
+                        f"ACCESSORY: {acc['name']} - Need {needed}, only {acc_avail} available "
+                        f"({acc['inventory']} on hand, {acc['allocated']} allocated)."
+                    )
                     if acc['incoming'] and int(acc['incoming']) > 0:
                         msg += f" ({acc['incoming']} arriving {acc['restock_date']})"
                     stock_warnings.append(msg)
