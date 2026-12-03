@@ -91,6 +91,18 @@ bin assignments, new products can be slotted immediately upon creation, and `see
 `seeding/mass_putaway.py` (orchestrated via `seeding/create_fictional_data.py`) provide bulk layout generation and
 initial slotting.
 
+### Order Allocation vs. Fulfillment (Shipping & Pick Tickets)
+To keep system inventory aligned with physical warehouse floor space, orders are split into two distinct stages:
+- **Soft Allocation (`orders.py`):** Submitting a quote validates Available-To-Promise (ATP) stock
+(`(on_hand - allocated) + incoming`), logs the order as `ALLOCATED`, and increments `quantity_allocated` without
+prematurely deducting physical stock or mutating incoming PO counts.
+- **Geographically Sorted Pick Tickets (`fulfillment.py`):** Warehouse selectors can view the open allocation queue
+(`READY TO SHIP` vs. `AWAITING STOCK`) and generate Pick Tickets sorted by `building -> floor -> room -> aisle -> rack -> level`
+from `warehouse_locations`.
+- **Hard Fulfillment & Cancellation (`fulfillment.py`):** Shipping an order atomically verifies physical `quantity_on_hand`,
+deducts floor stock, releases `quantity_allocated`, and records `order_status = 'SHIPPED'` with `shipped_date`. Unshipped
+allocations can also be cancelled cleanly, releasing reserved stock and refunding the customer's unpaid balance.
+
 ## Technical Architecture
 
 ### The Stack
@@ -104,10 +116,10 @@ categories can exist without products.
 - **`products`:** The core catalog containing static descriptions (`id`, `brand_id`, `sub_category_id`, `name`,
 `sub_type`, `unit`, `unit_price`, `base_cost`, `avg_freight_cost`, `units_per_pallet`).
 - **`inventory_status`:** The logistical layer tracking fluid data independently (`product_id`, `quantity_on_hand`,
-`quantity_incoming`, `expected_restock_date`).
+`quantity_allocated`, `quantity_incoming`, `expected_restock_date`).
 - **`customers` & `payments`:** Client profiles, active credit/balance ledgers, and immutable payment transaction records.
-- **`orders` & `order_items`:** Transactional headers and specific line items tracking historical point-of-sale prices
-and locked-in landed costs.
+- **`orders` & `order_items`:** Transactional headers (`invoice_number`, `account_number`, `order_date`, `order_status`,
+`shipped_date`) and specific line items tracking historical point-of-sale prices and locked-in landed costs.
 - **`warehouse_locations` & `product_locations`:** The physical facility grid (buildings, floors, rooms, aisles, racks,
 levels, pallet capacities, and unique barcodes) and the "Putaway" junction table mapping products to Primary Pick and
 Overstock bins with calculated unit capacities.
@@ -167,8 +179,34 @@ contain functions and classes related to their concerns:
 - `orders.py`: Houses order history functions and invoice lookup/management tools.
 - `quotes.py`: Contains all quote generation logic.
 - `warehouse.py`: Manages physical bin location CRUD, putaway assignments, capacity synchronization, and bin removal.
+- `fulfillment.py`: Handles open allocation queues, geographically sorted pick tickets, Hard Fulfillment shipping, and order cancellations.
 
 This modular approach significantly improves both readability and maintainability.
+
+### Keeping Derived Warehouse Capacities Synchronized
+When `product_locations` was introduced, each bin's `max_unit_capacity` was computed as a derived value
+(`units_per_pallet * pallet_capacity`) from two independent tables edited in two separate modules (`inventory.py` and
+`warehouse.py`). Whenever a user updated a product's pallet multiplier or resized a rack's pallet capacity, previously
+mapped bins retained stale unit limits. I resolved this by adding cross-table recalculation directly inside both
+`inventory.update_product()` and `warehouse.update_location()`, enforcing a single Primary Pick bin per SKU, and adding
+`remove_product_from_bin()` so occupied racks can be cleanly unassigned before decommissioning.
+
+### Schema Drift & The Category-Blind Migration Bug
+During a full codebase and database audit, two subtle data-integrity bugs surfaced: first, adding `units_per_pallet` to
+the live SQLite database without updating `migrations/schema.sql` and `tests/conftest.py` caused fresh database builds
+and catalog tests to fall out of sync; second, `migrations/migrate.py` looked up `sub_category_id` by name alone without
+scoping by `category_id`, which accidentally mapped every `Hero` product across Siding, Roofing, and Insulation onto
+`Sheetrock > Hero`. I fixed the migration query scoping, added an idempotent `ensure_schema_updates()` upgrade check at
+application startup (`database.py`), and locked these behaviors down with automated regression tests.
+
+### The Soft Allocation vs. Hard Fulfillment Architecture
+In earlier versions of the simulator, submitting an order immediately deducted `quantity_on_hand` and even decremented
+`quantity_incoming` for backordered items. That created a real-world timing discrepancy—making warehouse space look empty
+while pallets were still sitting on the floor—and made cancelling or auditing backordered shipments error-prone. Splitting
+the lifecycle into **Soft Allocation** (`quantity_allocated` + Available-To-Promise checks of `(on_hand - allocated) + incoming`
+in `orders.py` and `quotes.py`) and **Hard Fulfillment** (verifying physical stock, printing bin-sorted pick tickets,
+and deducting `quantity_on_hand` only at truck loading in `fulfillment.py`) keeps physical floor counts accurate and makes
+order cancellations completely reversible.
 
 ## Planned Future Features
 
@@ -178,21 +216,12 @@ a suite of data analysis tools. I plan to build automated reporting that visuali
 variance, and historical sales trends for the simulated business.
 
 ### Advanced Inventory Control Tools
-While basic inventory manipulation and physical bin capacity tracking are built, I still need to add a "generate
-purchase order" flow and a "cycle count book" generator that randomly selects a group of items and requests the
-inventory control worker to go out and physically count them.
+While basic inventory manipulation, physical bin capacity tracking, and geographically sorted Pick Tickets are built, I
+still need to add a "generate purchase order" flow and a "cycle count book" generator that randomly selects a group of
+items and requests the inventory control worker to go out and physically count them.
 
-I also plan to build seasonal space reallocation and pick-path optimization on top of the warehouse mapping layer,
-allowing staff to shift bin allocations as demand changes and generate geographically optimized pick tickets for order
-selectors.
-
-### Order Allocation vs. Fulfillment
-A big issue I've encountered in the industry is the timing discrepancy between items being ordered and physically
-delivered. When an operational system immediately deducts "on-hand" inventory upon order generation, the warehouse
-appears to have open space while the physical pallets are actually still sitting on the floor waiting for a truck.
-
-To prevent this issue, I plan to redesign the order stage to implement **Soft Allocation** (reserving stock to prevent
-double-selling) and **Hard Fulfillment** (deducting stock only when it is loaded on a delivery truck for shipment).
+I also plan to build seasonal space reallocation on top of the warehouse mapping layer, allowing staff to shift bin
+allocations dynamically as seasonal demand changes.
 
 ### Role-Based Access Control (RBAC)
 This application is growing into a full Warehouse Management System (WMS), meaning it could theoretically be used by
