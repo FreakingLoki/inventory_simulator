@@ -51,10 +51,11 @@ Users can choose between four methods for calculating quotes:
 - **Skip:** Quickly generates a quote for only the main product without recommending add-ons
 
 ### Inventory Seeding and Randomization
-Early in development, the application utilized a tool for seeding flat `products.csv` files with generated building
-products to enable easier addition of new lines. Along with `randomize_inventory.py`, these scripts simulated realistic
-warehouse stock counts and incoming delivery dates, which were eventually migrated into the permanent SQLite relational
-database.
+All synthetic dataset generators and warehouse layout utilities live in the `seeding/` package (`seed_inventory.py`,
+`randomize_inventory.py`, `generate_warehouse.py`, and `mass_putaway.py`), with CSV datasets and operational rulebooks
+organized under `data/`. You can run `python seeding/create_fictional_data.py` to interactively rebuild the entire
+simulated warehouse environment (CSVs, 3NF SQLite database, physical bin grid, and initial putaway) or run individual
+steps on demand.
 
 ### Order History
 When a user generates a quote for a customer, they have the option to modify, discard, or submit the quote as a
@@ -86,8 +87,9 @@ unique RF-scannable barcodes (`BUILDING-FLOOR-ROOM-AISLE-RACK-LEVEL`), distingui
 (`units_per_pallet * pallet_capacity`), enforced single primary pick slots per SKU, and automatic capacity
 recalculation whenever either a product's pallet multiplier or a bin's pallet capacity changes.
 - **Catalog Integration & Batch Utilities:** Product lookups (`view_product()`) display live Primary Pick and Overstock
-bin assignments, new products can be slotted immediately upon creation, and `generate_warehouse.py` / `mass_putaway.py`
-provide bulk layout generation and initial slotting.
+bin assignments, new products can be slotted immediately upon creation, and `seeding/generate_warehouse.py` /
+`seeding/mass_putaway.py` (orchestrated via `seeding/create_fictional_data.py`) provide bulk layout generation and
+initial slotting.
 
 ## Technical Architecture
 
@@ -110,8 +112,8 @@ and locked-in landed costs.
 levels, pallet capacities, and unique barcodes) and the "Putaway" junction table mapping products to Primary Pick and
 Overstock bins with calculated unit capacities.
 
-The `requirements.csv` and `category_rules.csv` continue to serve as the local "rulebooks" determining how many
-accessories map to hero products and how color matching is handled per material type.
+The `data/requirements.csv` and `data/category_rules.csv` continue to serve as the local "rulebooks" determining how
+many accessories map to hero products and how color matching is handled per material type.
 
 ### Environment Safety
 The application features a function called `check_setup()` which verifies the local instance of the virtual environment
@@ -231,7 +233,12 @@ To run this project locally, follow these steps:
    python main.py
    ```
 
-5. **Run the Test Suite**
+5. **Generate or Rebuild Fictional Simulation Data (Optional)**
+   ```bash
+   python seeding/create_fictional_data.py
+   ```
+
+6. **Run the Test Suite**
    ```bash
    pytest tests/
    ```
