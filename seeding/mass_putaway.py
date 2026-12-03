@@ -6,10 +6,12 @@ Automatically assigns every unassigned catalog product to an available empty
 location in `product_locations` with its dynamically computed `max_unit_capacity`.
 """
 
+import os
 import sqlite3
 
-# Path to the primary normalized SQLite database file
-DB_FILE = 'wms_normalized.db'
+# Resolve the normalized SQLite database path relative to the project root
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DB_FILE = os.path.join(PROJECT_ROOT, 'wms_normalized.db')
 
 
 def mass_putaway():

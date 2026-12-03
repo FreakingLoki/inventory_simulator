@@ -8,27 +8,35 @@ migration to generate realistic starting data.
 """
 
 # ----- IMPORTS SECTION -----
+import os
 import random
 import math
 import pandas as pd
 from datetime import datetime, timedelta
+
+# Resolve CSV paths inside data/ relative to the project root
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DATA_DIR = os.path.join(PROJECT_ROOT, 'data')
+PRODUCTS_CSV = os.path.join(DATA_DIR, 'products.csv')
+REQUIREMENTS_CSV = os.path.join(DATA_DIR, 'requirements.csv')
+DELIVERY_RULES_CSV = os.path.join(DATA_DIR, 'delivery_rules.csv')
 
 
 # ----- FUNCTIONS DEFINITIONS -----
 
 def randomize_inventory():
     """
-    Randomize on-hand and incoming stock levels in `products.csv`.
+    Randomize on-hand and incoming stock levels in `data/products.csv`.
 
     Hero products are assigned stock between `min_stock` and a full truckload
     (`unit_per_truck`), with a 50% probability of an incoming shipment scheduled
     5–10 years in the future. Accessory stock and incoming shipments are then
     scaled proportionally to their parent brand's hero product using
-    `requirements.csv` multipliers plus random variance.
+    `data/requirements.csv` multipliers plus random variance.
     """
-    products_df = pd.read_csv('products.csv')
-    reqs_df = pd.read_csv('requirements.csv')
-    rules_df = pd.read_csv('delivery_rules.csv')
+    products_df = pd.read_csv(PRODUCTS_CSV)
+    reqs_df = pd.read_csv(REQUIREMENTS_CSV)
+    rules_df = pd.read_csv(DELIVERY_RULES_CSV)
 
     # Build a fast lookup dictionary: {category: {'unit_per_truck': ..., 'min_stock': ...}}
     rules_lookup = rules_df.set_index('category').to_dict('index')
@@ -84,8 +92,8 @@ def randomize_inventory():
                     products_df.at[index, 'incoming'] = 0
                     products_df.at[index, 'restock_date'] = "0/00/0000"
 
-    # Persist the randomized inventory figures back to products.csv
-    products_df.to_csv('products.csv', index=False)
+    # Persist the randomized inventory figures back to data/products.csv
+    products_df.to_csv(PRODUCTS_CSV, index=False)
     print(f"Success! {len(products_df)} inventory levels randomized.")
 
 

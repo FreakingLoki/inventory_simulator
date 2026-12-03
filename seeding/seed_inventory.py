@@ -10,6 +10,13 @@ Products are assigned structured ID blocks by category and brand tier.
 # ----- IMPORTS SECTION -----
 
 import csv
+import os
+
+# Resolve project data directory relative to this script so it works from any working directory
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DATA_DIR = os.path.join(PROJECT_ROOT, 'data')
+PRODUCTS_CSV = os.path.join(DATA_DIR, 'products.csv')
+REQUIREMENTS_CSV = os.path.join(DATA_DIR, 'requirements.csv')
 
 
 # ----- CLASS DEFINITIONS -----
@@ -101,7 +108,7 @@ class SidingCategory(BaseCategory):
         }
         # Standard color palette shared by vinyl panels and matching trim accessories
         standard_colors = ["Snow White", "Pebble", "Sandstone", "Midnight Blue", "Sage Green", "Honeycrisp", "Iron Grey",
-                           "Sky Blue", "Coffe", "Olive", "Burgundy", "Sunset"]
+                           "Sky Blue", "Coffee", "Olive", "Burgundy", "Sunset"]
 
         # 1. Generate "Hero" vinyl siding panels across all profiles and colors
         for profile, price in profiles.items():
@@ -286,15 +293,21 @@ def write_requirements():
         {"category": "Insulation", "required_accessory": "Insulation Support Wires", "quantity_multiplier": 0.10}
     ]
 
-    with open('requirements.csv', 'w', newline='') as f:
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with open(REQUIREMENTS_CSV, 'w', newline='', encoding='utf-8') as f:
         writer = csv.DictWriter(f, fieldnames=["category", "required_accessory", "quantity_multiplier"])
         writer.writeheader()
         writer.writerows(reqs)
 
 
-# ----- EXECUTION BLOCK -----
+def seed_catalog():
+    """
+    Generate the full synthetic building-products catalog and requirements CSVs.
 
-if __name__ == "__main__":
+    Instantiates category generators across all configured brand tiers, writes
+    the resulting catalog to `data/products.csv`, and writes the default quote
+    accessory multipliers to `data/requirements.csv`.
+    """
     all_data = []
 
     # Define brand tiers and their reserved catalog ID ranges per product category
@@ -326,13 +339,20 @@ if __name__ == "__main__":
             insul.generate_insulation()
             all_data.extend(insul.products)
 
-    # Export generated product catalog to products.csv
+    # Export generated product catalog to data/products.csv
     if all_data:
-        with open('products.csv', 'w', newline='') as f:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(PRODUCTS_CSV, 'w', newline='', encoding='utf-8') as f:
             writer = csv.DictWriter(f, fieldnames=all_data[0].keys())
             writer.writeheader()
             writer.writerows(all_data)
         print(f"Success! {len(all_data)} products generated using Class-Based logic.")
 
-    # Export standard quote multipliers to requirements.csv
+    # Export standard quote multipliers to data/requirements.csv
     write_requirements()
+
+
+# ----- EXECUTION BLOCK -----
+
+if __name__ == "__main__":
+    seed_catalog()

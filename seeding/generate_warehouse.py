@@ -7,11 +7,13 @@ Racks 1–30, Levels 1–3). Level 1 bins are designated as 2-pallet Pick faces,
 while Levels 2–3 serve as 4-pallet bulk Storage racks.
 """
 
+import os
 import sqlite3
 import string
 
-# Path to the primary normalized SQLite database file
-DB_FILE = 'wms_normalized.db'
+# Resolve the normalized SQLite database path relative to the project root
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DB_FILE = os.path.join(PROJECT_ROOT, 'wms_normalized.db')
 
 
 def generate_warehouse():
