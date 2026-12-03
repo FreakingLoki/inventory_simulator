@@ -1,12 +1,13 @@
 """
-Unit Tests for Order Feasibility & Push-Date Logic (`orders.check_order_feasibility`).
+Unit Tests for Order Feasibility, Quote Actions, and Invoice History (`orders.py`).
 
-Verifies the three fulfillment outcomes: immediate approval ('READY NOW'),
-backorder deferral to an incoming restock ETA ('DELAY REQUIRED'), and hard
-rejection ('REJECTED') when total demand exceeds on-hand plus incoming stock.
+Verifies feasibility outcomes (`READY NOW`, `DELAY REQUIRED`, `REJECTED`) across
+hero and accessory items with Soft Allocation awareness, `start_quote_flow()` and
+`handle_quote_actions()` interactive gates, and invoice/sales ledger reporting.
 """
 
 from datetime import datetime
+from unittest.mock import patch
 import orders
 
 
@@ -100,3 +101,153 @@ def test_order_feasibility_accounts_for_allocated_stock(mock_db):
     assert possible is False
     assert "REJECTED" in status
     assert "50 allocated" in status
+
+
+def test_order_feasibility_accessory_delay_and_rejection():
+    """Verify accessories control push-date bottlenecking and hard rejections."""
+    hero = {'id': 100001, 'name': 'Double-4 Siding', 'inventory': 87, 'allocated': 0, 'incoming': 62, 'restock_date': '2030-04-28'}
+    # Accessory needs 10*2=20; 10 available + 15 incoming = 25 -> DELAY to later accessory date (2030-06-15)
+    delayed_acc = {'id': 100002, 'name': 'J-Channel', 'inventory': 10, 'allocated': 0, 'incoming': 15, 'restock_date': '2030-06-15', 'quantity_multiplier': 2.0}
+    possible, order_date, status = orders.check_order_feasibility({'hero': hero, 'quantity': 10, 'accessories': [delayed_acc]})
+    assert possible is True
+    assert status == "DELAY REQUIRED"
+    assert order_date == '2030-06-15'
+
+    # Accessory needs 100*2=200 > 10 + 15 = 25 -> REJECTED
+    short_acc = {'id': 100002, 'name': 'J-Channel', 'inventory': 10, 'allocated': 0, 'incoming': 15, 'restock_date': '2030-06-15', 'quantity_multiplier': 2.0}
+    possible, _, status = orders.check_order_feasibility({'hero': hero, 'quantity': 100, 'accessories': [short_acc]})
+    assert possible is False
+    assert "REJECTED: 'J-Channel'" in status
+
+
+# --- Invoice & Sales Ledger History Tests ---
+
+def _seed_sample_orders(mock_db):
+    """Seed one registered customer order (SHIPPED) and one Guest order (ALLOCATED)."""
+    cursor = mock_db.cursor()
+    cursor.executescript("""
+        INSERT INTO customers (account_number, customer_name, credit_limit, unpaid_balance)
+        VALUES (0, 'GUEST', 0.0, 0.0),
+               (1001, 'Delta Lumber', 10000.0, 2520.0);
+
+        INSERT INTO orders (invoice_number, account_number, order_date, order_status, shipped_date)
+        VALUES (1001, 1001, '2030-01-10', 'SHIPPED', '2030-01-12'),
+               (1002, 0, '2030-02-01', 'ALLOCATED', NULL);
+
+        INSERT INTO order_items (invoice_number, product_id, quantity, price_at_sale, cost_at_sale)
+        VALUES (1001, 100001, 10, 252.0, 165.0),
+               (1002, 100001, 5, 252.0, 165.0);
+    """)
+    mock_db.commit()
+
+
+def test_get_and_display_invoice_and_ledger(mock_db, capsys):
+    """Verify invoice lookups, formatted receipts, and sales ledger rendering."""
+    _seed_sample_orders(mock_db)
+
+    # Non-existent invoice
+    assert orders.get_invoice_data(9999) is None
+    orders.display_invoice(None)
+    assert "No invoice data" in capsys.readouterr().out
+
+    # Registered shipped invoice
+    inv_1001 = orders.get_invoice_data(1001)
+    assert inv_1001 is not None
+    orders.display_invoice(inv_1001)
+    out_1001 = capsys.readouterr().out
+    assert "INVOICE: #1001" in out_1001
+    assert "Status: SHIPPED" in out_1001
+    assert "Shipped: 2030-01-12" in out_1001
+    assert "Customer: Delta Lumber" in out_1001
+    assert "2,520.00" in out_1001
+
+    # Recent orders summary + ledger display
+    summary = orders.get_recent_orders_summary()
+    assert [row['invoice_number'] for row in summary] == [1002, 1001]
+    assert summary[0]['customer'] == 'GUEST'
+    assert summary[0]['status'] == 'ALLOCATED'
+
+    orders.display_order_ledger(summary)
+    ledger_out = capsys.readouterr().out
+    assert "SALES LEDGER / ORDER HISTORY" in ledger_out
+    assert "Delta Lumber" in ledger_out
+    assert "GUEST" in ledger_out
+
+
+def test_order_history_manager_flows(mock_db, capsys):
+    """Verify `order_history_manager()` handles empty state, invoice drill-down, missing ID, and quit."""
+    # Empty history exits cleanly
+    orders.order_history_manager()
+    assert "No order history found" in capsys.readouterr().out
+
+    # Seed orders and test: inspect 1001 -> press enter -> enter invalid 9999 -> 'q' to quit
+    _seed_sample_orders(mock_db)
+    with patch('builtins.input', side_effect=['1001', '', '9999', 'q']):
+        orders.order_history_manager()
+    out = capsys.readouterr().out
+    assert "INVOICE: #1001" in out
+    assert "Invoice #9999 not found" in out
+
+
+# --- Interactive Quote Flow & Action Gates Tests ---
+
+def test_start_quote_flow_guards_and_delegation(capsys):
+    """Verify `start_quote_flow()` validates Product ID, warns on missing customer, and delegates Guest."""
+    # Blank product ID
+    with patch('builtins.input', side_effect=['']):
+        orders.start_quote_flow()
+    assert "Invalid Product ID" in capsys.readouterr().out
+
+    # Invalid customer account number warns and returns without calling generate_quote
+    with patch('builtins.input', side_effect=['100001', '9999']), \
+         patch('customers.find_customer', return_value=None), \
+         patch('quotes.generate_quote') as mock_gen:
+        orders.start_quote_flow()
+    assert "Customer Account #9999 not found" in capsys.readouterr().out
+    mock_gen.assert_not_called()
+
+    # Valid Guest ('0') delegates to generate_quote and handle_quote_actions
+    fake_quote = {'hero': {'id': 100001, 'price': 252.0}, 'quantity': 2, 'accessories': "None", 'warnings': []}
+    with patch('builtins.input', side_effect=['100001', '0']), \
+         patch('quotes.generate_quote', return_value=fake_quote) as mock_gen, \
+         patch('orders.handle_quote_actions') as mock_actions:
+        orders.start_quote_flow()
+    mock_gen.assert_called_once_with('100001')
+    mock_actions.assert_called_once_with(fake_quote, None)
+
+
+def test_handle_quote_actions_gates_and_discard(mock_db, capsys):
+    """Verify credit check, stock check, push-date cancellation, modify stub, and discard."""
+    quote_data = {
+        'hero': {
+            'id': 100001, 'brand': 'Vertex Premium', 'name': 'Double-4 Siding',
+            'sub_type': 'Snow White', 'unit': 'Square', 'price': 252.0,
+            'base_cost': 150.0, 'avg_freight_cost': 15.0,
+            'inventory': 87, 'allocated': 0, 'incoming': 62, 'restock_date': '2030-04-28',
+        },
+        'quantity': 100,  # Exceeds 87 on hand -> triggers push-date prompt
+        'accessories': [{'id': 100002, 'brand': 'Vertex Premium', 'name': 'J-Channel', 'price': 10.0, 'base_cost': 5.0, 'avg_freight_cost': 1.0, 'inventory': 200, 'allocated': 0, 'incoming': 0, 'restock_date': None, 'quantity_multiplier': 1.0}],
+        'warnings': [],
+    }
+    low_credit_customer = {'account_number': 1001, 'customer_name': 'Delta', 'credit_limit': 1000.0, 'unpaid_balance': 0.0}
+
+    # 1. Credit denied -> '02' modify stub -> '03' + 'y' discard
+    with patch('builtins.input', side_effect=['01', '02', '03', 'y']):
+        orders.handle_quote_actions(quote_data, low_credit_customer)
+    out = capsys.readouterr().out
+    assert "Credit Denied" in out
+    assert "Quote modification coming soon" in out
+    assert "Quote discarded" in out
+
+    # 2. Stock rejected -> '03' + 'y' discard
+    impossible_quote = dict(quote_data, quantity=500)
+    with patch('builtins.input', side_effect=['01', '03', 'y']):
+        orders.handle_quote_actions(impossible_quote, None)
+    assert "ORDER BLOCKED" in capsys.readouterr().out
+
+    # 3. Push-date prompt: decline ('n'), then accept ('y') -> submits order
+    with patch('builtins.input', side_effect=['01', 'n', '01', 'y']), \
+         patch('orders.submit_order') as mock_submit:
+        orders.handle_quote_actions(quote_data, None)
+    assert "Order cancelled by user" in capsys.readouterr().out
+    mock_submit.assert_called_once()
