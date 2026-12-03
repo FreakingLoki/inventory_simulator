@@ -115,6 +115,13 @@ def submit_order(quote_data, customer, grand_total, order_date):
     acct_num = customer['account_number'] if customer else 0
 
     try:
+        # Ensure reserved Guest account #0 exists to satisfy the orders.account_number foreign key
+        if not customer:
+            cursor.execute("""
+                INSERT OR IGNORE INTO customers (account_number, customer_name, credit_limit, unpaid_balance)
+                VALUES (0, 'GUEST', 0.0, 0.0)
+            """)
+
         # 1. Insert the order header record
         cursor.execute("INSERT INTO orders (invoice_number, account_number, order_date) VALUES (?, ?, ?)",
                        (invoice_nbr, acct_num, order_date))
@@ -260,7 +267,13 @@ def start_quote_flow():
     print("\n ----- Customer Selection -----")
     account_number = input("Enter Customer Account Number or 0 for Guest: ").strip()
     # Resolve registered customer profile; treat '0' or blank input as a Guest checkout
-    current_customer = customers.find_customer(account_number) if account_number and account_number != "0" else None
+    if account_number and account_number != "0":
+        current_customer = customers.find_customer(account_number)
+        if not current_customer:
+            print(f"[!] Customer Account #{account_number} not found. Enter 0 for Guest or verify the account number.")
+            return
+    else:
+        current_customer = None
 
     quote_data = quotes.generate_quote(product_id)
     if quote_data:
