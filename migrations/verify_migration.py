@@ -12,10 +12,11 @@ import csv
 
 # Resolve paths relative to this script so verification works from any working directory
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DATA_DIR = os.path.join(PROJECT_ROOT, "data")
 DB_FILE = os.path.join(PROJECT_ROOT, "wms_normalized.db")
-PRODUCTS_CSV = os.path.join(PROJECT_ROOT, "products.csv")
-CUSTOMERS_CSV = os.path.join(PROJECT_ROOT, "customers.csv")
-ORDERS_CSV = os.path.join(PROJECT_ROOT, "orders.csv")
+PRODUCTS_CSV = os.path.join(DATA_DIR, "products.csv")
+CUSTOMERS_CSV = os.path.join(DATA_DIR, "customers.csv")
+ORDERS_CSV = os.path.join(DATA_DIR, "orders.csv")
 
 
 def run_verification():

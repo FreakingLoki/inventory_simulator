@@ -12,6 +12,10 @@ import sqlite3
 import pandas as pd
 from migrations import migrate
 
+# Resolve project paths relative to this module so lookups work from any working directory
+PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(PROJECT_ROOT, 'data')
+
 # Path to the primary normalized SQLite database file
 DB_FILE = 'wms_normalized.db'
 
@@ -23,7 +27,7 @@ def initialize_local_database():
     On a first launch (when DB_FILE is missing), runs the migration ETL pipeline
     to create and populate the 3NF schema from legacy CSV files. Afterwards,
     refreshes the `requirements` and `rules` helper tables from their respective
-    CSV rulebooks so quoting logic always reflects the latest business rules.
+    CSV rulebooks in `data/` so quoting logic always reflects the latest rules.
     """
     # Auto-install and populate the normalized database on first launch
     if not os.path.exists(DB_FILE):
@@ -35,13 +39,15 @@ def initialize_local_database():
     try:
         connection = sqlite3.connect(DB_FILE)
 
-        # Load CSV rulebooks into SQLite tables via pandas for SQL-based quote lookups
-        if os.path.exists('requirements.csv'):
-            requirements_df = pd.read_csv('requirements.csv')
+        # Load CSV rulebooks from data/ into SQLite tables via pandas for SQL-based quote lookups
+        requirements_csv = os.path.join(DATA_DIR, 'requirements.csv')
+        if os.path.exists(requirements_csv):
+            requirements_df = pd.read_csv(requirements_csv)
             requirements_df.to_sql('requirements', connection, if_exists='replace', index=False)
 
-        if os.path.exists('category_rules.csv'):
-            rules_df = pd.read_csv('category_rules.csv')
+        category_rules_csv = os.path.join(DATA_DIR, 'category_rules.csv')
+        if os.path.exists(category_rules_csv):
+            rules_df = pd.read_csv(category_rules_csv)
             rules_df.to_sql('rules', connection, if_exists='replace', index=False)
     except Exception as e:
         print(f"Rules initialization error:\n{e}")

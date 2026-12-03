@@ -15,12 +15,13 @@ from datetime import datetime
 # Resolve paths relative to this script so migration works from any working directory
 MIGRATIONS_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(MIGRATIONS_DIR)
+DATA_DIR = os.path.join(PROJECT_ROOT, "data")
 
 DB_FILE = os.path.join(PROJECT_ROOT, "wms_normalized.db")
 SCHEMA_FILE = os.path.join(MIGRATIONS_DIR, "schema.sql")
-PRODUCTS_CSV = os.path.join(PROJECT_ROOT, "products.csv")
-CUSTOMERS_CSV = os.path.join(PROJECT_ROOT, "customers.csv")
-ORDERS_CSV = os.path.join(PROJECT_ROOT, "orders.csv")
+PRODUCTS_CSV = os.path.join(DATA_DIR, "products.csv")
+CUSTOMERS_CSV = os.path.join(DATA_DIR, "customers.csv")
+ORDERS_CSV = os.path.join(DATA_DIR, "orders.csv")
 
 
 def format_date(date_str):
