@@ -497,3 +497,14 @@ def test_remove_sub_category_scoped_by_category(mock_input, mock_db, capsys):
     assert cursor.fetchall() == [(1,)]
 
 
+@patch('builtins.input', side_effect=['100001'])
+def test_check_stock_status_displays_on_hand_and_eta(mock_input, mock_db, capsys):
+    """Verify `check_stock_status()` uses `get_stock_level()` and `get_restock_info()`."""
+    inventory.check_stock_status()
+    output = capsys.readouterr().out
+
+    assert "Product #100001 | On-Hand: 87 units" in output
+    assert "Incoming Shipment: 62 units (ETA: 2030-04-28)" in output
+
+
+

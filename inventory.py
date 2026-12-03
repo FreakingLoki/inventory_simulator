@@ -872,12 +872,36 @@ def remove_sub_category():
             connection.close()
 
 
+def check_stock_status():
+    """
+    Display a quick stock-on-hand and incoming restock ETA lookup for a product.
+
+    Delegates database reads to `get_stock_level()` and `get_restock_info()`
+    for a lightweight operational check without pulling full catalog/sales JOINs.
+    """
+    print("\n--- Quick Stock & Restock ETA Check ---")
+    product_id = input("Enter Product ID: ").strip()
+
+    on_hand = get_stock_level(product_id)
+    if on_hand is None:
+        print(f"[!] Product ID {product_id} not found in inventory.")
+        return
+
+    incoming, restock_date = get_restock_info(product_id)
+    print(f"Product #{product_id} | On-Hand: {on_hand} units")
+    if incoming and incoming > 0:
+        print(f"Incoming Shipment: {incoming} units (ETA: {restock_date or 'TBD'})")
+    else:
+        print("Incoming Shipment: None scheduled")
+
+
 def inventory_management_menu():
     """
     Display and handle the interactive Inventory Management submenu.
 
     Loops until the user selects '99' to return to the Main Menu, providing
-    access to product lookups, PO receiving, cycle counts, and catalog CRUD.
+    access to product lookups, PO receiving, cycle counts, quick stock/ETA
+    checks, and catalog CRUD.
     """
     while True:
         print(f"\n --- Inventory Management ---")
@@ -890,6 +914,7 @@ def inventory_management_menu():
         print("07: Remove Brand")
         print("08: Remove Category")
         print("09: Remove Sub-Category")
+        print("10: Quick Stock & Restock ETA Check")
         print("99: Return to Main Menu")
 
         choice = input("\nEnter Selection: ")
@@ -912,6 +937,8 @@ def inventory_management_menu():
                 remove_category()
             case '09':
                 remove_sub_category()
+            case '10':
+                check_stock_status()
             case '99':
                 break
             case _:
