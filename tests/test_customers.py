@@ -78,3 +78,27 @@ def test_record_payment(mock_db):
     payment = cursor.fetchone()
     assert payment is not None
     assert payment[0] == 190.80
+
+
+def test_add_customer_validation_and_case_insensitive_duplicate(mock_db, capsys):
+    """Verify `add_customer()` rejects blank names, negative limits, and case-insensitive duplicates."""
+    # Blank customer name
+    with patch('builtins.input', side_effect=['   ']):
+        customers.add_customer()
+    assert "cannot be empty" in capsys.readouterr().out
+
+    # Negative credit limit
+    with patch('builtins.input', side_effect=['Bad Credit Co', '-500']):
+        customers.add_customer()
+    assert "cannot be negative" in capsys.readouterr().out
+
+    # Valid insert followed by case-insensitive duplicate
+    with patch('builtins.input', side_effect=['Delta Lumber', '1000', 'delta lumber', '2000']):
+        customers.add_customer()
+        customers.add_customer()
+    assert "already exists" in capsys.readouterr().out
+
+    cursor = mock_db.cursor()
+    cursor.execute("SELECT COUNT(*) FROM customers")
+    assert cursor.fetchone()[0] == 1
+

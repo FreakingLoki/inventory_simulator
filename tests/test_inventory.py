@@ -451,3 +451,49 @@ def test_add_product_with_immediate_bin_assignment(mock_input, mock_db):
     assert mapping[1] == 1
     assert mapping[2] == 30  # 10 units/pallet * 3 pallets
 
+
+# --- Regression Tests for Validation & Edge Cases ---
+
+@patch('builtins.input', side_effect=['100001', '0'])
+def test_receive_po_zero_quantity_cancels_cleanly(mock_input, mock_db):
+    """Verify receiving 0 units cancels before freight division and leaves stock/cost untouched."""
+    inventory.receive_po()
+
+    cursor = mock_db.cursor()
+    cursor.execute("SELECT quantity_on_hand, quantity_incoming FROM inventory_status WHERE product_id = 100001")
+    assert cursor.fetchone() == (87, 62)
+
+    cursor.execute("SELECT avg_freight_cost FROM products WHERE product_id = 100001")
+    assert cursor.fetchone()[0] == 15.0
+
+
+@patch('builtins.input', side_effect=['100001', '-5'])
+def test_cycle_count_rejects_negative_stock(mock_input, mock_db, capsys):
+    """Verify `cycle_count()` rejects negative physical counts without modifying inventory."""
+    inventory.cycle_count()
+    output = capsys.readouterr().out
+
+    assert "cannot be negative" in output
+    cursor = mock_db.cursor()
+    cursor.execute("SELECT quantity_on_hand FROM inventory_status WHERE product_id = 100001")
+    assert cursor.fetchone()[0] == 87
+
+
+@patch('builtins.input', side_effect=['Roofing', 'Hero'])
+def test_remove_sub_category_scoped_by_category(mock_input, mock_db, capsys):
+    """Verify `remove_sub_category()` deletes only the targeted category's sub-category."""
+    cursor = mock_db.cursor()
+    # Add an empty 'Roofing' > 'Hero' alongside the populated 'Siding' > 'Hero'
+    cursor.execute("INSERT INTO categories (category_id, category_name) VALUES (2, 'Roofing')")
+    cursor.execute("INSERT INTO sub_categories (sub_category_id, category_id, sub_category_name) VALUES (2, 2, 'Hero')")
+    mock_db.commit()
+
+    inventory.remove_sub_category()
+    output = capsys.readouterr().out
+
+    assert "has been removed from 'Roofing'" in output
+    # 'Siding' > 'Hero' (id=1) must remain intact while 'Roofing' > 'Hero' (id=2) is gone
+    cursor.execute("SELECT sub_category_id FROM sub_categories WHERE sub_category_name = 'Hero'")
+    assert cursor.fetchall() == [(1,)]
+
+

@@ -155,3 +155,21 @@ def test_remove_product_from_bin_enables_decommission(mock_input, mock_db):
     warehouse.delete_location()
     cursor.execute("SELECT COUNT(*) FROM warehouse_locations WHERE location_id = 1")
     assert cursor.fetchone()[0] == 0
+
+
+def test_add_location_validation(mock_db, capsys):
+    """Verify `add_location()` rejects invalid location types and non-positive pallet capacities."""
+    # Invalid location_type ('Overflow')
+    with patch('builtins.input', side_effect=['MAIN', 'FL1', 'DRY', 'D', '1', 'L1', 'Overflow']):
+        warehouse.add_location()
+    assert "Must be 'Pick' or 'Storage'" in capsys.readouterr().out
+
+    # Non-positive pallet_capacity (0)
+    with patch('builtins.input', side_effect=['MAIN', 'FL1', 'DRY', 'D', '1', 'L1', 'Pick', '0']):
+        warehouse.add_location()
+    assert "must be greater than zero" in capsys.readouterr().out
+
+    cursor = mock_db.cursor()
+    cursor.execute("SELECT COUNT(*) FROM warehouse_locations")
+    assert cursor.fetchone()[0] == 0
+

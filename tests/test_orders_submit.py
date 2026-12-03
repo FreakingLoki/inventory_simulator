@@ -91,3 +91,31 @@ def test_submit_order_with_accessories(mock_db):
 
     assert costs[100001] == 165.0  # Hero: $150 base + $15 freight
     assert costs[100002] == 35.0   # Accessory: $30 base + $5 freight
+
+
+def test_submit_order_guest_creates_reserved_guest_account(mock_db):
+    """Verify Guest orders succeed with foreign keys enabled by ensuring account #0 exists."""
+    quote_data = {
+        'hero': {
+            'id': 100001,
+            'price': 252.0,
+            'base_cost': 150.0,
+            'avg_freight_cost': 15.0
+        },
+        'quantity': 5,
+        'accessories': "None"
+    }
+    order_date = datetime.now().strftime('%Y-%m-%d')
+
+    # Execute Guest checkout (customer=None)
+    orders.submit_order(quote_data, None, 1260.0, order_date)
+
+    cursor = mock_db.cursor()
+    cursor.execute("SELECT account_number, customer_name FROM customers WHERE account_number = 0")
+    guest_row = cursor.fetchone()
+    assert guest_row == (0, 'GUEST')
+
+    cursor.execute("SELECT account_number FROM orders")
+    order_row = cursor.fetchone()
+    assert order_row == (0,)
+
