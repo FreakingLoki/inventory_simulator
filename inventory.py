@@ -91,8 +91,8 @@ def display_inventory_list(only_heroes=True):
                    b.brand_name as brand, p.product_name as name, p.sub_type 
             FROM products p
             JOIN brands b ON p.brand_id = b.brand_id
-            JOIN categories c ON p.sub_category_id IN (SELECT sub_category_id FROM sub_categories WHERE category_id = c.category_id)
             JOIN sub_categories sc ON p.sub_category_id = sc.sub_category_id
+            JOIN categories c ON sc.category_id = c.category_id
         """
         if only_heroes:
             query += " WHERE sc.sub_category_name = 'Hero'"
@@ -149,8 +149,16 @@ def receive_po():
         try:
             received_qty = int(input(f"Enter quantity received (Expected: {incoming}): "))
 
+            # Validate positive quantity before prompting for freight or dividing by received_qty
+            if received_qty <= 0:
+                print("Receiving cancelled or invalid amount.")
+                return
+
             # Capture outside carrier freight cost to maintain moving-average landed cost
             freight_bill = float(input("Enter total outside carrier freight cost for this shipment: $") or 0)
+            if freight_bill < 0:
+                print("[!] Freight cost cannot be negative. Receiving cancelled.")
+                return
 
             if freight_bill > 0:
                 freight_per_unit = freight_bill / received_qty
@@ -164,28 +172,25 @@ def receive_po():
                 connection.commit()
 
             # Apply inventory receipt: partial delivery vs. complete fulfillment of the PO
-            if received_qty > 0:
-                if received_qty < incoming:
-                    cursor.execute("""
-                        UPDATE inventory_status 
-                        SET quantity_on_hand = quantity_on_hand + ?,
-                            quantity_incoming = quantity_incoming - ?
-                        WHERE product_id = ?
-                    """, (received_qty, received_qty, product_id))
-                    print(
-                        f"[SUCCESS] Partial delivery of {received_qty} received. {incoming - received_qty} still on backorder.")
-                else:
-                    cursor.execute("""
-                        UPDATE inventory_status 
-                        SET quantity_on_hand = quantity_on_hand + ?,
-                            quantity_incoming = 0,
-                            expected_restock_date = NULL
-                        WHERE product_id = ?
-                    """, (received_qty, product_id))
-                    print(f"[SUCCESS] Shipment fully received! {received_qty} units added.")
-                connection.commit()
+            if received_qty < incoming:
+                cursor.execute("""
+                    UPDATE inventory_status 
+                    SET quantity_on_hand = quantity_on_hand + ?,
+                        quantity_incoming = quantity_incoming - ?
+                    WHERE product_id = ?
+                """, (received_qty, received_qty, product_id))
+                print(
+                    f"[SUCCESS] Partial delivery of {received_qty} received. {incoming - received_qty} still on backorder.")
             else:
-                print("Receiving cancelled or invalid amount.")
+                cursor.execute("""
+                    UPDATE inventory_status 
+                    SET quantity_on_hand = quantity_on_hand + ?,
+                        quantity_incoming = 0,
+                        expected_restock_date = NULL
+                    WHERE product_id = ?
+                """, (received_qty, product_id))
+                print(f"[SUCCESS] Shipment fully received! {received_qty} units added.")
+            connection.commit()
         except ValueError:
             print("Invalid input. Must be a whole number.")
 
@@ -222,6 +227,9 @@ def cycle_count():
         # Capture physical floor count and reconcile any variance
         try:
             new_stock = int(input("Enter actual physical count: "))
+            if new_stock < 0:
+                print("[!] Physical count cannot be negative.")
+                return
             if new_stock != current_stock:
                 cursor.execute("UPDATE inventory_status SET quantity_on_hand = ? WHERE product_id = ?",
                                (new_stock, product_id))
@@ -820,10 +828,12 @@ def remove_sub_category():
     """
     Remove a sub-category from `sub_categories` if no products depend on it.
 
-    Performs a case-insensitive lookup and checks `products` to ensure no active
-    catalog items reference the sub-category before deleting.
+    Prompts for both the parent category and sub-category name so shared names
+    (such as 'Hero') are unambiguously scoped to the intended category, and
+    checks `products` to ensure no active catalog items reference it before deleting.
     """
     print("\n--- Remove Sub-Category ---")
+    cat_name = input("Enter the parent category name (e.g., Siding, Roofing): ").strip()
     sub_name = input("Enter the exact sub-category name to remove: ").strip()
 
     connection = None
@@ -831,12 +841,16 @@ def remove_sub_category():
         connection = sqlite3.connect(DB_FILE)
         cursor = connection.cursor()
 
-        cursor.execute("SELECT sub_category_id FROM sub_categories WHERE LOWER(sub_category_name) = LOWER(?)",
-                       (sub_name,))
+        cursor.execute("""
+            SELECT sc.sub_category_id
+            FROM sub_categories sc
+            JOIN categories c ON sc.category_id = c.category_id
+            WHERE LOWER(c.category_name) = LOWER(?) AND LOWER(sc.sub_category_name) = LOWER(?)
+        """, (cat_name, sub_name))
         sub = cursor.fetchone()
 
         if not sub:
-            print("[!] Sub-Category not found.")
+            print(f"[!] Sub-Category '{sub_name}' under '{cat_name}' not found.")
             return
 
         sub_id = sub[0]
@@ -849,7 +863,7 @@ def remove_sub_category():
 
         cursor.execute("DELETE FROM sub_categories WHERE sub_category_id = ?", (sub_id,))
         connection.commit()
-        print(f"[SUCCESS] Sub-Category '{sub_name}' has been removed.")
+        print(f"[SUCCESS] Sub-Category '{sub_name}' has been removed from '{cat_name}'.")
 
     except sqlite3.Error as e:
         print(f"Database Error:\n{e}")
@@ -873,6 +887,9 @@ def inventory_management_menu():
         print("04: Add New Product")
         print("05: Update Product Details")
         print("06: Delete Product")
+        print("07: Remove Brand")
+        print("08: Remove Category")
+        print("09: Remove Sub-Category")
         print("99: Return to Main Menu")
 
         choice = input("\nEnter Selection: ")
@@ -889,6 +906,12 @@ def inventory_management_menu():
                 update_product()
             case '06':
                 delete_product()
+            case '07':
+                remove_brand()
+            case '08':
+                remove_category()
+            case '09':
+                remove_sub_category()
             case '99':
                 break
             case _:

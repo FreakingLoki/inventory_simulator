@@ -184,6 +184,9 @@ def calculate_site_specific(category, hero_qty):
         # Derive squares of siding from total wall area if hero_qty wasn't supplied
         if final_hero_qty is None:
             final_hero_qty = math.ceil(specs['total_wall_sqft'] / SIDING_FACTORS['sqft_per_square'])
+        if final_hero_qty <= 0:
+            print("[!] Total wall square footage must be greater than zero.")
+            return 0, {}
 
         # J-Channel covers windows, doors, and sloped gable edges
         total_j_ft = (specs['windows'] * SIDING_FACTORS['window_j_ft']) + (
@@ -210,6 +213,9 @@ def calculate_site_specific(category, hero_qty):
         if final_hero_qty is None:
             final_hero_qty = math.ceil(
                 (specs['total_sqft'] / ROOFING_FACTORS['sqft_per_square']) * ROOFING_FACTORS['bundle_per_square'])
+        if final_hero_qty <= 0:
+            print("[!] Total roof square footage must be greater than zero.")
+            return 0, {}
 
         calculated_results['Ridge Cap'] = math.ceil(
             specs['ridges_ft'] / ROOFING_FACTORS['ridge_cap_coverage']) / final_hero_qty
@@ -229,6 +235,9 @@ def calculate_site_specific(category, hero_qty):
     elif category == "Sheetrock":
         if final_hero_qty is None:
             final_hero_qty = math.ceil(specs['total_sqft'] / SHEETROCK_FACTORS['sqft_per_panel'])
+        if final_hero_qty <= 0:
+            print("[!] Total square footage must be greater than zero.")
+            return 0, {}
         calculated_results['Screws'] = math.ceil(
             specs['total_sqft'] / SHEETROCK_FACTORS['screws_sqft_per_pound']) / final_hero_qty
         calculated_results['Mud'] = math.ceil(
@@ -239,6 +248,9 @@ def calculate_site_specific(category, hero_qty):
     elif category == "Insulation":
         if final_hero_qty is None:
             final_hero_qty = math.ceil(specs['total_sqft'] / INSULATION_FACTORS['sqft_per_bag'])
+        if final_hero_qty <= 0:
+            print("[!] Total square footage must be greater than zero.")
+            return 0, {}
         calculated_results['6-mil Poly Vapor Barrier'] = math.ceil(
             specs['total_sqft'] / INSULATION_FACTORS['sqft_per_roll']) / final_hero_qty
         calculated_results['Insulation Fabric Backing'] = math.ceil(
@@ -301,6 +313,9 @@ def generate_quote(product_id):
 
         item = dict(item)
         mode = get_calculation_mode()
+        if mode not in (1, 2, 3, 4):
+            print("[!] Invalid calculation mode. Please select 1, 2, 3, or 4.")
+            return None
         final_hero_qty = 0
         final_accessories = []
         stock_warnings = []
@@ -335,14 +350,18 @@ def generate_quote(product_id):
                 (item['category'], item['brand'], item['sub_type'], item['category']))
             raw_accs = [dict(row) for row in cursor.fetchall()]
             for acc in raw_accs:
-                cursor.execute("SELECT quantity_multiplier FROM requirements WHERE required_accessory = ?",
-                               (acc['sub_category'],))
+                cursor.execute(
+                    "SELECT quantity_multiplier FROM requirements WHERE category = ? AND required_accessory = ?",
+                    (item['category'], acc['sub_category'])
+                )
                 mult_row = cursor.fetchone()
                 acc['quantity_multiplier'] = mult_row['quantity_multiplier'] if mult_row else 0
                 final_accessories.append(acc)
         elif mode == 2:
             # Mode 2 (Site-Specific): Derive hero qty & accessory multipliers from site specs
             final_hero_qty, site_multipliers = calculate_site_specific(item['category'], None)
+            if final_hero_qty <= 0:
+                return None
             cursor.execute(sql_acc_base + " AND sc.sub_category_name != 'Hero'",
                            (item['category'], item['brand'], item['sub_type']))
             for row in cursor.fetchall():
