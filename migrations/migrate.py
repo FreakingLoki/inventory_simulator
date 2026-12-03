@@ -178,13 +178,16 @@ def migrate_data():
         orders_rows = list(reader)  # Materialize rows so we can make two clean passes
 
         # Pass 1: Insert deduplicated Invoice Headers first to satisfy foreign keys
+        # Legacy CSV orders represent completed historical sales, so mark them as SHIPPED
         for row in orders_rows:
             inv_num = int(row['invoice_number'])
             if inv_num not in unique_invoices:
                 unique_invoices.add(inv_num)
+                order_dt = format_date(row['date'])
                 cursor.execute(
-                    "INSERT INTO orders (invoice_number, account_number, order_date) VALUES (?, ?, ?);",
-                    (inv_num, int(row['account_number']), format_date(row['date']))
+                    """INSERT INTO orders (invoice_number, account_number, order_date, order_status, shipped_date)
+                       VALUES (?, ?, ?, 'SHIPPED', ?);""",
+                    (inv_num, int(row['account_number']), order_dt, order_dt)
                 )
 
         # Pass 2: Insert individual Order Line Items with locked-in historical unit prices

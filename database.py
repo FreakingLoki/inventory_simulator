@@ -20,14 +20,54 @@ DATA_DIR = os.path.join(PROJECT_ROOT, 'data')
 DB_FILE = 'wms_normalized.db'
 
 
+def ensure_schema_updates(connection):
+    """
+    Apply idempotent incremental column upgrades to an existing SQLite database.
+
+    Ensures pre-existing local databases created before the Order Allocation vs.
+    Fulfillment update receive `inventory_status.quantity_allocated`,
+    `orders.order_status`, and `orders.shipped_date` without losing live data.
+    Historical orders that existed prior to this upgrade are backfilled as
+    `'SHIPPED'` with `shipped_date = order_date`.
+
+    Args:
+        connection (sqlite3.Connection): Open connection to the target database.
+    """
+    cursor = connection.cursor()
+
+    # 1. Ensure inventory_status tracks soft-allocated stock
+    cursor.execute("PRAGMA table_info(inventory_status);")
+    inv_cols = {row[1] for row in cursor.fetchall()}
+    if 'quantity_allocated' not in inv_cols:
+        cursor.execute("ALTER TABLE inventory_status ADD COLUMN quantity_allocated INTEGER NOT NULL DEFAULT 0;")
+
+    # 2. Ensure orders tracks fulfillment lifecycle status and actual shipped date
+    cursor.execute("PRAGMA table_info(orders);")
+    order_cols = {row[1] for row in cursor.fetchall()}
+    if 'order_status' not in order_cols:
+        # Backfill legacy orders as SHIPPED so they do not appear as unshipped allocations
+        cursor.execute("ALTER TABLE orders ADD COLUMN order_status TEXT NOT NULL DEFAULT 'SHIPPED';")
+    if 'shipped_date' not in order_cols:
+        cursor.execute("ALTER TABLE orders ADD COLUMN shipped_date TEXT;")
+        cursor.execute("UPDATE orders SET shipped_date = order_date WHERE order_status = 'SHIPPED' AND shipped_date IS NULL;")
+
+    # 3. Ensure products includes units_per_pallet for warehouse capacity calculations
+    cursor.execute("PRAGMA table_info(products);")
+    prod_cols = {row[1] for row in cursor.fetchall()}
+    if 'units_per_pallet' not in prod_cols:
+        cursor.execute("ALTER TABLE products ADD COLUMN units_per_pallet INTEGER DEFAULT 0;")
+
+    connection.commit()
+
+
 def initialize_local_database():
     """
     Ensure the local SQLite database and operational rulebook tables exist.
 
     On a first launch (when DB_FILE is missing), runs the migration ETL pipeline
     to create and populate the 3NF schema from legacy CSV files. Afterwards,
-    refreshes the `requirements` and `rules` helper tables from their respective
-    CSV rulebooks in `data/` so quoting logic always reflects the latest rules.
+    applies any idempotent schema upgrades and refreshes the `requirements` and
+    `rules` helper tables from their respective CSV rulebooks in `data/`.
     """
     # Auto-install and populate the normalized database on first launch
     if not os.path.exists(DB_FILE):
@@ -38,6 +78,9 @@ def initialize_local_database():
     connection = None
     try:
         connection = sqlite3.connect(DB_FILE)
+
+        # Apply any missing incremental columns to existing local databases
+        ensure_schema_updates(connection)
 
         # Load CSV rulebooks from data/ into SQLite tables via pandas for SQL-based quote lookups
         requirements_csv = os.path.join(DATA_DIR, 'requirements.csv')

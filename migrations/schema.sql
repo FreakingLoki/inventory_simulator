@@ -58,6 +58,7 @@ CREATE TABLE products (
 CREATE TABLE inventory_status (
     product_id INTEGER PRIMARY KEY,
     quantity_on_hand INTEGER NOT NULL DEFAULT 0,
+    quantity_allocated INTEGER NOT NULL DEFAULT 0, -- Soft-reserved stock awaiting truck loading
     quantity_incoming INTEGER NOT NULL DEFAULT 0,
     expected_restock_date TEXT, -- SQLite stores ISO-8601 dates ('YYYY-MM-DD') as TEXT
     FOREIGN KEY (product_id) REFERENCES products(product_id)
@@ -79,7 +80,9 @@ CREATE TABLE customers (
 CREATE TABLE orders (
     invoice_number INTEGER PRIMARY KEY,
     account_number INTEGER NOT NULL, -- 0 represents a Guest order
-    order_date TEXT NOT NULL,        -- ISO-8601 fulfillment/order date
+    order_date TEXT NOT NULL,        -- ISO-8601 order/target fulfillment date
+    order_status TEXT NOT NULL DEFAULT 'ALLOCATED', -- 'ALLOCATED', 'SHIPPED', or 'CANCELLED'
+    shipped_date TEXT,               -- ISO-8601 date of Hard Fulfillment (NULL until shipped)
     FOREIGN KEY (account_number) REFERENCES customers(account_number)
 );
 

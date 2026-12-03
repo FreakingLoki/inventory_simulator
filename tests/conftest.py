@@ -77,6 +77,7 @@ def mock_db():
         CREATE TABLE inventory_status (
             product_id INTEGER PRIMARY KEY,
             quantity_on_hand INTEGER,
+            quantity_allocated INTEGER DEFAULT 0,
             quantity_incoming INTEGER,
             expected_restock_date TEXT
         );
@@ -92,7 +93,9 @@ def mock_db():
         CREATE TABLE orders (
             invoice_number INTEGER PRIMARY KEY,
             account_number INTEGER,
-            order_date TEXT
+            order_date TEXT,
+            order_status TEXT DEFAULT 'ALLOCATED',
+            shipped_date TEXT
         );
         
         CREATE TABLE order_items (
@@ -142,8 +145,8 @@ def mock_db():
         INSERT INTO products (product_id, brand_id, sub_category_id, product_name, sub_type, unit, unit_price, base_cost, avg_freight_cost, units_per_pallet) 
         VALUES (100001, 1, 1, 'Double-4 Siding', 'Snow White', 'Square', 252.0, 150.0, 15.0, 20);
 
-        INSERT INTO inventory_status (product_id, quantity_on_hand, quantity_incoming, expected_restock_date)
-        VALUES (100001, 87, 62, '2030-04-28');
+        INSERT INTO inventory_status (product_id, quantity_on_hand, quantity_allocated, quantity_incoming, expected_restock_date)
+        VALUES (100001, 87, 0, 62, '2030-04-28');
     """)
     master_conn.commit()
 
