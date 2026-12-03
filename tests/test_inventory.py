@@ -507,4 +507,34 @@ def test_check_stock_status_displays_on_hand_and_eta(mock_input, mock_db, capsys
     assert "Incoming Shipment: 62 units (ETA: 2030-04-28)" in output
 
 
+@patch('builtins.input', side_effect=['100001'])
+def test_view_product_displays_allocated_and_available(mock_input, mock_db, capsys):
+    """Verify `view_product()` reports On-Hand, Allocated, and Available quantities."""
+    cursor = mock_db.cursor()
+    cursor.execute("UPDATE inventory_status SET quantity_allocated = 25 WHERE product_id = 100001")
+    mock_db.commit()
+
+    inventory.view_product()
+    output = capsys.readouterr().out
+
+    assert "On-Hand     : 87 Squares" in output
+    assert "Allocated   : 25 Squares" in output
+    assert "Available   : 62 Squares" in output
+
+
+@patch('builtins.input', side_effect=['100001', '20'])
+def test_cycle_count_warns_below_allocated(mock_input, mock_db, capsys):
+    """Verify `cycle_count()` warns when physical stock drops below active soft allocations."""
+    cursor = mock_db.cursor()
+    cursor.execute("UPDATE inventory_status SET quantity_allocated = 30 WHERE product_id = 100001")
+    mock_db.commit()
+
+    inventory.cycle_count()
+    output = capsys.readouterr().out
+
+    assert "below currently allocated stock (30)" in output
+    cursor.execute("SELECT quantity_on_hand FROM inventory_status WHERE product_id = 100001")
+    assert cursor.fetchone()[0] == 20
+
+
 

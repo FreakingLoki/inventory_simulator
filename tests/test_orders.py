@@ -70,3 +70,33 @@ def test_order_feasibility_rejected(mock_db):
 
     assert is_possible is False
     assert "REJECTED" in status
+
+
+def test_order_feasibility_accounts_for_allocated_stock(mock_db):
+    """Verify Available-To-Promise checks subtract `allocated` from `inventory` to prevent double-selling."""
+    # 87 on hand - 50 allocated = 37 available now; + 62 incoming = 99 total ATP
+    base_hero = {
+        'id': 100001,
+        'name': 'Double-4 Siding',
+        'inventory': 87,
+        'allocated': 50,
+        'incoming': 62,
+        'restock_date': '2030-04-28',
+    }
+
+    # 30 <= 37 available now -> READY NOW
+    possible, _, status = orders.check_order_feasibility({'hero': base_hero, 'quantity': 30, 'accessories': "None"})
+    assert possible is True
+    assert status == "READY NOW"
+
+    # 60 > 37 available now, but <= 99 total ATP -> DELAY REQUIRED
+    possible, order_date, status = orders.check_order_feasibility({'hero': base_hero, 'quantity': 60, 'accessories': "None"})
+    assert possible is True
+    assert status == "DELAY REQUIRED"
+    assert order_date == '2030-04-28'
+
+    # 120 > 99 total ATP -> REJECTED (even though 120 < 87 + 62 raw stock)
+    possible, _, status = orders.check_order_feasibility({'hero': base_hero, 'quantity': 120, 'accessories': "None"})
+    assert possible is False
+    assert "REJECTED" in status
+    assert "50 allocated" in status

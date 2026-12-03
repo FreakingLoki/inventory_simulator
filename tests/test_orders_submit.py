@@ -39,6 +39,12 @@ def test_submit_order_hero_only(mock_db):
 
     assert cost_at_sale == 165.0
 
+    # 5. Verify Soft Allocation preserved physical on-hand stock and logged order as ALLOCATED
+    cursor.execute("SELECT quantity_on_hand, quantity_allocated FROM inventory_status WHERE product_id = 100001")
+    assert cursor.fetchone() == (87, 10)
+    cursor.execute("SELECT order_status FROM orders WHERE invoice_number = 1001")
+    assert cursor.fetchone()[0] == 'ALLOCATED'
+
 
 def test_submit_order_with_accessories(mock_db):
     """Verify submitting an order with accessories locks in landed costs for every line item."""
