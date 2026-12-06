@@ -34,8 +34,9 @@ not being applicable (in insulation and sheetrock). The quote generator has appr
 on which product category they are generating a quote for.
 
 ### Smart Inventory Alerts
-The final quote display has a feature to warn users of inventory shortages and when the on-hand inventory will be
-replenished should a quote be requested for more product than is currently on hand.
+The quote generator warns users of inventory shortages and displays expected restock ETAs whenever a quote exceeds
+unallocated available stock (`quantity_on_hand - quantity_allocated`). Alerts automatically refresh as quantities are
+adjusted inside `modify_quote()`.
 
 ### Fully Normalized Relational Database Backend
 The application runs on a robust, Third Normal Form (3NF) normalized SQLite database. This architecture cleanly
@@ -58,11 +59,11 @@ simulated warehouse environment (CSVs, 3NF SQLite database, physical bin grid, a
 steps on demand.
 
 ### Order History
-When a user generates a quote for a customer, they have the option to modify, discard, or submit the quote as a
-finalized order. Submitted orders securely map relational ties between the customer ledger and the purchased items.
-Because historical invoices lock in the "price at point-of-sale," changing catalog prices in the future will not
-retroactively alter past financial records. Furthermore, submitting an order natively deducts stock from the warehouse
-tracking tables.
+When a user generates a quote for a customer, they can modify hero/accessory quantities (`modify_quote()`), discard the
+quote, or submit it as an allocated order. Submitted orders securely map relational ties between the customer ledger and
+the purchased items. Because historical invoices lock in the "price at point-of-sale," changing catalog prices in the
+future will not retroactively alter past financial records. Submitting an order soft-allocates `quantity_allocated` to
+prevent double-selling, while physical `quantity_on_hand` is deducted upon truck loading in `fulfillment.py`.
 
 ### Tracking Fully Landed Cost
 The system calculates and permanently locks in the "Fully Landed Cost" of an item at the exact moment of sale. The
@@ -72,17 +73,17 @@ invoice, ensuring that future freight cost increases do not artificially shrink 
 
 ### Inventory Control & Product Catalog CRUD
 The application includes a comprehensive suite of inventory and catalog management tools:
-- **Product Management:** Inventory specialists can Create, Read, Update, and Delete products from the catalog
-directly via the terminal (with referential safeguards blocking deletion of items with historical invoices, and
-cascading cleanup across inventory and warehouse bin mappings).
-- **Logistics:** Users can check stock levels, process incoming shipments (including partial deliveries), and perform
-physical cycle counts to manually adjust inventory discrepancies.
+- **Product Management:** Inventory specialists can Create, Read, Update (details, pricing, and wholesale base cost),
+and Delete products from the catalog directly via the terminal (with referential safeguards blocking deletion of items
+with historical invoices, and cascading cleanup across inventory and warehouse bin mappings).
+- **Logistics:** Users can check quick on-hand/allocated/available stock and restock ETAs, process incoming shipments
+(including partial deliveries), and perform physical cycle counts to manually adjust inventory discrepancies.
 
 ### Warehouse Mapping & Putaway Tools
 Physical warehouse infrastructure is decoupled from the product catalog via dedicated facility mapping tables:
-- **Facility Layout CRUD:** Users can create, inspect, update, and decommission physical bin locations identified by
-unique RF-scannable barcodes (`BUILDING-FLOOR-ROOM-AISLE-RACK-LEVEL`), distinguishing active `Pick` faces from bulk
-`Storage` racks.
+- **Facility Layout CRUD & Directory:** Users can create, inspect, update, decommission, and search physical bin
+locations (filtering occupied bins, empty Pick/Storage slots, or specific aisles/zones) identified by unique
+RF-scannable barcodes (`BUILDING-FLOOR-ROOM-AISLE-RACK-LEVEL`).
 - **Putaway & Capacity Tracking:** Products are mapped to bins with dynamically calculated `max_unit_capacity`
 (`units_per_pallet * pallet_capacity`), enforced single primary pick slots per SKU, and automatic capacity
 recalculation whenever either a product's pallet multiplier or a bin's pallet capacity changes.
@@ -133,11 +134,12 @@ and checks the integrity of the required SQLite database tables. If any structur
 `False`, which causes the application to close after warning the user.
 
 ### Automated Testing
-The application employs a comprehensive unit testing suite built with `pytest`. To protect the integrity of the live
-data, tests are configured to use an isolated, in-memory SQLite database (`sqlite3.connect(':memory:')`) initialized
-via a shared `conftest.py` fixture. This ensures complex business logic—including push order date constraints, landed
-cost calculations, catalog CRUD safeguards, and warehouse bin capacity synchronization—remains stable as new features
-are added.
+The application employs a comprehensive unit testing suite built with `pytest` (**102 passing tests achieving 92%
+statement coverage** across all 8 core modules). To protect the integrity of the live data, tests are configured to use
+an isolated, in-memory SQLite database (`sqlite3.connect(':memory:')`) initialized via a shared `conftest.py` fixture
+(alongside `tmp_path` isolation for database bootstrap tests). This ensures complex business logic—including push order
+date constraints, landed cost calculations, catalog CRUD safeguards, and warehouse bin capacity synchronization—remains
+stable as new features are added.
 
 ## Challenges and Solutions
 
@@ -174,11 +176,11 @@ After adding receiving tools and inventory control tools, I started having troub
 lived in the growing `main.py` file. To address this, I separated each function into dedicated domain modules which only
 contain functions and classes related to their concerns:
 - `database.py`: Handles initialization of the database and integrity checks.
-- `customers.py`: Handles customer lookup and credit check functions, as well as account management.
-- `inventory.py`: Handles all inventory control functions like receiving, cycle counts, and catalog CRUD operations.
-- `orders.py`: Houses order history functions and invoice lookup/management tools.
-- `quotes.py`: Contains all quote generation logic.
-- `warehouse.py`: Manages physical bin location CRUD, putaway assignments, capacity synchronization, and bin removal.
+- `customers.py`: Handles customer lookups, account directory, credit checks/limit updates, payment recording, and payment history.
+- `inventory.py`: Handles all inventory control functions like receiving, cycle counts, quick stock checks, and catalog/pricing CRUD operations.
+- `orders.py`: Houses quote action handling, quote modification, order submission, and historical invoice/ledger tools.
+- `quotes.py`: Contains all Precision Quoting math and `category_rules` color-matching logic.
+- `warehouse.py`: Manages physical bin location CRUD, bin directory/search, putaway assignments, capacity synchronization, and bin removal.
 - `fulfillment.py`: Handles open allocation queues, geographically sorted pick tickets, Hard Fulfillment shipping, and order cancellations.
 
 This modular approach significantly improves both readability and maintainability.
@@ -254,7 +256,7 @@ To run this project locally, follow these steps:
 
 3. **Install Dependencies**
    ```bash
-   pip install pandas pytest pytest-cov
+   pip install -r requirements.txt
    ```
 
 4. **Run the Application**
