@@ -1,0 +1,254 @@
+"""
+Warehouse Logistics & Stock Operations Module.
+
+Handles real-time inventory queries (`get_stock_level`, `get_allocation_level`,
+`get_restock_info`, `check_stock_status`), incoming purchase order receiving
+(partial and full deliveries with moving-average landed freight tracking), and
+manual physical cycle-count reconciliations.
+"""
+
+import sqlite3
+import database
+
+
+def get_stock_level(product_id):
+    """
+    Retrieve the current on-hand quantity for a specific product.
+
+    Args:
+        product_id (int | str): Catalog ID of the product.
+
+    Returns:
+        int | None: Quantity on hand if the product exists, or None if not found
+                    or a database error occurs.
+    """
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        cursor.execute("SELECT quantity_on_hand FROM inventory_status WHERE product_id = ?", (product_id,))
+        item = cursor.fetchone()
+        return item['quantity_on_hand'] if item else None
+    except sqlite3.Error as e:
+        print(f"Error: {e}")
+    finally:
+        if connection:
+            connection.close()
+
+
+def get_allocation_level(product_id):
+    """
+    Retrieve the current soft-allocated quantity for a specific product.
+
+    Args:
+        product_id (int | str): Catalog ID of the product.
+
+    Returns:
+        int | None: Quantity currently reserved by open allocated orders, or
+                    None if not found or a database error occurs.
+    """
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        cursor.execute("SELECT quantity_allocated FROM inventory_status WHERE product_id = ?", (product_id,))
+        item = cursor.fetchone()
+        return item['quantity_allocated'] if item else None
+    except sqlite3.Error as e:
+        print(f"Error: {e}")
+    finally:
+        if connection:
+            connection.close()
+
+
+def get_restock_info(product_id):
+    """
+    Retrieve incoming shipment quantity and expected restock date for a product.
+
+    Args:
+        product_id (int | str): Catalog ID of the product.
+
+    Returns:
+        tuple[int | None, str | None] | None: (quantity_incoming, expected_restock_date)
+            if found, (None, None) if not found, or None on database error.
+    """
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        cursor.execute("SELECT quantity_incoming, expected_restock_date FROM inventory_status WHERE product_id = ?",
+                       (product_id,))
+        item = cursor.fetchone()
+        return (item['quantity_incoming'], item['expected_restock_date']) if item else (None, None)
+    except sqlite3.Error as e:
+        print(f"Error: {e}")
+    finally:
+        if connection:
+            connection.close()
+
+
+def check_stock_status():
+    """
+    Display a quick stock-on-hand, allocated, available, and incoming restock ETA lookup.
+
+    Delegates database reads to `get_stock_level()`, `get_allocation_level()`,
+    and `get_restock_info()` for a lightweight operational check without pulling
+    full catalog/sales JOINs.
+    """
+    print("\n--- Quick Stock & Restock ETA Check ---")
+    product_id = input("Enter Product ID: ").strip()
+
+    on_hand = get_stock_level(product_id)
+    if on_hand is None:
+        print(f"[!] Product ID {product_id} not found in inventory.")
+        return
+
+    allocated = get_allocation_level(product_id) or 0
+    available = max(0, on_hand - allocated)
+    incoming, restock_date = get_restock_info(product_id)
+    print(f"Product #{product_id} | On-Hand: {on_hand} units | Allocated: {allocated} | Available: {available}")
+    if incoming and incoming > 0:
+        print(f"Incoming Shipment: {incoming} units (ETA: {restock_date or 'TBD'})")
+    else:
+        print("Incoming Shipment: None scheduled")
+
+
+def receive_po():
+    """
+    Process an incoming dock delivery (Purchase Order) for a product.
+
+    Supports both partial and full deliveries:
+    - Captures outside carrier freight charges and updates the product's
+      moving-average `avg_freight_cost` (`(current_avg + freight_per_unit) / 2`)
+      so future orders lock in accurate landed costs.
+    - For partial deliveries (`received_qty < incoming`), increments on-hand stock
+      and decrements the remaining incoming pipeline while preserving the restock date.
+    - For full deliveries (`received_qty >= incoming`), adds all received units
+      to on-hand stock, zeroes `quantity_incoming`, and clears `expected_restock_date`.
+    """
+    product_id = input("\nEnter Product ID to receive: ").strip()
+    connection = database.get_connection()
+    cursor = connection.cursor()
+
+    try:
+        # Look up the product's currently scheduled incoming pipeline
+        cursor.execute("SELECT quantity_incoming, expected_restock_date FROM inventory_status WHERE product_id = ?",
+                       (product_id,))
+        result = cursor.fetchone()
+
+        if not result:
+            print(f"[!] Product ID {product_id} not found in inventory.")
+            return
+
+        incoming, restock_date = result
+        if incoming <= 0:
+            print(f"[-] No incoming stock expected for Product {product_id}.")
+            return
+
+        print(f"Expected Delivery: {incoming} units (Scheduled for {restock_date}).")
+
+        try:
+            received_qty = int(input(f"Enter quantity received (Expected: {incoming}): "))
+
+            # Validate positive quantity before prompting for freight or dividing by received_qty
+            if received_qty <= 0:
+                print("Receiving cancelled or invalid amount.")
+                return
+
+            # Capture outside carrier freight cost to maintain moving-average landed cost
+            freight_bill = float(input("Enter total outside carrier freight cost for this shipment: $") or 0)
+            if freight_bill < 0:
+                print("[!] Freight cost cannot be negative. Receiving cancelled.")
+                return
+
+            if freight_bill > 0:
+                freight_per_unit = freight_bill / received_qty
+
+                # Update the moving-average freight cost in the products catalog
+                cursor.execute("""
+                    UPDATE products
+                    SET avg_freight_cost = ((avg_freight_cost + ?) / 2)
+                    WHERE product_id = ?
+                    """, (freight_per_unit, product_id))
+                connection.commit()
+
+            # Apply inventory receipt: partial delivery vs. complete fulfillment of the PO
+            if received_qty < incoming:
+                cursor.execute("""
+                    UPDATE inventory_status 
+                    SET quantity_on_hand = quantity_on_hand + ?,
+                        quantity_incoming = quantity_incoming - ?
+                    WHERE product_id = ?
+                """, (received_qty, received_qty, product_id))
+                print(
+                    f"[SUCCESS] Partial delivery of {received_qty} received. {incoming - received_qty} still on backorder.")
+            else:
+                cursor.execute("""
+                    UPDATE inventory_status 
+                    SET quantity_on_hand = quantity_on_hand + ?,
+                        quantity_incoming = 0,
+                        expected_restock_date = NULL
+                    WHERE product_id = ?
+                """, (received_qty, product_id))
+                print(f"[SUCCESS] Shipment fully received! {received_qty} units added.")
+            connection.commit()
+        except ValueError:
+            print("Invalid input. Must be a whole number.")
+
+    except sqlite3.Error as e:
+        print(f"Database Error: {e}")
+    finally:
+        connection.close()
+
+
+def cycle_count():
+    """
+    Perform a manual physical inventory audit (cycle count) for a single product.
+
+    Displays the system's recorded `quantity_on_hand`, `quantity_allocated`,
+    and unallocated `available` counts, prompts for the actual counted quantity
+    on the warehouse floor, warns if the physical count drops below active
+    allocations, and reconciles any discrepancy.
+    """
+    product_id = input("\nEnter Product ID to audit: ").strip()
+    connection = database.get_connection()
+    cursor = connection.cursor()
+
+    try:
+        # Retrieve current system stock and soft-allocated levels for comparison
+        cursor.execute("SELECT quantity_on_hand, quantity_allocated FROM inventory_status WHERE product_id = ?", (product_id,))
+        result = cursor.fetchone()
+
+        if not result:
+            print(f"[!] Product ID {product_id} not found.")
+            return
+
+        current_stock, allocated = result
+        available = max(0, current_stock - allocated)
+        print(f"System shows {current_stock} units on hand ({allocated} allocated, {available} available).")
+
+        # Capture physical floor count and reconcile any variance
+        try:
+            new_stock = int(input("Enter actual physical count: "))
+            if new_stock < 0:
+                print("[!] Physical count cannot be negative.")
+                return
+            if new_stock < allocated:
+                print(
+                    f"[!] WARNING: New physical count ({new_stock}) is below currently allocated stock ({allocated}). "
+                    "Review open orders in Fulfillment."
+                )
+            if new_stock != current_stock:
+                cursor.execute("UPDATE inventory_status SET quantity_on_hand = ? WHERE product_id = ?",
+                               (new_stock, product_id))
+                connection.commit()
+                print(f"[SUCCESS] Inventory adjusted by {new_stock - current_stock} units. New total: {new_stock}")
+            else:
+                print("Count matches system. No adjustment needed.")
+        except ValueError:
+            print("Invalid input. Must be a whole number.")
+
+    except sqlite3.Error as e:
+        print(f"Database Error: {e}")
+    finally:
+        connection.close()

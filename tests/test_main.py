@@ -15,9 +15,9 @@ def test_main_menu_routes_all_options(capsys):
 
     with patch('builtins.input', side_effect=inputs), \
          patch('orders.start_quote_flow') as mock_quote, \
-         patch('inventory.display_inventory_list') as mock_list, \
+         patch('catalog.display_inventory_list') as mock_list, \
          patch('orders.order_history_manager') as mock_history, \
-         patch('inventory.inventory_management_menu') as mock_inv_menu, \
+         patch('inventory_control.inventory_management_menu') as mock_inv_menu, \
          patch('customers.customer_management_menu') as mock_cust_menu, \
          patch('warehouse.facility_management_menu') as mock_wh_menu, \
          patch('fulfillment.fulfillment_menu') as mock_fulfill_menu:

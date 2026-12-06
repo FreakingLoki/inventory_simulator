@@ -2,14 +2,15 @@
 Main Entry Point for the Portfolio: WMS Simulator.
 
 Orchestrates the top-level interactive CLI loop and routes user selections
-to the appropriate domain modules (quoting, inventory, orders, customers,
-warehouse facility management, and order fulfillment/shipping).
+to the appropriate domain modules (quoting, catalog, inventory control, orders,
+customers, warehouse facility management, and order fulfillment/shipping).
 """
 
+import catalog
 import customers
 import database
 import fulfillment
-import inventory
+import inventory_control
 import orders
 import warehouse
 
@@ -43,11 +44,11 @@ def main_menu():
                 orders.start_quote_flow()
             case '02' | '03':
                 # Share the same catalog display helper; filter to Hero items only for '02'
-                inventory.display_inventory_list(only_heroes=(choice == '02'))
+                catalog.display_inventory_list(only_heroes=(choice == '02'))
             case '04':
                 orders.order_history_manager()
             case '05':
-                inventory.inventory_management_menu()
+                inventory_control.inventory_management_menu()
             case '06':
                 customers.customer_management_menu()
             case '07':

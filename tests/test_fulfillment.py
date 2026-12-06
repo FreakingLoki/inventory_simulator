@@ -10,7 +10,7 @@ the open-orders fulfillment queue.
 from datetime import datetime
 from unittest.mock import patch
 import fulfillment
-import inventory
+import logistics
 import orders
 
 
@@ -99,7 +99,7 @@ def test_hard_fulfillment_blocked_until_backorder_received(mock_db, capsys):
 
     # Receive the 62 incoming units (87 + 62 = 149 on hand)
     with patch('builtins.input', side_effect=['100001', '62', '0']):
-        inventory.receive_po()
+        logistics.receive_po()
 
     # Now Hard Fulfillment succeeds: 149 - 100 = 49 on hand, 0 allocated
     assert fulfillment.fulfill_order(1001) is True

@@ -272,7 +272,7 @@ def assign_product_to_bin(prod_id=None):
 
     Args:
         prod_id (int | None): Optional Product Catalog ID to pre-select when
-            invoked from another workflow (e.g., `inventory.add_product()`).
+            invoked from another workflow (e.g., `catalog.add_product()`).
             If None, prompts the user interactively.
     """
     print("\n--- Bin Assignment (Putaway) ---")

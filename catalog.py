@@ -1,92 +1,15 @@
 """
-Inventory Control & Product Catalog CRUD Module.
+Product Catalog & Hierarchy CRUD Module.
 
-Houses all warehouse logistics operations—stock lookups, receiving incoming POs
-(with partial delivery support and moving-average landed freight tracking),
-and physical cycle-count adjustments—alongside full CRUD management for the
-3NF product catalog (`products`, `brands`, `categories`, `sub_categories`,
-and `inventory_status`).
+Manages the static 3NF product catalog (`products`), independent hierarchy
+lookup tables (`brands`, `categories`, `sub_categories`), catalog listing and
+profile displays, pricing/cost maintenance, and referentially safeguarded
+deletions (preventing removal of SKUs with historical invoices).
 """
 
 import sqlite3
 import database
 import warehouse
-
-
-def get_stock_level(product_id):
-    """
-    Retrieve the current on-hand quantity for a specific product.
-
-    Args:
-        product_id (int | str): Catalog ID of the product.
-
-    Returns:
-        int | None: Quantity on hand if the product exists, or None if not found
-                    or a database error occurs.
-    """
-    connection = None
-    try:
-        connection = database.get_connection(row_factory=True)
-        cursor = connection.cursor()
-        cursor.execute("SELECT quantity_on_hand FROM inventory_status WHERE product_id = ?", (product_id,))
-        item = cursor.fetchone()
-        return item['quantity_on_hand'] if item else None
-    except sqlite3.Error as e:
-        print(f"Error: {e}")
-    finally:
-        if connection:
-            connection.close()
-
-
-def get_allocation_level(product_id):
-    """
-    Retrieve the current soft-allocated quantity for a specific product.
-
-    Args:
-        product_id (int | str): Catalog ID of the product.
-
-    Returns:
-        int | None: Quantity currently reserved by open allocated orders, or
-                    None if not found or a database error occurs.
-    """
-    connection = None
-    try:
-        connection = database.get_connection(row_factory=True)
-        cursor = connection.cursor()
-        cursor.execute("SELECT quantity_allocated FROM inventory_status WHERE product_id = ?", (product_id,))
-        item = cursor.fetchone()
-        return item['quantity_allocated'] if item else None
-    except sqlite3.Error as e:
-        print(f"Error: {e}")
-    finally:
-        if connection:
-            connection.close()
-
-
-def get_restock_info(product_id):
-    """
-    Retrieve incoming shipment quantity and expected restock date for a product.
-
-    Args:
-        product_id (int | str): Catalog ID of the product.
-
-    Returns:
-        tuple[int | None, str | None] | None: (quantity_incoming, expected_restock_date)
-            if found, (None, None) if not found, or None on database error.
-    """
-    connection = None
-    try:
-        connection = database.get_connection(row_factory=True)
-        cursor = connection.cursor()
-        cursor.execute("SELECT quantity_incoming, expected_restock_date FROM inventory_status WHERE product_id = ?",
-                       (product_id,))
-        item = cursor.fetchone()
-        return (item['quantity_incoming'], item['expected_restock_date']) if item else (None, None)
-    except sqlite3.Error as e:
-        print(f"Error: {e}")
-    finally:
-        if connection:
-            connection.close()
 
 
 def display_inventory_list(only_heroes=True):
@@ -132,146 +55,6 @@ def display_inventory_list(only_heroes=True):
             connection.close()
 
 
-def receive_po():
-    """
-    Process an incoming dock delivery (Purchase Order) for a product.
-
-    Supports both partial and full deliveries:
-    - Captures outside carrier freight charges and updates the product's
-      moving-average `avg_freight_cost` (`(current_avg + freight_per_unit) / 2`)
-      so future orders lock in accurate landed costs.
-    - For partial deliveries (`received_qty < incoming`), increments on-hand stock
-      and decrements the remaining incoming pipeline while preserving the restock date.
-    - For full deliveries (`received_qty >= incoming`), adds all received units
-      to on-hand stock, zeroes `quantity_incoming`, and clears `expected_restock_date`.
-    """
-    product_id = input("\nEnter Product ID to receive: ").strip()
-    connection = database.get_connection()
-    cursor = connection.cursor()
-
-    try:
-        # Look up the product's currently scheduled incoming pipeline
-        cursor.execute("SELECT quantity_incoming, expected_restock_date FROM inventory_status WHERE product_id = ?",
-                       (product_id,))
-        result = cursor.fetchone()
-
-        if not result:
-            print(f"[!] Product ID {product_id} not found in inventory.")
-            return
-
-        incoming, restock_date = result
-        if incoming <= 0:
-            print(f"[-] No incoming stock expected for Product {product_id}.")
-            return
-
-        print(f"Expected Delivery: {incoming} units (Scheduled for {restock_date}).")
-
-        try:
-            received_qty = int(input(f"Enter quantity received (Expected: {incoming}): "))
-
-            # Validate positive quantity before prompting for freight or dividing by received_qty
-            if received_qty <= 0:
-                print("Receiving cancelled or invalid amount.")
-                return
-
-            # Capture outside carrier freight cost to maintain moving-average landed cost
-            freight_bill = float(input("Enter total outside carrier freight cost for this shipment: $") or 0)
-            if freight_bill < 0:
-                print("[!] Freight cost cannot be negative. Receiving cancelled.")
-                return
-
-            if freight_bill > 0:
-                freight_per_unit = freight_bill / received_qty
-
-                # Update the moving-average freight cost in the products catalog
-                cursor.execute("""
-                    UPDATE products
-                    SET avg_freight_cost = ((avg_freight_cost + ?) / 2)
-                    WHERE product_id = ?
-                    """, (freight_per_unit, product_id))
-                connection.commit()
-
-            # Apply inventory receipt: partial delivery vs. complete fulfillment of the PO
-            if received_qty < incoming:
-                cursor.execute("""
-                    UPDATE inventory_status 
-                    SET quantity_on_hand = quantity_on_hand + ?,
-                        quantity_incoming = quantity_incoming - ?
-                    WHERE product_id = ?
-                """, (received_qty, received_qty, product_id))
-                print(
-                    f"[SUCCESS] Partial delivery of {received_qty} received. {incoming - received_qty} still on backorder.")
-            else:
-                cursor.execute("""
-                    UPDATE inventory_status 
-                    SET quantity_on_hand = quantity_on_hand + ?,
-                        quantity_incoming = 0,
-                        expected_restock_date = NULL
-                    WHERE product_id = ?
-                """, (received_qty, product_id))
-                print(f"[SUCCESS] Shipment fully received! {received_qty} units added.")
-            connection.commit()
-        except ValueError:
-            print("Invalid input. Must be a whole number.")
-
-    except sqlite3.Error as e:
-        print(f"Database Error: {e}")
-    finally:
-        connection.close()
-
-
-def cycle_count():
-    """
-    Perform a manual physical inventory audit (cycle count) for a single product.
-
-    Displays the system's recorded `quantity_on_hand`, prompts for the actual
-    counted quantity on the warehouse floor, and overwrites the system record
-    if a discrepancy is found.
-    """
-    product_id = input("\nEnter Product ID to audit: ").strip()
-    connection = database.get_connection()
-    cursor = connection.cursor()
-
-    try:
-        # Retrieve current system stock and soft-allocated levels for comparison
-        cursor.execute("SELECT quantity_on_hand, quantity_allocated FROM inventory_status WHERE product_id = ?", (product_id,))
-        result = cursor.fetchone()
-
-        if not result:
-            print(f"[!] Product ID {product_id} not found.")
-            return
-
-        current_stock, allocated = result
-        available = max(0, current_stock - allocated)
-        print(f"System shows {current_stock} units on hand ({allocated} allocated, {available} available).")
-
-        # Capture physical floor count and reconcile any variance
-        try:
-            new_stock = int(input("Enter actual physical count: "))
-            if new_stock < 0:
-                print("[!] Physical count cannot be negative.")
-                return
-            if new_stock < allocated:
-                print(
-                    f"[!] WARNING: New physical count ({new_stock}) is below currently allocated stock ({allocated}). "
-                    "Review open orders in Fulfillment."
-                )
-            if new_stock != current_stock:
-                cursor.execute("UPDATE inventory_status SET quantity_on_hand = ? WHERE product_id = ?",
-                               (new_stock, product_id))
-                connection.commit()
-                print(f"[SUCCESS] Inventory adjusted by {new_stock - current_stock} units. New total: {new_stock}")
-            else:
-                print("Count matches system. No adjustment needed.")
-        except ValueError:
-            print("Invalid input. Must be a whole number.")
-
-    except sqlite3.Error as e:
-        print(f"Database Error: {e}")
-    finally:
-        connection.close()
-
-
 def add_product():
     """
     Interactively create a new product and initialize its inventory status record.
@@ -280,8 +63,9 @@ def add_product():
     dynamically diverting to `add_brand()`, `add_category()`, or
     `add_sub_category()` if any parent lookup entity does not yet exist.
     Collects product details (including `units_per_pallet` for warehouse
-    capacity calculations), assigns the next sequential `product_id`, and
-    atomically inserts into both `products` and `inventory_status`.
+    capacity calculations), assigns the next sequential `product_id`,
+    atomically inserts into both `products` and `inventory_status`, and
+    optionally hands off to `warehouse.assign_product_to_bin()`.
     """
     print("\n--- Add New Product ---")
     connection = None
@@ -300,7 +84,8 @@ def add_product():
         else:
             print(f"  -> Brand '{brand_name}' not found. Diverting to creation module...")
             brand_id = add_brand()
-            if not brand_id: return
+            if not brand_id:
+                return
 
         # 2. Category Resolution (case-insensitive lookup; create dynamically if missing)
         cat_name = input("\nEnter Category Name to search (e.g. Siding, Roofing): ").strip()
@@ -313,7 +98,8 @@ def add_product():
         else:
             print(f"  -> Category '{cat_name}' not found. Diverting to creation module...")
             cat_id = add_category()
-            if not cat_id: return
+            if not cat_id:
+                return
 
         # 3. Sub-Category Resolution (scoped to the resolved parent category)
         sub_name = input("\nEnter Sub-Category Name to search (e.g. Hero, J-Channel): ").strip()
@@ -329,7 +115,8 @@ def add_product():
         else:
             print(f"  -> Sub-Category '{sub_name}' not found under this category. Diverting to creation module...")
             sub_id = add_sub_category(cat_id)
-            if not sub_id: return
+            if not sub_id:
+                return
 
         # 4. Product Profile & Initial Logistics Entry
         print("\n--- Enter Product Details ---")
@@ -640,7 +427,9 @@ def update_product():
 
     Allows editing `product_name`, `sub_type`, `unit`, and `units_per_pallet`
     while keeping existing values whenever the user presses Enter without input.
-    Pricing is intentionally excluded to protect catalog pricing controls.
+    Also recalculates `product_locations.max_unit_capacity` when
+    `units_per_pallet` changes. Pricing is managed separately via
+    `update_product_pricing()`.
     """
     print("\n--- Update Product Details ---")
     try:
@@ -710,6 +499,72 @@ def update_product():
             connection.close()
 
 
+def update_product_pricing():
+    """
+    Update selling price and wholesale base cost for an existing catalog product.
+
+    Displays current `unit_price`, `base_cost`, and read-only moving-average
+    `avg_freight_cost`, allowing the user to press Enter to preserve existing
+    values. Rejects negative or non-numeric entries. Historical invoices remain
+    unaffected because `order_items` locks in point-of-sale prices and costs.
+    """
+    print("\n--- Update Product Pricing & Cost ---")
+    try:
+        prod_id = int(input("Enter Product Catalog ID: "))
+    except ValueError:
+        print("[!] Invalid entry. Product ID must be a number.")
+        return
+
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+
+        cursor.execute(
+            "SELECT product_name, sub_type, unit_price, base_cost, avg_freight_cost FROM products WHERE product_id = ?",
+            (prod_id,),
+        )
+        product = cursor.fetchone()
+        if not product:
+            print(f"[!] Product ID #{prod_id} not found.")
+            return
+
+        print(f"Product: {product['product_name']} ({product['sub_type']})")
+        print(f"Current Avg Freight Cost: ${product['avg_freight_cost']:,.2f} (updated automatically on PO receipt)")
+        print("Enter new values, or press Enter to keep the current value.")
+
+        price_input = input(f"Unit Selling Price [${product['unit_price']:,.2f}]: $").strip()
+        cost_input = input(f"Wholesale Base Cost [${product['base_cost']:,.2f}]: $").strip()
+
+        try:
+            new_price = float(price_input) if price_input else product['unit_price']
+            new_cost = float(cost_input) if cost_input else product['base_cost']
+        except ValueError:
+            print("[!] Invalid numeric entry. Pricing update cancelled.")
+            return
+
+        if new_price < 0 or new_cost < 0:
+            print("[!] Price and cost cannot be negative.")
+            return
+
+        cursor.execute(
+            "UPDATE products SET unit_price = ?, base_cost = ? WHERE product_id = ?",
+            (new_price, new_cost, prod_id),
+        )
+        connection.commit()
+        print(
+            f"[SUCCESS] Catalog ID #{prod_id} updated: Price ${new_price:,.2f}, Base Cost ${new_cost:,.2f}. "
+            "(Historical invoices remain unchanged.)"
+        )
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        print(f"Database Error: Transaction rolled back.\n{e}")
+    finally:
+        if connection:
+            connection.close()
+
+
 def delete_product():
     """
     Permanently delete a product and its inventory record if it has no sales history.
@@ -717,9 +572,9 @@ def delete_product():
     Enforces a referential integrity safeguard: if the product appears on any
     historical invoice in `order_items`, deletion is blocked so financial records
     remain intact. Otherwise, removes matching rows from both `inventory_status`
-    and `products` inside a single transaction.
+    and `products` (cascading to `product_locations` via `PRAGMA foreign_keys = ON`)
+    inside a single transaction.
     """
-    # Currently this function can only hard-delete products with zero sales history
     print("\n--- Delete Product ---")
     try:
         prod_id = int(input("Enter the Catalog ID of the product to delete: "))
@@ -895,148 +750,3 @@ def remove_sub_category():
     finally:
         if connection:
             connection.close()
-
-
-def check_stock_status():
-    """
-    Display a quick stock-on-hand, allocated, available, and incoming restock ETA lookup.
-
-    Delegates database reads to `get_stock_level()`, `get_allocation_level()`,
-    and `get_restock_info()` for a lightweight operational check without pulling
-    full catalog/sales JOINs.
-    """
-    print("\n--- Quick Stock & Restock ETA Check ---")
-    product_id = input("Enter Product ID: ").strip()
-
-    on_hand = get_stock_level(product_id)
-    if on_hand is None:
-        print(f"[!] Product ID {product_id} not found in inventory.")
-        return
-
-    allocated = get_allocation_level(product_id) or 0
-    available = max(0, on_hand - allocated)
-    incoming, restock_date = get_restock_info(product_id)
-    print(f"Product #{product_id} | On-Hand: {on_hand} units | Allocated: {allocated} | Available: {available}")
-    if incoming and incoming > 0:
-        print(f"Incoming Shipment: {incoming} units (ETA: {restock_date or 'TBD'})")
-    else:
-        print("Incoming Shipment: None scheduled")
-
-
-def update_product_pricing():
-    """
-    Update selling price and wholesale base cost for an existing catalog product.
-
-    Displays current `unit_price`, `base_cost`, and read-only moving-average
-    `avg_freight_cost`, allowing the user to press Enter to preserve existing
-    values. Rejects negative or non-numeric entries. Historical invoices remain
-    unaffected because `order_items` locks in point-of-sale prices and costs.
-    """
-    print("\n--- Update Product Pricing & Cost ---")
-    try:
-        prod_id = int(input("Enter Product Catalog ID: "))
-    except ValueError:
-        print("[!] Invalid entry. Product ID must be a number.")
-        return
-
-    connection = None
-    try:
-        connection = database.get_connection(row_factory=True)
-        cursor = connection.cursor()
-
-        cursor.execute(
-            "SELECT product_name, sub_type, unit_price, base_cost, avg_freight_cost FROM products WHERE product_id = ?",
-            (prod_id,),
-        )
-        product = cursor.fetchone()
-        if not product:
-            print(f"[!] Product ID #{prod_id} not found.")
-            return
-
-        print(f"Product: {product['product_name']} ({product['sub_type']})")
-        print(f"Current Avg Freight Cost: ${product['avg_freight_cost']:,.2f} (updated automatically on PO receipt)")
-        print("Enter new values, or press Enter to keep the current value.")
-
-        price_input = input(f"Unit Selling Price [${product['unit_price']:,.2f}]: $").strip()
-        cost_input = input(f"Wholesale Base Cost [${product['base_cost']:,.2f}]: $").strip()
-
-        try:
-            new_price = float(price_input) if price_input else product['unit_price']
-            new_cost = float(cost_input) if cost_input else product['base_cost']
-        except ValueError:
-            print("[!] Invalid numeric entry. Pricing update cancelled.")
-            return
-
-        if new_price < 0 or new_cost < 0:
-            print("[!] Price and cost cannot be negative.")
-            return
-
-        cursor.execute(
-            "UPDATE products SET unit_price = ?, base_cost = ? WHERE product_id = ?",
-            (new_price, new_cost, prod_id),
-        )
-        connection.commit()
-        print(
-            f"[SUCCESS] Catalog ID #{prod_id} updated: Price ${new_price:,.2f}, Base Cost ${new_cost:,.2f}. "
-            "(Historical invoices remain unchanged.)"
-        )
-    except sqlite3.Error as e:
-        if connection:
-            connection.rollback()
-        print(f"Database Error: Transaction rolled back.\n{e}")
-    finally:
-        if connection:
-            connection.close()
-
-
-def inventory_management_menu():
-    """
-    Display and handle the interactive Inventory Management submenu.
-
-    Loops until the user selects '99' to return to the Main Menu, providing
-    access to product lookups, PO receiving, cycle counts, quick stock/ETA
-    checks, pricing updates, and catalog CRUD.
-    """
-    while True:
-        print(f"\n --- Inventory Management ---")
-        print("01: View Product Details")
-        print("02: Receive Incoming PO (Dock Delivery)")
-        print("03: Cycle Count (Manual Adjustment)")
-        print("04: Add New Product")
-        print("05: Update Product Details")
-        print("06: Delete Product")
-        print("07: Remove Brand")
-        print("08: Remove Category")
-        print("09: Remove Sub-Category")
-        print("10: Quick Stock & Restock ETA Check")
-        print("11: Update Product Pricing & Cost")
-        print("99: Return to Main Menu")
-
-        choice = input("\nEnter Selection: ")
-        match choice:
-            case '01':
-                view_product()
-            case '02':
-                receive_po()
-            case '03':
-                cycle_count()
-            case '04':
-                add_product()
-            case '05':
-                update_product()
-            case '06':
-                delete_product()
-            case '07':
-                remove_brand()
-            case '08':
-                remove_category()
-            case '09':
-                remove_sub_category()
-            case '10':
-                check_stock_status()
-            case '11':
-                update_product_pricing()
-            case '99':
-                break
-            case _:
-                print("Invalid selection.")
