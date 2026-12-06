@@ -550,7 +550,7 @@ def view_product():
     Executes a multi-table JOIN across `products`, `brands`, `sub_categories`,
     `categories`, `inventory_status`, and `order_items` (left-joined for lifetime
     units sold) to display catalog hierarchy, pricing, live stock/incoming ETA,
-    sales history, and warehouse bin mapping placeholders.
+    sales history, and live warehouse bin mappings.
     """
     print("\n--- Product Lookup ---")
     try:
@@ -933,13 +933,80 @@ def check_stock_status():
         print("Incoming Shipment: None scheduled")
 
 
+def update_product_pricing():
+    """
+    Update selling price and wholesale base cost for an existing catalog product.
+
+    Displays current `unit_price`, `base_cost`, and read-only moving-average
+    `avg_freight_cost`, allowing the user to press Enter to preserve existing
+    values. Rejects negative or non-numeric entries. Historical invoices remain
+    unaffected because `order_items` locks in point-of-sale prices and costs.
+    """
+    print("\n--- Update Product Pricing & Cost ---")
+    try:
+        prod_id = int(input("Enter Product Catalog ID: "))
+    except ValueError:
+        print("[!] Invalid entry. Product ID must be a number.")
+        return
+
+    connection = None
+    try:
+        connection = sqlite3.connect(DB_FILE)
+        connection.row_factory = sqlite3.Row
+        cursor = connection.cursor()
+
+        cursor.execute(
+            "SELECT product_name, sub_type, unit_price, base_cost, avg_freight_cost FROM products WHERE product_id = ?",
+            (prod_id,),
+        )
+        product = cursor.fetchone()
+        if not product:
+            print(f"[!] Product ID #{prod_id} not found.")
+            return
+
+        print(f"Product: {product['product_name']} ({product['sub_type']})")
+        print(f"Current Avg Freight Cost: ${product['avg_freight_cost']:,.2f} (updated automatically on PO receipt)")
+        print("Enter new values, or press Enter to keep the current value.")
+
+        price_input = input(f"Unit Selling Price [${product['unit_price']:,.2f}]: $").strip()
+        cost_input = input(f"Wholesale Base Cost [${product['base_cost']:,.2f}]: $").strip()
+
+        try:
+            new_price = float(price_input) if price_input else product['unit_price']
+            new_cost = float(cost_input) if cost_input else product['base_cost']
+        except ValueError:
+            print("[!] Invalid numeric entry. Pricing update cancelled.")
+            return
+
+        if new_price < 0 or new_cost < 0:
+            print("[!] Price and cost cannot be negative.")
+            return
+
+        cursor.execute(
+            "UPDATE products SET unit_price = ?, base_cost = ? WHERE product_id = ?",
+            (new_price, new_cost, prod_id),
+        )
+        connection.commit()
+        print(
+            f"[SUCCESS] Catalog ID #{prod_id} updated: Price ${new_price:,.2f}, Base Cost ${new_cost:,.2f}. "
+            "(Historical invoices remain unchanged.)"
+        )
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        print(f"Database Error: Transaction rolled back.\n{e}")
+    finally:
+        if connection:
+            connection.close()
+
+
 def inventory_management_menu():
     """
     Display and handle the interactive Inventory Management submenu.
 
     Loops until the user selects '99' to return to the Main Menu, providing
     access to product lookups, PO receiving, cycle counts, quick stock/ETA
-    checks, and catalog CRUD.
+    checks, pricing updates, and catalog CRUD.
     """
     while True:
         print(f"\n --- Inventory Management ---")
@@ -953,6 +1020,7 @@ def inventory_management_menu():
         print("08: Remove Category")
         print("09: Remove Sub-Category")
         print("10: Quick Stock & Restock ETA Check")
+        print("11: Update Product Pricing & Cost")
         print("99: Return to Main Menu")
 
         choice = input("\nEnter Selection: ")
@@ -977,6 +1045,8 @@ def inventory_management_menu():
                 remove_sub_category()
             case '10':
                 check_stock_status()
+            case '11':
+                update_product_pricing()
             case '99':
                 break
             case _:

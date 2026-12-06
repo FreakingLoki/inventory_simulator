@@ -659,9 +659,33 @@ def test_add_product_dynamic_category_and_lookup_edge_cases(mock_db, capsys):
     assert "Cannot delete" in rem_out
 
 
+def test_update_product_pricing_success_and_validation(mock_db, capsys):
+    """Verify `update_product_pricing()` updates price/cost, preserves defaults, and validates input."""
+    with patch('builtins.input', side_effect=[
+        'abc',                  # Invalid ID
+        '999999',               # Missing product
+        '100001', '-10', '',    # Negative price rejected
+        '100001', 'bad', '',    # Non-numeric input rejected
+        '100001', '265.00', '', # Update price only; keep base_cost (150.0)
+    ]):
+        for _ in range(5):
+            inventory.update_product_pricing()
+
+    out = capsys.readouterr().out
+    assert "Product ID must be a number" in out
+    assert "not found" in out
+    assert "cannot be negative" in out
+    assert "Invalid numeric entry" in out
+    assert "Historical invoices remain unchanged" in out
+
+    cursor = mock_db.cursor()
+    cursor.execute("SELECT unit_price, base_cost FROM products WHERE product_id = 100001")
+    assert cursor.fetchone() == (265.0, 150.0)
+
+
 def test_inventory_management_menu_routes_all_options(capsys):
-    """Verify `inventory_management_menu()` dispatches options 01-10, invalid selection, and 99."""
-    inputs = ['01', '02', '03', '04', '05', '06', '07', '08', '09', '10', 'bad', '99']
+    """Verify `inventory_management_menu()` dispatches options 01-11, invalid selection, and 99."""
+    inputs = ['01', '02', '03', '04', '05', '06', '07', '08', '09', '10', '11', 'bad', '99']
     with patch('builtins.input', side_effect=inputs), \
          patch('inventory.view_product') as m1, \
          patch('inventory.receive_po') as m2, \
@@ -672,10 +696,11 @@ def test_inventory_management_menu_routes_all_options(capsys):
          patch('inventory.remove_brand') as m7, \
          patch('inventory.remove_category') as m8, \
          patch('inventory.remove_sub_category') as m9, \
-         patch('inventory.check_stock_status') as m10:
+         patch('inventory.check_stock_status') as m10, \
+         patch('inventory.update_product_pricing') as m11:
         inventory.inventory_management_menu()
 
-    for m in (m1, m2, m3, m4, m5, m6, m7, m8, m9, m10):
+    for m in (m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11):
         m.assert_called_once()
     assert "Invalid selection" in capsys.readouterr().out
 
