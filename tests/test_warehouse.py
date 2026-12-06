@@ -262,16 +262,65 @@ def test_assign_and_remove_bin_edge_cases(mock_db, capsys):
     assert "not currently assigned" in rem_out
 
 
+def test_list_locations_all_filters(mock_db, capsys):
+    """Verify `list_locations()` filters occupied bins, empty pick/storage bins, and aisle/zone search."""
+    _seed_location(mock_db, loc_id=1, aisle='A', rack='1', level='L1', loc_type='Pick', capacity=2)
+    _seed_location(mock_db, loc_id=2, aisle='A', rack='2', level='L1', loc_type='Pick', capacity=2)
+    _seed_location(mock_db, loc_id=3, aisle='B', rack='1', level='L2', loc_type='Storage', capacity=4)
+    cursor = mock_db.cursor()
+    cursor.execute("""
+        INSERT INTO product_locations (product_id, location_id, is_primary_pick, max_unit_capacity)
+        VALUES (100001, 1, 1, 40)
+    """)
+    mock_db.commit()
+
+    # 1. Invalid filter selection
+    with patch('builtins.input', side_effect=['99']):
+        warehouse.list_locations()
+    assert "Invalid selection" in capsys.readouterr().out
+
+    # 2. Occupied bins
+    with patch('builtins.input', side_effect=['01']):
+        warehouse.list_locations()
+    occ_out = capsys.readouterr().out
+    assert "OCCUPIED WAREHOUSE BINS" in occ_out
+    assert "MAIN-FL1-DRY-A-1-L1" in occ_out
+    assert "Showing 1 of 1 matching locations" in occ_out
+
+    # 3. Empty Pick slots (should show A-2-L1, not occupied A-1-L1)
+    with patch('builtins.input', side_effect=['02']):
+        warehouse.list_locations()
+    pick_out = capsys.readouterr().out
+    assert "EMPTY PICK SLOTS" in pick_out
+    assert "MAIN-FL1-DRY-A-2-L1" in pick_out
+    assert "MAIN-FL1-DRY-A-1-L1" not in pick_out
+
+    # 4. Empty Storage bins (should show B-1-L2)
+    with patch('builtins.input', side_effect=['03']):
+        warehouse.list_locations()
+    stor_out = capsys.readouterr().out
+    assert "EMPTY STORAGE BINS" in stor_out
+    assert "MAIN-FL1-DRY-B-1-L2" in stor_out
+
+    # 5. Search by Aisle='B' and Zone='DRY'
+    with patch('builtins.input', side_effect=['04', 'B', 'DRY']):
+        warehouse.list_locations()
+    search_out = capsys.readouterr().out
+    assert "MAIN-FL1-DRY-B-1-L2" in search_out
+    assert "Showing 1 of 1 matching locations" in search_out
+
+
 def test_facility_management_menu_routes_all_options(capsys):
-    """Verify `facility_management_menu()` dispatches options 01-06, invalid choice, and 99."""
-    inputs = ['01', '02', '03', '04', '05', '06', 'bad', '99']
+    """Verify `facility_management_menu()` dispatches options 01-07, invalid choice, and 99."""
+    inputs = ['01', '02', '03', '04', '05', '06', '07', 'bad', '99']
     with patch('builtins.input', side_effect=inputs), \
          patch('warehouse.view_location') as m1, \
          patch('warehouse.add_location') as m2, \
          patch('warehouse.update_location') as m3, \
          patch('warehouse.delete_location') as m4, \
          patch('warehouse.assign_product_to_bin') as m5, \
-         patch('warehouse.remove_product_from_bin') as m6:
+         patch('warehouse.remove_product_from_bin') as m6, \
+         patch('warehouse.list_locations') as m7:
         warehouse.facility_management_menu()
 
     m1.assert_called_once()
@@ -280,6 +329,7 @@ def test_facility_management_menu_routes_all_options(capsys):
     m4.assert_called_once()
     m5.assert_called_once()
     m6.assert_called_once()
+    m7.assert_called_once()
     assert "Invalid selection" in capsys.readouterr().out
 
 

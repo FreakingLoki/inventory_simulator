@@ -411,12 +411,132 @@ def remove_product_from_bin():
             connection.close()
 
 
+def list_locations():
+    """
+    Browse or search physical warehouse bins by occupancy, type, aisle, or zone.
+
+    Supports four filter modes:
+        - `01`: Occupied bins joined with their assigned product(s) and capacities.
+        - `02`: Empty `Pick` slots available for primary slotting.
+        - `03`: Empty `Storage` bins available for bulk overstock.
+        - `04`: Search across all bins filtered by optional Aisle and/or Room/Zone.
+
+    Displays up to 50 matching rows with a total count summary so large
+    warehouse grids remain readable in the terminal.
+    """
+    print("\n--- Warehouse Bin Directory & Search ---")
+    print("01: Occupied Bins (with Assigned Products)")
+    print("02: Empty Pick Slots")
+    print("03: Empty Storage Bins")
+    print("04: Search by Aisle or Zone")
+
+    choice = input("\nSelect Filter: ").strip()
+    if choice not in ('01', '02', '03', '04'):
+        print("Invalid selection.")
+        return
+
+    connection = None
+    try:
+        connection = sqlite3.connect(DB_FILE)
+        connection.row_factory = sqlite3.Row
+        cursor = connection.cursor()
+
+        if choice == '01':
+            cursor.execute("""
+                SELECT wl.barcode, wl.location_type, wl.pallet_capacity,
+                       p.product_name, p.sub_type, pl.max_unit_capacity, pl.is_primary_pick
+                FROM product_locations pl
+                JOIN warehouse_locations wl ON pl.location_id = wl.location_id
+                JOIN products p ON pl.product_id = p.product_id
+                ORDER BY wl.building, wl.floor, wl.room, wl.aisle, CAST(wl.rack AS INTEGER), wl.level
+            """)
+            rows = cursor.fetchall()
+            if not rows:
+                print("\n[!] No occupied bins found.")
+                return
+
+            print("\n" + "=" * 96)
+            print(f"{'OCCUPIED WAREHOUSE BINS':^96}")
+            print("=" * 96)
+            print(f"{'Barcode':<22} | {'Type':<8} | {'Assigned Product':<36} | {'Role':<12} | {'Max Units'}")
+            print("-" * 96)
+            for row in rows[:50]:
+                role = "PRIMARY PICK" if row['is_primary_pick'] else "OVERSTOCK"
+                prod_label = f"{row['product_name']} ({row['sub_type']})"[:36]
+                print(
+                    f"{row['barcode']:<22} | {row['location_type']:<8} | {prod_label:<36} | "
+                    f"{role:<12} | {row['max_unit_capacity']}"
+                )
+            print("=" * 96)
+            print(f"Showing {min(len(rows), 50)} of {len(rows)} matching locations.\n")
+            return
+
+        # Modes 02, 03, and 04 display physical bin specs from warehouse_locations
+        if choice == '02':
+            title = "EMPTY PICK SLOTS"
+            cursor.execute("""
+                SELECT barcode, location_type, room, pallet_capacity
+                FROM warehouse_locations
+                WHERE location_type = 'Pick'
+                  AND location_id NOT IN (SELECT location_id FROM product_locations)
+                ORDER BY building, floor, room, aisle, CAST(rack AS INTEGER), level
+            """)
+        elif choice == '03':
+            title = "EMPTY STORAGE BINS"
+            cursor.execute("""
+                SELECT barcode, location_type, room, pallet_capacity
+                FROM warehouse_locations
+                WHERE location_type = 'Storage'
+                  AND location_id NOT IN (SELECT location_id FROM product_locations)
+                ORDER BY building, floor, room, aisle, CAST(rack AS INTEGER), level
+            """)
+        else:
+            aisle_filter = input("Enter Aisle (or press Enter for all): ").strip().upper()
+            zone_filter = input("Enter Room/Zone (or press Enter for all): ").strip().upper()
+            title = "WAREHOUSE BIN SEARCH RESULTS"
+            sql = """
+                SELECT barcode, location_type, room, pallet_capacity
+                FROM warehouse_locations
+                WHERE 1=1
+            """
+            params = []
+            if aisle_filter:
+                sql += " AND UPPER(aisle) = ?"
+                params.append(aisle_filter)
+            if zone_filter:
+                sql += " AND UPPER(room) = ?"
+                params.append(zone_filter)
+            sql += " ORDER BY building, floor, room, aisle, CAST(rack AS INTEGER), level"
+            cursor.execute(sql, tuple(params))
+
+        rows = cursor.fetchall()
+        if not rows:
+            print("\n[!] No matching locations found.")
+            return
+
+        print("\n" + "=" * 68)
+        print(f"{title:^68}")
+        print("=" * 68)
+        print(f"{'Barcode':<24} | {'Type':<10} | {'Zone':<10} | {'Pallet Capacity'}")
+        print("-" * 68)
+        for row in rows[:50]:
+            print(f"{row['barcode']:<24} | {row['location_type']:<10} | {row['room']:<10} | {row['pallet_capacity']} Pallets")
+        print("=" * 68)
+        print(f"Showing {min(len(rows), 50)} of {len(rows)} matching locations.\n")
+
+    except sqlite3.Error as e:
+        print(f"Database Error:\n{e}")
+    finally:
+        if connection:
+            connection.close()
+
+
 def facility_management_menu():
     """
     Display and handle the interactive Facility Management submenu.
 
     Loops until the user selects '99' to return to the Main Menu, exposing
-    warehouse bin CRUD operations and product putaway/removal tools.
+    warehouse bin CRUD operations, directory/search, and putaway/removal tools.
     """
     while True:
         print("\n--- Facility Management ---")
@@ -426,6 +546,7 @@ def facility_management_menu():
         print("04: Decommission Location")
         print("05: Assign Product to Bin (Putaway)")
         print("06: Remove Product from Bin")
+        print("07: List / Search Locations")
         print("99: Return to Main Menu")
 
         choice = input("\nEnter Selection: ").strip()
@@ -443,6 +564,8 @@ def facility_management_menu():
                 assign_product_to_bin()
             case '06':
                 remove_product_from_bin()
+            case '07':
+                list_locations()
             case '99':
                 break
             case _:
