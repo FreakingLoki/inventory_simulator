@@ -231,12 +231,12 @@ def test_handle_quote_actions_gates_and_discard(mock_db, capsys):
     }
     low_credit_customer = {'account_number': 1001, 'customer_name': 'Delta', 'credit_limit': 1000.0, 'unpaid_balance': 0.0}
 
-    # 1. Credit denied -> '02' modify stub -> '03' + 'y' discard
-    with patch('builtins.input', side_effect=['01', '02', '03', 'y']):
+    # 1. Credit denied -> '02' modify quote ('04' done) -> '03' + 'y' discard
+    with patch('builtins.input', side_effect=['01', '02', '04', '03', 'y']):
         orders.handle_quote_actions(quote_data, low_credit_customer)
     out = capsys.readouterr().out
     assert "Credit Denied" in out
-    assert "Quote modification coming soon" in out
+    assert "--- Modify Quote ---" in out
     assert "Quote discarded" in out
 
     # 2. Stock rejected -> '03' + 'y' discard
@@ -251,3 +251,53 @@ def test_handle_quote_actions_gates_and_discard(mock_db, capsys):
         orders.handle_quote_actions(quote_data, None)
     assert "Order cancelled by user" in capsys.readouterr().out
     mock_submit.assert_called_once()
+
+
+def test_modify_quote_updates_quantities_removes_accessories_and_refreshes_warnings(capsys):
+    """Verify `modify_quote()` adjusts hero/accessory counts, removes items, and refreshes ATP warnings."""
+    quote_data = {
+        'hero': {
+            'id': 100001, 'name': 'Double-4 Siding', 'unit': 'Square', 'price': 252.0,
+            'inventory': 87, 'allocated': 0, 'incoming': 62, 'restock_date': '2030-04-28',
+        },
+        'quantity': 100.0,
+        'accessories': [
+            {
+                'id': 100002, 'name': 'J-Channel', 'price': 17.5,
+                'inventory': 200, 'allocated': 0, 'incoming': 0, 'restock_date': None,
+                'quantity_multiplier': 1.0,
+            },
+            {
+                'id': 100003, 'name': 'Finish Trim', 'price': 20.0,
+                'inventory': 200, 'allocated': 0, 'incoming': 0, 'restock_date': None,
+                'quantity_multiplier': 0.5,
+            },
+        ],
+        'warnings': ['MAIN ITEM: old warning'],
+    }
+
+    inputs = [
+        '01', '-5',        # Reject non-positive hero qty
+        '01', '50',        # Lower hero qty to 50 -> clears hero shortage warning
+        '02', '1', '30',   # Edit J-Channel to 30 units (multiplier = 0.6)
+        '03', '2',         # Remove Finish Trim
+        '02', '1', '0',    # Set J-Channel to 0 -> removes last accessory -> accessories == "None"
+        '03',              # Attempt remove when no accessories remain
+        'bad',             # Invalid selection
+        '04',              # Done
+    ]
+    with patch('builtins.input', side_effect=inputs):
+        updated = orders.modify_quote(quote_data)
+
+    out = capsys.readouterr().out
+    assert "Quantity must be greater than zero" in out
+    assert "Main quantity updated to 50" in out
+    assert "Updated J-Channel to 30 units" in out
+    assert "Removed Finish Trim" in out
+    assert "Removed J-Channel" in out
+    assert "No accessories on this quote" in out
+    assert "Invalid selection" in out
+
+    assert updated['quantity'] == 50.0
+    assert updated['accessories'] == "None"
+    assert updated['warnings'] == []

@@ -261,6 +261,51 @@ def calculate_site_specific(category, hero_qty):
     return final_hero_qty, calculated_results
 
 
+def rebuild_stock_warnings(hero, quantity, accessories):
+    """
+    Compute Available-To-Promise (ATP) shortage warnings for a quote.
+
+    Compares requested hero and accessory quantities against unallocated stock
+    (`inventory - allocated`), appending expected incoming restock ETAs when
+    replenishment shipments are scheduled.
+
+    Args:
+        hero (dict): Hero item dictionary with inventory, allocated, incoming,
+                     and restock_date keys.
+        quantity (float): Quoted quantity of the hero item.
+        accessories (list[dict] | str): List of accessory dictionaries or "None".
+
+    Returns:
+        list[str]: Formatted stock alert messages (empty if all items are covered).
+    """
+    warnings = []
+    hero_avail = max(0, hero['inventory'] - hero.get('allocated', 0))
+    if quantity > hero_avail:
+        in_qty, in_date = hero.get('incoming', 0), hero.get('restock_date')
+        msg = (
+            f"MAIN ITEM: {hero['name']} - Need {quantity}, only {hero_avail} available "
+            f"({hero['inventory']} on hand, {hero.get('allocated', 0)} allocated)."
+        )
+        if in_qty and int(in_qty) > 0:
+            msg += f" ({in_qty} arriving {in_date})"
+        warnings.append(msg)
+
+    if accessories != "None" and accessories:
+        for acc in accessories:
+            needed = math.ceil(quantity * acc['quantity_multiplier'])
+            acc_avail = max(0, acc['inventory'] - acc.get('allocated', 0))
+            if needed > acc_avail:
+                msg = (
+                    f"ACCESSORY: {acc['name']} - Need {needed}, only {acc_avail} available "
+                    f"({acc['inventory']} on hand, {acc.get('allocated', 0)} allocated)."
+                )
+                if acc.get('incoming') and int(acc['incoming']) > 0:
+                    msg += f" ({acc['incoming']} arriving {acc.get('restock_date')})"
+                warnings.append(msg)
+
+    return warnings
+
+
 def generate_quote(product_id):
     """
     Build a complete quote payload for a given hero product ID.
@@ -384,31 +429,7 @@ def generate_quote(product_id):
                     final_accessories.append(acc_dict)
 
         # --- Smart Inventory Shortage Checks ---
-        # Compare against unallocated available stock (on_hand - allocated)
-        hero_avail = max(0, item['inventory'] - item['allocated'])
-        if final_hero_qty > hero_avail:
-            in_qty, in_date = item['incoming'], item['restock_date']
-            msg = (
-                f"MAIN ITEM: {item['name']} - Need {final_hero_qty}, only {hero_avail} available "
-                f"({item['inventory']} on hand, {item['allocated']} allocated)."
-            )
-            if in_qty and int(in_qty) > 0:
-                msg += f" ({in_qty} arriving {in_date})"
-            stock_warnings.append(msg)
-
-        # Flag shortages across all quoted accessories using unallocated stock
-        if final_accessories != "None":
-            for acc in final_accessories:
-                needed = math.ceil(final_hero_qty * acc['quantity_multiplier'])
-                acc_avail = max(0, acc['inventory'] - acc['allocated'])
-                if needed > acc_avail:
-                    msg = (
-                        f"ACCESSORY: {acc['name']} - Need {needed}, only {acc_avail} available "
-                        f"({acc['inventory']} on hand, {acc['allocated']} allocated)."
-                    )
-                    if acc['incoming'] and int(acc['incoming']) > 0:
-                        msg += f" ({acc['incoming']} arriving {acc['restock_date']})"
-                    stock_warnings.append(msg)
+        stock_warnings = rebuild_stock_warnings(item, final_hero_qty, final_accessories)
 
         return {
             "hero": item, "quantity": final_hero_qty,

@@ -197,12 +197,117 @@ def submit_order(quote_data, customer, grand_total, order_date):
         connection.close()
 
 
+def modify_quote(quote_data):
+    """
+    Interactively adjust hero/accessory quantities or remove add-ons from a quote.
+
+    Updates `quote_data` in place (normalizing edited accessory counts back into
+    `quantity_multiplier` relative to the hero quantity) and refreshes
+    `quote_data['warnings']` via `quotes.rebuild_stock_warnings()` after every
+    change so stock alerts and feasibility checks remain accurate.
+
+    Args:
+        quote_data (dict): Active quote payload produced by `quotes.generate_quote()`.
+
+    Returns:
+        dict: The updated `quote_data` dictionary.
+    """
+    while True:
+        print("\n--- Modify Quote ---")
+        print(f"01: Change Main Item Quantity (Current: {quote_data['quantity']:g} {quote_data['hero']['unit']})")
+        print("02: Edit Accessory Quantity")
+        print("03: Remove an Accessory")
+        print("04: Done Modifying")
+
+        choice = input("\nSelect Modification Option: ").strip()
+
+        match choice:
+            case '01':
+                try:
+                    new_qty = float(input("Enter new main item quantity: "))
+                    if new_qty <= 0:
+                        print("[!] Quantity must be greater than zero.")
+                        continue
+                    quote_data['quantity'] = new_qty
+                    quote_data['warnings'] = quotes.rebuild_stock_warnings(
+                        quote_data['hero'], quote_data['quantity'], quote_data['accessories']
+                    )
+                    print(f"[SUCCESS] Main quantity updated to {new_qty:g}.")
+                except ValueError:
+                    print("[!] Invalid numeric entry.")
+
+            case '02':
+                accs = quote_data['accessories']
+                if accs == "None" or not accs:
+                    print("[!] No accessories on this quote.")
+                    continue
+
+                print("\nCurrent Accessories:")
+                for idx, acc in enumerate(accs, start=1):
+                    curr_qty = math.ceil(quote_data['quantity'] * acc['quantity_multiplier'])
+                    print(f"  {idx:02d}: {acc['name']} (Current Qty: {curr_qty})")
+
+                try:
+                    sel = int(input("Select accessory number to edit: "))
+                    if not (1 <= sel <= len(accs)):
+                        print("[!] Selection out of range.")
+                        continue
+                    new_acc_qty = float(input(f"Enter new quantity for {accs[sel - 1]['name']} (0 to remove): "))
+                    if new_acc_qty < 0:
+                        print("[!] Quantity cannot be negative.")
+                        continue
+                    if new_acc_qty == 0:
+                        removed = accs.pop(sel - 1)
+                        if not accs:
+                            quote_data['accessories'] = "None"
+                        print(f"[SUCCESS] Removed {removed['name']} from quote.")
+                    else:
+                        accs[sel - 1]['quantity_multiplier'] = new_acc_qty / quote_data['quantity']
+                        print(f"[SUCCESS] Updated {accs[sel - 1]['name']} to {math.ceil(new_acc_qty)} units.")
+                    quote_data['warnings'] = quotes.rebuild_stock_warnings(
+                        quote_data['hero'], quote_data['quantity'], quote_data['accessories']
+                    )
+                except ValueError:
+                    print("[!] Invalid numeric entry.")
+
+            case '03':
+                accs = quote_data['accessories']
+                if accs == "None" or not accs:
+                    print("[!] No accessories on this quote.")
+                    continue
+
+                print("\nCurrent Accessories:")
+                for idx, acc in enumerate(accs, start=1):
+                    print(f"  {idx:02d}: {acc['name']}")
+
+                try:
+                    sel = int(input("Select accessory number to remove: "))
+                    if not (1 <= sel <= len(accs)):
+                        print("[!] Selection out of range.")
+                        continue
+                    removed = accs.pop(sel - 1)
+                    if not accs:
+                        quote_data['accessories'] = "None"
+                    quote_data['warnings'] = quotes.rebuild_stock_warnings(
+                        quote_data['hero'], quote_data['quantity'], quote_data['accessories']
+                    )
+                    print(f"[SUCCESS] Removed {removed['name']} from quote.")
+                except ValueError:
+                    print("[!] Invalid numeric entry.")
+
+            case '04':
+                return quote_data
+
+            case _:
+                print("Invalid selection.")
+
+
 def handle_quote_actions(quote_data, customer=None):
     """
-    Present a generated quote to the user and handle submission or disposal.
+    Present a generated quote to the user and handle submission, modification, or disposal.
 
     Recalculates the grand total on each loop iteration, displays the quote
-    summary, and prompts the user to submit, modify (planned), or discard.
+    summary, and prompts the user to submit, modify quantities/accessories, or discard.
     Before submitting, enforces customer credit-limit checks, stock feasibility
     checks, and explicit user confirmation if a "Push Order Date" delay is needed.
 
@@ -254,7 +359,7 @@ def handle_quote_actions(quote_data, customer=None):
                 submit_order(quote_data, customer, grand_total, order_date)
                 break
             case "02":
-                print("Quote modification coming soon...")
+                modify_quote(quote_data)
             case "03":
                 if input("Are you sure you'd like to discard this quote? (y/n): ").lower() == "y":
                     print("Quote discarded")
