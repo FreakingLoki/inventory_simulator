@@ -131,8 +131,71 @@ def test_add_customer_non_numeric_limit_and_payment_guards(mock_db, capsys):
     assert "valid dollar amount" in out
 
 
+def test_list_customers_excludes_guest_and_handles_empty(mock_db, capsys):
+    """Verify `list_customers()` handles empty directory and excludes Guest account #0."""
+    cursor = mock_db.cursor()
+    cursor.execute("INSERT INTO customers (account_number, customer_name, credit_limit, unpaid_balance) VALUES (0, 'GUEST', 0.0, 0.0)")
+    mock_db.commit()
+
+    customers.list_customers()
+    assert "No registered customers found" in capsys.readouterr().out
+
+    cursor.execute("""
+        INSERT INTO customers (account_number, customer_name, credit_limit, unpaid_balance, last_payment_date)
+        VALUES (1001, 'Delta Lumber', 5000.0, 1200.0, '2030-01-15')
+    """)
+    mock_db.commit()
+
+    customers.list_customers()
+    out = capsys.readouterr().out
+    assert "CUSTOMER DIRECTORY" in out
+    assert "Delta Lumber" in out
+    assert "3,800.00" in out
+    assert "GUEST" not in out
+
+
+def test_view_payment_history_and_update_credit_limit(mock_db, capsys):
+    """Verify `view_payment_history()` and `update_credit_limit()` behavior and validation."""
+    # Missing customer checks
+    with patch('builtins.input', side_effect=['9999', '9999']):
+        customers.view_payment_history()
+        customers.update_credit_limit()
+    assert "Customer not found" in capsys.readouterr().out
+
+    cursor = mock_db.cursor()
+    cursor.execute("""
+        INSERT INTO customers (account_number, customer_name, credit_limit, unpaid_balance)
+        VALUES (1001, 'Delta Lumber', 5000.0, 1000.0)
+    """)
+    mock_db.commit()
+
+    # Empty payment history
+    with patch('builtins.input', side_effect=['1001']):
+        customers.view_payment_history()
+    assert "No payment history found" in capsys.readouterr().out
+
+    # Log payment then view history
+    with patch('builtins.input', side_effect=['1001', '250.00', '1001']):
+        customers.record_payment()
+        customers.view_payment_history()
+    hist_out = capsys.readouterr().out
+    assert "PAYMENT HISTORY: Delta Lumber" in hist_out
+    assert "250.00" in hist_out
+
+    # Update credit limit: negative, non-numeric, then valid
+    with patch('builtins.input', side_effect=['1001', '-100', '1001', 'bad', '1001', '12000']):
+        customers.update_credit_limit()
+        customers.update_credit_limit()
+        customers.update_credit_limit()
+    lim_out = capsys.readouterr().out
+    assert "cannot be negative" in lim_out
+    assert "whole number" in lim_out
+    assert "updated to $12,000" in lim_out
+    assert customers.find_customer(1001)['credit_limit'] == 12000.0
+
+
 def test_customer_management_menu_routes_all_options(mock_db, capsys):
-    """Verify `customer_management_menu()` handles lookup (found/not found), add, payment, and exit."""
+    """Verify `customer_management_menu()` handles options 01-06, invalid choice, and 99 exit."""
     cursor = mock_db.cursor()
     cursor.execute("""
         INSERT INTO customers (account_number, customer_name, credit_limit, unpaid_balance)
@@ -140,14 +203,20 @@ def test_customer_management_menu_routes_all_options(mock_db, capsys):
     """)
     mock_db.commit()
 
-    inputs = ['01', '1001', '01', '9999', '02', '03', 'bad', '04']
+    inputs = ['01', '1001', '01', '9999', '02', '03', '04', '05', '06', 'bad', '99']
     with patch('builtins.input', side_effect=inputs), \
+         patch('customers.list_customers') as mock_list, \
          patch('customers.add_customer') as mock_add, \
-         patch('customers.record_payment') as mock_pay:
+         patch('customers.record_payment') as mock_pay, \
+         patch('customers.view_payment_history') as mock_hist, \
+         patch('customers.update_credit_limit') as mock_limit:
         customers.customer_management_menu()
 
+    mock_list.assert_called_once()
     mock_add.assert_called_once()
     mock_pay.assert_called_once()
+    mock_hist.assert_called_once()
+    mock_limit.assert_called_once()
     out = capsys.readouterr().out
     assert "Customer: Delta Lumber" in out
     assert "Customer not found" in out

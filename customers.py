@@ -188,19 +188,172 @@ def record_payment():
             connection.close()
 
 
+def list_customers():
+    """
+    Display a formatted directory of all registered customer accounts.
+
+    Excludes the reserved Guest account (`account_number = 0`) and displays
+    credit limits, current unpaid balances, available remaining credit, and
+    last payment dates ordered by account number.
+    """
+    connection = None
+    try:
+        connection = sqlite3.connect(DB_FILE)
+        connection.row_factory = sqlite3.Row
+        cursor = connection.cursor()
+
+        cursor.execute("""
+            SELECT account_number, customer_name, credit_limit, unpaid_balance, last_payment_date
+            FROM customers
+            WHERE account_number != 0
+            ORDER BY account_number ASC
+        """)
+        rows = cursor.fetchall()
+
+        if not rows:
+            print("\n[!] No registered customers found.")
+            return
+
+        print("\n" + "=" * 96)
+        print(f"{'CUSTOMER DIRECTORY':^96}")
+        print("=" * 96)
+        print(
+            f"{'Acct #':<8} | {'Customer Name':<26} | {'Credit Limit':>12} | "
+            f"{'Unpaid Bal':>12} | {'Available':>12} | {'Last Payment'}"
+        )
+        print("-" * 96)
+        for row in rows:
+            available = max(0.0, row['credit_limit'] - row['unpaid_balance'])
+            last_pay = row['last_payment_date'] or "N/A"
+            print(
+                f"{row['account_number']:<8} | {row['customer_name'][:26]:<26} | "
+                f"${row['credit_limit']:>11,.2f} | ${row['unpaid_balance']:>11,.2f} | "
+                f"${available:>11,.2f} | {last_pay}"
+            )
+        print("=" * 96 + "\n")
+    except sqlite3.Error as e:
+        print(f"Database Error:\n{e}")
+    finally:
+        if connection:
+            connection.close()
+
+
+def view_payment_history():
+    """
+    Display all recorded payment transactions for a specific customer account.
+
+    Looks up the customer by account number, retrieves all matching records from
+    `payments` (newest first), and prints an itemized payment ledger with the
+    cumulative total paid.
+    """
+    print("\n--- Customer Payment History ---")
+    account_number = input("Enter Customer Account Number: ").strip()
+    customer = find_customer(account_number)
+    if not customer:
+        print("[!] Customer not found.")
+        return
+
+    connection = None
+    try:
+        connection = sqlite3.connect(DB_FILE)
+        connection.row_factory = sqlite3.Row
+        cursor = connection.cursor()
+
+        cursor.execute("""
+            SELECT payment_id, payment_amount, payment_date
+            FROM payments
+            WHERE account_number = ?
+            ORDER BY payment_date DESC, payment_id DESC
+        """, (account_number,))
+        rows = cursor.fetchall()
+
+        if not rows:
+            print(f"[!] No payment history found for {customer['customer_name']} (#{account_number}).")
+            return
+
+        print("\n" + "=" * 56)
+        print(f"{'PAYMENT HISTORY: ' + customer['customer_name'] + ' (#' + str(account_number) + ')':^56}")
+        print("=" * 56)
+        print(f"{'Pay ID':<8} | {'Date':<14} | {'Amount':>14}")
+        print("-" * 56)
+        total_paid = 0.0
+        for row in rows:
+            total_paid += row['payment_amount']
+            print(f"{row['payment_id']:<8} | {row['payment_date']:<14} | ${row['payment_amount']:>13,.2f}")
+        print("-" * 56)
+        print(f"{'Total Payments Recorded:':<25} ${total_paid:>13,.2f}")
+        print("=" * 56 + "\n")
+    except sqlite3.Error as e:
+        print(f"Database Error:\n{e}")
+    finally:
+        if connection:
+            connection.close()
+
+
+def update_credit_limit():
+    """
+    Update the approved credit limit for an existing registered customer.
+
+    Displays the customer's current limit and unpaid balance, validates a
+    non-negative whole-dollar credit limit, and persists the update.
+    """
+    print("\n--- Update Customer Credit Limit ---")
+    account_number = input("Enter Customer Account Number: ").strip()
+    customer = find_customer(account_number)
+    if not customer:
+        print("[!] Customer not found.")
+        return
+
+    print(
+        f"Customer: {customer['customer_name']} | Current Limit: ${customer['credit_limit']:,.2f} | "
+        f"Unpaid Balance: ${customer['unpaid_balance']:,.2f}"
+    )
+
+    try:
+        new_limit = int(input("Enter new credit limit: "))
+        if new_limit < 0:
+            print("[!] Credit limit cannot be negative.")
+            return
+    except ValueError:
+        print("Invalid entry. Credit limit must be a whole number.")
+        return
+
+    connection = None
+    try:
+        connection = sqlite3.connect(DB_FILE)
+        cursor = connection.cursor()
+        cursor.execute(
+            "UPDATE customers SET credit_limit = ? WHERE account_number = ?",
+            (new_limit, account_number),
+        )
+        connection.commit()
+        print(f"[SUCCESS] Credit limit for {customer['customer_name']} updated to ${new_limit:,}.")
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        print(f"Database Error:\n{e}")
+    finally:
+        if connection:
+            connection.close()
+
+
 def customer_management_menu():
     """
     Display and handle the interactive Customer Management submenu.
 
-    Loops until the user selects '04' to return to the Main Menu, providing
-    access to account lookup, customer onboarding, and payment recording.
+    Loops until the user selects '99' to return to the Main Menu, providing
+    access to account lookup, customer directory listing, onboarding, payment
+    recording, payment history inspection, and credit limit updates.
     """
     while True:
         print(f"\n--- Customer Management ---")
         print("01: Look Up Customer Account")
-        print("02: Add New Customer")
-        print("03: Record a Payment")
-        print("04: Return to Main Menu")
+        print("02: List All Customers")
+        print("03: Add New Customer")
+        print("04: Record a Payment")
+        print("05: View Payment History")
+        print("06: Update Credit Limit")
+        print("99: Return to Main Menu")
 
         choice = input("\nEnter Selection: ")
 
@@ -215,10 +368,16 @@ def customer_management_menu():
                 else:
                     print("[!] Customer not found.")
             case '02':
-                add_customer()
+                list_customers()
             case '03':
-                record_payment()
+                add_customer()
             case '04':
+                record_payment()
+            case '05':
+                view_payment_history()
+            case '06':
+                update_credit_limit()
+            case '99':
                 break
             case _:
                 print("Invalid selection.")
