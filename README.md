@@ -129,17 +129,21 @@ The `data/requirements.csv` and `data/category_rules.csv` continue to serve as t
 many accessories map to hero products and how color matching is handled per material type.
 
 ### Environment Safety
-The application features a function called `check_setup()` which verifies the local instance of the virtual environment
-and checks the integrity of the required SQLite database tables. If any structural problems are detected, it returns
-`False`, which causes the application to close after warning the user.
+All runtime modules open SQLite connections through `database.get_connection()`, which anchors the database path to the
+project root and enables `PRAGMA foreign_keys = ON` on every connection. Before launching the menu loop, `check_setup()`
+verifies Python runtime compatibility (`>= 3.10`), reports virtual environment status, confirms required operational
+CSV rulebooks (`data/requirements.csv` and `data/category_rules.csv`) exist, checks that all 13 core 3NF and rulebook
+tables plus their required columns are present via `PRAGMA table_info`, and runs `PRAGMA integrity_check` and
+`PRAGMA foreign_key_check`. If any structural or referential problem is detected, `check_setup()` returns `False` so the
+application exits safely after warning the user.
 
 ### Automated Testing
-The application employs a comprehensive unit testing suite built with `pytest` (**102 passing tests achieving 92%
-statement coverage** across all 8 core modules). To protect the integrity of the live data, tests are configured to use
-an isolated, in-memory SQLite database (`sqlite3.connect(':memory:')`) initialized via a shared `conftest.py` fixture
-(alongside `tmp_path` isolation for database bootstrap tests). This ensures complex business logic—including push order
-date constraints, landed cost calculations, catalog CRUD safeguards, and warehouse bin capacity synchronization—remains
-stable as new features are added.
+The application employs a comprehensive unit testing suite built with `pytest` (**107 passing tests achieving 92%
+statement coverage** across all **10 core modules**). To protect the integrity of live data, tests route calls from
+`database.get_connection()` through an isolated, in-memory SQLite database initialized via a shared `conftest.py`
+fixture (alongside `tmp_path` isolation for database bootstrap and environment integrity tests). This ensures complex
+business logic—including push order date constraints, landed cost calculations, catalog CRUD safeguards, and warehouse
+bin capacity synchronization—remains stable as new features are added.
 
 ## Challenges and Solutions
 
@@ -174,10 +178,12 @@ without forcing attributes that didn't make sense.
 ### The Separation of Concerns Update
 After adding receiving tools and inventory control tools, I started having trouble keeping track of where each function
 lived in the growing `main.py` file. To address this, I separated each function into dedicated domain modules which only
-contain functions and classes related to their concerns:
-- `database.py`: Handles initialization of the database and integrity checks.
+contain functions and classes related to their concerns, and further modularized inventory operations by domain:
+- `database.py`: Centralizes SQLite connections (`get_connection()`) with foreign-key enforcement alongside database initialization and deep integrity checks.
 - `customers.py`: Handles customer lookups, account directory, credit checks/limit updates, payment recording, and payment history.
-- `inventory.py`: Handles all inventory control functions like receiving, cycle counts, quick stock checks, and catalog/pricing CRUD operations.
+- `catalog.py`: Handles product and 3NF hierarchy (`brands`, `categories`, `sub_categories`) CRUD, pricing updates, and catalog displays.
+- `logistics.py`: Handles stock/allocation/restock queries, PO receiving, and physical cycle counts.
+- `inventory_control.py`: Interactive Inventory Management menu router dispatching catalog and logistics workflows.
 - `orders.py`: Houses quote action handling, quote modification, order submission, and historical invoice/ledger tools.
 - `quotes.py`: Contains all Precision Quoting math and `category_rules` color-matching logic.
 - `warehouse.py`: Manages physical bin location CRUD, bin directory/search, putaway assignments, capacity synchronization, and bin removal.
