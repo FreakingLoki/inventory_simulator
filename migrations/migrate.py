@@ -24,6 +24,31 @@ CUSTOMERS_CSV = os.path.join(DATA_DIR, "customers.csv")
 ORDERS_CSV = os.path.join(DATA_DIR, "orders.csv")
 
 
+# Default pallet unit multipliers when migrating legacy CSVs that omit units_per_pallet
+DEFAULT_UNITS_PER_PALLET = {
+    ("Siding", "Hero"): 12,
+    ("Roofing", "Hero"): 36,
+    ("Roofing", "Ridge Cap"): 40,
+    ("Sheetrock", "Hero"): 30,
+    ("Sheetrock", "Mud"): 36,
+    ("Insulation", "Hero"): 24,
+}
+CATEGORY_DEFAULT_PALLET_UNITS = {
+    "Siding": 50,
+    "Roofing": 20,
+    "Sheetrock": 60,
+    "Insulation": 40,
+}
+
+
+def _default_units_per_pallet(category, sub_category):
+    """Return a fallback units-per-pallet value for legacy CSV rows without one."""
+    return DEFAULT_UNITS_PER_PALLET.get(
+        (category, sub_category),
+        CATEGORY_DEFAULT_PALLET_UNITS.get(category, 25),
+    )
+
+
 def format_date(date_str):
     """
     Convert a legacy MM/DD/YYYY date string into SQLite-friendly ISO-8601 (YYYY-MM-DD).
@@ -111,8 +136,9 @@ def migrate_data():
 
     print("\n--- Step 2B: Migrating Products & Inventory Status ---")
 
-    # Cache catalog unit prices by product_id to backfill historical order_items.price_at_sale
+    # Cache catalog unit prices and landed costs by product_id to backfill historical order_items
     product_price_map = {}
+    product_cost_map = {}
 
     with open(PRODUCTS_CSV, mode='r', encoding='utf-8') as f:
         reader = csv.DictReader(f)
@@ -122,9 +148,17 @@ def migrate_data():
             cat_name = row['category'].strip()
             sub_cat_name = row['sub_category'].strip()
             price = float(row['price'])
+            base_cost = float(row['base_cost']) if row.get('base_cost') else round(price * 0.60, 2)
+            avg_freight_cost = float(row['avg_freight_cost']) if row.get('avg_freight_cost') else round(price * 0.06, 2)
+            units_per_pallet = (
+                int(row['units_per_pallet'])
+                if row.get('units_per_pallet')
+                else _default_units_per_pallet(cat_name, sub_cat_name)
+            )
 
-            # Save baseline catalog price for Step 2C order resolution
+            # Save baseline catalog price and landed cost for Step 2C order resolution
             product_price_map[p_id] = price
+            product_cost_map[p_id] = round(base_cost + avg_freight_cost, 2)
 
             # Resolve foreign key integer IDs from lookup tables (scoping sub_category by parent category)
             cursor.execute("SELECT brand_id FROM brands WHERE brand_name = ?;", (b_name,))
@@ -139,11 +173,12 @@ def migrate_data():
             )
             sub_cat_id = cursor.fetchone()[0]
 
-            # Populate the static 3NF 'products' catalog table including unit_price
+            # Populate the static 3NF 'products' catalog table with pricing, costs, and pallet multiplier
             cursor.execute(
-                """INSERT INTO products (product_id, brand_id, sub_category_id, product_name, sub_type, unit, unit_price) 
-                   VALUES (?, ?, ?, ?, ?, ?, ?);""",
-                (p_id, brand_id, sub_cat_id, row['name'].strip(), row['sub_type'].strip(), row['unit'].strip(), price)
+                """INSERT INTO products (product_id, brand_id, sub_category_id, product_name, sub_type, unit, unit_price, base_cost, avg_freight_cost, units_per_pallet) 
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);""",
+                (p_id, brand_id, sub_cat_id, row['name'].strip(), row['sub_type'].strip(), row['unit'].strip(),
+                 price, base_cost, avg_freight_cost, units_per_pallet)
             )
 
             # Populate the detached 'inventory_status' logistics layer
@@ -190,19 +225,20 @@ def migrate_data():
                     (inv_num, int(row['account_number']), order_dt, order_dt)
                 )
 
-        # Pass 2: Insert individual Order Line Items with locked-in historical unit prices
+        # Pass 2: Insert individual Order Line Items with locked-in historical unit prices & landed costs
         for row in orders_rows:
             inv_num = int(row['invoice_number'])
             p_id = int(row['product_id'])
             qty = float(row['quantity'])
 
-            # Look up baseline catalog price captured during Step 2B
+            # Look up baseline catalog price and landed cost captured during Step 2B
             historical_price = product_price_map.get(p_id, 0.0)
+            historical_cost = product_cost_map.get(p_id, 0.0)
 
             cursor.execute(
-                """INSERT INTO order_items (invoice_number, product_id, quantity, price_at_sale) 
-                   VALUES (?, ?, ?, ?);""",
-                (inv_num, p_id, qty, historical_price)
+                """INSERT INTO order_items (invoice_number, product_id, quantity, price_at_sale, cost_at_sale) 
+                   VALUES (?, ?, ?, ?, ?);""",
+                (inv_num, p_id, qty, historical_price, historical_cost)
             )
 
     conn.commit()

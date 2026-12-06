@@ -18,6 +18,39 @@ DATA_DIR = os.path.join(PROJECT_ROOT, 'data')
 PRODUCTS_CSV = os.path.join(DATA_DIR, 'products.csv')
 REQUIREMENTS_CSV = os.path.join(DATA_DIR, 'requirements.csv')
 
+# Default units-per-pallet multipliers keyed by (category, sub_category) with category fallbacks
+DEFAULT_UNITS_PER_PALLET = {
+    ("Siding", "Hero"): 12,
+    ("Roofing", "Hero"): 36,
+    ("Roofing", "Ridge Cap"): 40,
+    ("Sheetrock", "Hero"): 30,
+    ("Sheetrock", "Mud"): 36,
+    ("Insulation", "Hero"): 24,
+}
+CATEGORY_DEFAULT_PALLET_UNITS = {
+    "Siding": 50,
+    "Roofing": 20,
+    "Sheetrock": 60,
+    "Insulation": 40,
+}
+
+
+def get_default_units_per_pallet(category, sub_category):
+    """
+    Resolve a realistic default `units_per_pallet` count for a category/sub-category.
+
+    Args:
+        category (str): Top-level product category.
+        sub_category (str): Product sub-category or accessory type.
+
+    Returns:
+        int: Units per pallet used for warehouse bin capacity calculations.
+    """
+    return DEFAULT_UNITS_PER_PALLET.get(
+        (category, sub_category),
+        CATEGORY_DEFAULT_PALLET_UNITS.get(category, 25),
+    )
+
 
 # ----- CLASS DEFINITIONS -----
 
@@ -60,12 +93,14 @@ class BaseCategory:
         self.current_id += 1
         return self.current_id
 
-    def add_product(self, category, sub_category, name, sub_type, unit, base_price, inventory=50):
+    def add_product(self, category, sub_category, name, sub_type, unit, base_price, inventory=50, units_per_pallet=None):
         """
         Format and append a single product dictionary to `self.products`.
 
-        Applies the brand's `markup` to `base_price` and initializes default
-        placeholder values for incoming stock and restock date.
+        Applies the brand's `markup` to `base_price`, derives realistic wholesale
+        `base_cost` (60% of selling price) and `avg_freight_cost` (6% of selling
+        price), assigns a realistic `units_per_pallet` multiplier, and initializes
+        default values for incoming stock and restock date.
 
         Args:
             category (str): Top-level category (e.g., 'Siding').
@@ -75,7 +110,13 @@ class BaseCategory:
             unit (str): Unit of measure (e.g., 'Square', 'Bundle', 'PC', 'Bag').
             base_price (float): Base price before brand markup.
             inventory (int): Default starting on-hand count (defaults to 50).
+            units_per_pallet (int | None): Optional pallet multiplier override.
         """
+        unit_price = round(base_price * self.markup, 2)
+        wholesale_cost = round(unit_price * 0.60, 2)
+        freight_cost = round(unit_price * 0.06, 2)
+        pallet_units = units_per_pallet if units_per_pallet is not None else get_default_units_per_pallet(category, sub_category)
+
         self.products.append({
             "id": self.get_next_id(),
             "brand": self.brand_name,
@@ -84,7 +125,10 @@ class BaseCategory:
             "name": name,
             "sub_type": sub_type,
             "unit": unit,
-            "price": round(base_price * self.markup, 2),
+            "price": unit_price,
+            "base_cost": wholesale_cost,
+            "avg_freight_cost": freight_cost,
+            "units_per_pallet": pallet_units,
             "inventory": inventory,
             "incoming": 0,
             "restock_date": "0/00/0000"
