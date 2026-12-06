@@ -306,6 +306,86 @@ def rebuild_stock_warnings(hero, quantity, accessories):
     return warnings
 
 
+def get_color_matching_rule(cursor, category):
+    """
+    Look up the accessory color-matching rule for a product category.
+
+    Reads from the `rules` table loaded from `data/category_rules.csv`. If the
+    `rules` table is absent (e.g., in minimal test fixtures) or the category is
+    unlisted, safely defaults to `'Required'`.
+
+    Args:
+        cursor (sqlite3.Cursor): Active database cursor.
+        category (str): Product category name (e.g., 'Siding', 'Roofing').
+
+    Returns:
+        str: Rule directive ('Optional', 'Required', or 'Ignore').
+    """
+    cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='rules'")
+    if not cursor.fetchone():
+        return 'Required'
+
+    cursor.execute("SELECT color_matching_type FROM rules WHERE category = ?", (category,))
+    row = cursor.fetchone()
+    return row['color_matching_type'] if row else 'Required'
+
+
+def select_accessory_sub_type(cursor, item):
+    """
+    Determine the target `sub_type` (color/spec) for matching accessories.
+
+    For categories marked `'Optional'` in `rules` (such as Siding, where trim
+    frequently contrasts with panels), offers the user a choice between matching
+    the hero's color or picking an alternate color available in that brand and
+    category. For `'Required'` or `'Ignore'` categories, returns the hero's
+    `sub_type` directly (compatible with `'Universal'` accessories).
+
+    Args:
+        cursor (sqlite3.Cursor): Active database cursor.
+        item (dict): Hero product dictionary with 'category', 'brand', and 'sub_type'.
+
+    Returns:
+        str: Target `sub_type` to match accessories against.
+    """
+    rule = get_color_matching_rule(cursor, item['category'])
+    if rule != 'Optional':
+        return item['sub_type']
+
+    match_hero = input(f"Match accessory color to hero ({item['sub_type']})? (y/n, Enter=y): ").strip().lower()
+    if match_hero in ('', 'y'):
+        return item['sub_type']
+
+    # Query distinct non-Universal accessory colors available for this brand & category
+    cursor.execute("""
+        SELECT DISTINCT p.sub_type
+        FROM products p
+        JOIN brands b ON p.brand_id = b.brand_id
+        JOIN sub_categories sc ON p.sub_category_id = sc.sub_category_id
+        JOIN categories c ON sc.category_id = c.category_id
+        WHERE c.category_name = ? AND b.brand_name = ?
+          AND sc.sub_category_name != 'Hero' AND p.sub_type != 'Universal'
+        ORDER BY p.sub_type ASC
+    """, (item['category'], item['brand']))
+    options = [row['sub_type'] for row in cursor.fetchall()]
+
+    if not options:
+        return item['sub_type']
+
+    print("\n--- Select Contrasting Accessory Color ---")
+    for idx, color in enumerate(options, start=1):
+        print(f"  {idx:02d}: {color}")
+
+    try:
+        choice = int(input("Select color number: "))
+        if 1 <= choice <= len(options):
+            return options[choice - 1]
+    except ValueError:
+        pass
+
+    print(f"[!] Invalid selection. Defaulting to hero color ({item['sub_type']}).")
+    return item['sub_type']
+
+
 def generate_quote(product_id):
     """
     Build a complete quote payload for a given hero product ID.
@@ -387,46 +467,50 @@ def generate_quote(product_id):
             # Mode 4 (Skip): Quote only the hero item with no add-ons
             final_hero_qty = float(input(f"Enter quantity of {item['unit']}s: "))
             final_accessories = "None"
-        elif mode == 1:
-            # Mode 1 (Standard): Apply default ratio multipliers from the `requirements` rulebook
-            final_hero_qty = float(input(f"Enter quantity of {item['unit']}s: "))
-            cursor.execute(
-                sql_acc_base + " AND sc.sub_category_name IN (SELECT required_accessory FROM requirements WHERE category = ?)",
-                (item['category'], item['brand'], item['sub_type'], item['category']))
-            raw_accs = [dict(row) for row in cursor.fetchall()]
-            for acc in raw_accs:
+        else:
+            # Resolve color-matching preference once for all accessory-generating modes
+            acc_sub_type = select_accessory_sub_type(cursor, item)
+
+            if mode == 1:
+                # Mode 1 (Standard): Apply default ratio multipliers from the `requirements` rulebook
+                final_hero_qty = float(input(f"Enter quantity of {item['unit']}s: "))
                 cursor.execute(
-                    "SELECT quantity_multiplier FROM requirements WHERE category = ? AND required_accessory = ?",
-                    (item['category'], acc['sub_category'])
-                )
-                mult_row = cursor.fetchone()
-                acc['quantity_multiplier'] = mult_row['quantity_multiplier'] if mult_row else 0
-                final_accessories.append(acc)
-        elif mode == 2:
-            # Mode 2 (Site-Specific): Derive hero qty & accessory multipliers from site specs
-            final_hero_qty, site_multipliers = calculate_site_specific(item['category'], None)
-            if final_hero_qty <= 0:
-                return None
-            cursor.execute(sql_acc_base + " AND sc.sub_category_name != 'Hero'",
-                           (item['category'], item['brand'], item['sub_type']))
-            for row in cursor.fetchall():
-                acc_dict = dict(row)
-                acc_dict['quantity_multiplier'] = site_multipliers.get(acc_dict['sub_category'], 0)
-                if acc_dict['quantity_multiplier'] > 0:
-                    final_accessories.append(acc_dict)
-        elif mode == 3:
-            # Mode 3 (Custom): Prompt manually for each compatible accessory's exact count
-            final_hero_qty = float(input(f"Enter quantity of {item['unit']}s: "))
-            cursor.execute(sql_acc_base + " AND sc.sub_category_name != 'Hero'",
-                           (item['category'], item['brand'], item['sub_type']))
-            print("\n--- Manual Accessory Entry ---")
-            for row in cursor.fetchall():
-                acc_dict = dict(row)
-                user_count = float(input(f"How many {acc_dict['name']}? ") or 0)
-                # Normalize manual count into a multiplier relative to hero quantity
-                acc_dict['quantity_multiplier'] = user_count / final_hero_qty if final_hero_qty > 0 else 0
-                if user_count > 0:
-                    final_accessories.append(acc_dict)
+                    sql_acc_base + " AND sc.sub_category_name IN (SELECT required_accessory FROM requirements WHERE category = ?)",
+                    (item['category'], item['brand'], acc_sub_type, item['category']))
+                raw_accs = [dict(row) for row in cursor.fetchall()]
+                for acc in raw_accs:
+                    cursor.execute(
+                        "SELECT quantity_multiplier FROM requirements WHERE category = ? AND required_accessory = ?",
+                        (item['category'], acc['sub_category'])
+                    )
+                    mult_row = cursor.fetchone()
+                    acc['quantity_multiplier'] = mult_row['quantity_multiplier'] if mult_row else 0
+                    final_accessories.append(acc)
+            elif mode == 2:
+                # Mode 2 (Site-Specific): Derive hero qty & accessory multipliers from site specs
+                final_hero_qty, site_multipliers = calculate_site_specific(item['category'], None)
+                if final_hero_qty <= 0:
+                    return None
+                cursor.execute(sql_acc_base + " AND sc.sub_category_name != 'Hero'",
+                               (item['category'], item['brand'], acc_sub_type))
+                for row in cursor.fetchall():
+                    acc_dict = dict(row)
+                    acc_dict['quantity_multiplier'] = site_multipliers.get(acc_dict['sub_category'], 0)
+                    if acc_dict['quantity_multiplier'] > 0:
+                        final_accessories.append(acc_dict)
+            elif mode == 3:
+                # Mode 3 (Custom): Prompt manually for each compatible accessory's exact count
+                final_hero_qty = float(input(f"Enter quantity of {item['unit']}s: "))
+                cursor.execute(sql_acc_base + " AND sc.sub_category_name != 'Hero'",
+                               (item['category'], item['brand'], acc_sub_type))
+                print("\n--- Manual Accessory Entry ---")
+                for row in cursor.fetchall():
+                    acc_dict = dict(row)
+                    user_count = float(input(f"How many {acc_dict['name']}? ") or 0)
+                    # Normalize manual count into a multiplier relative to hero quantity
+                    acc_dict['quantity_multiplier'] = user_count / final_hero_qty if final_hero_qty > 0 else 0
+                    if user_count > 0:
+                        final_accessories.append(acc_dict)
 
         # --- Smart Inventory Shortage Checks ---
         stock_warnings = rebuild_stock_warnings(item, final_hero_qty, final_accessories)

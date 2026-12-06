@@ -256,3 +256,46 @@ def test_generate_quote_invalid_numeric_input(mock_input, mock_db, capsys):
     """Verify non-numeric input during quote generation is caught cleanly and returns None."""
     assert quotes.generate_quote(100001) is None
     assert "Invalid input" in capsys.readouterr().out
+
+
+def test_generate_quote_optional_color_matching_contrasting_trim(mock_db, capsys):
+    """Verify `rules` table enables contrasting trim selection when color_matching_type is 'Optional'."""
+    cursor = mock_db.cursor()
+    cursor.executescript("""
+        CREATE TABLE rules (
+            category TEXT,
+            color_matching_type TEXT
+        );
+        INSERT INTO rules (category, color_matching_type)
+        VALUES ('Siding', 'Optional'), ('Roofing', 'Required');
+    """)
+    mock_db.commit()
+
+    # Seed matching Snow White trim and contrasting Midnight Blue trim
+    _seed_siding_accessory(mock_db, prod_id=100002, sub_cat_id=2, sub_cat_name='J-Channel',
+                           name='J-Channel', sub_type='Snow White', on_hand=50, incoming=0)
+    _seed_siding_accessory(mock_db, prod_id=100003, sub_cat_id=2, sub_cat_name='J-Channel',
+                           name='J-Channel', sub_type='Midnight Blue', on_hand=50, incoming=0)
+
+    # 1. Verify get_color_matching_rule returns 'Required' for Roofing and 'Optional' for Siding
+    mock_db.row_factory = None
+    import sqlite3
+    conn = sqlite3.connect('wms_normalized.db')
+    conn.row_factory = sqlite3.Row
+    c = conn.cursor()
+    assert quotes.get_color_matching_rule(c, 'Siding') == 'Optional'
+    assert quotes.get_color_matching_rule(c, 'Roofing') == 'Required'
+    conn.close()
+
+    # 2. Choosing contrasting trim ('n' -> option 1 = Midnight Blue) returns Midnight Blue J-Channel
+    with patch('builtins.input', side_effect=['1', 'n', '1', '10']):
+        result = quotes.generate_quote(100001)
+    assert result is not None
+    assert len(result['accessories']) == 1
+    assert result['accessories'][0]['sub_type'] == 'Midnight Blue'
+
+    # 3. Pressing Enter (default 'y') keeps hero-matched Snow White trim
+    with patch('builtins.input', side_effect=['1', '', '10']):
+        matched = quotes.generate_quote(100001)
+    assert matched['accessories'][0]['sub_type'] == 'Snow White'
+
