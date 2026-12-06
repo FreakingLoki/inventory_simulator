@@ -8,9 +8,7 @@ interactive Customer Management CLI menu.
 
 import sqlite3
 from datetime import datetime
-
-# Path to the primary normalized SQLite database file
-DB_FILE = 'wms_normalized.db'
+import database
 
 
 def find_customer(account_number):
@@ -26,9 +24,8 @@ def find_customer(account_number):
     """
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
         # Use sqlite3.Row so the fetched record can be converted directly to a dict
-        connection.row_factory = sqlite3.Row
+        connection = database.get_connection(row_factory=True)
         cursor = connection.cursor()
 
         cursor.execute("SELECT * FROM customers WHERE account_number = ?", (account_number,))
@@ -91,7 +88,7 @@ def add_customer():
 
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
+        connection = database.get_connection()
         cursor = connection.cursor()
 
         # Prevent duplicate accounts under the same customer name (case-insensitive)
@@ -157,7 +154,7 @@ def record_payment():
     connection = None
 
     try:
-        connection = sqlite3.connect(DB_FILE)
+        connection = database.get_connection()
         cursor = connection.cursor()
 
         # 1. Log the permanent payment transaction record for audit history
@@ -198,8 +195,7 @@ def list_customers():
     """
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
-        connection.row_factory = sqlite3.Row
+        connection = database.get_connection(row_factory=True)
         cursor = connection.cursor()
 
         cursor.execute("""
@@ -255,8 +251,7 @@ def view_payment_history():
 
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
-        connection.row_factory = sqlite3.Row
+        connection = database.get_connection(row_factory=True)
         cursor = connection.cursor()
 
         cursor.execute("""
@@ -320,7 +315,7 @@ def update_credit_limit():
 
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
+        connection = database.get_connection()
         cursor = connection.cursor()
         cursor.execute(
             "UPDATE customers SET credit_limit = ? WHERE account_number = ?",

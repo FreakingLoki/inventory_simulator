@@ -11,9 +11,7 @@ order cancellation with allocation release and ledger refunds (`cancel_order()`)
 
 import sqlite3
 from datetime import datetime
-
-# Path to the primary normalized SQLite database file
-DB_FILE = 'wms_normalized.db'
+import database
 
 
 def get_open_orders():
@@ -30,8 +28,7 @@ def get_open_orders():
     """
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
-        connection.row_factory = sqlite3.Row
+        connection = database.get_connection(row_factory=True)
         cursor = connection.cursor()
 
         # is_ready evaluates to 1 only if every line item has physical stock >= ordered qty
@@ -104,8 +101,7 @@ def get_pick_ticket_data(invoice_number):
     """
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
-        connection.row_factory = sqlite3.Row
+        connection = database.get_connection(row_factory=True)
         cursor = connection.cursor()
 
         # Fetch invoice header and customer display name
@@ -199,8 +195,7 @@ def fulfill_order(invoice_number):
     """
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
-        connection.row_factory = sqlite3.Row
+        connection = database.get_connection(row_factory=True)
         cursor = connection.cursor()
 
         cursor.execute("SELECT invoice_number, order_status FROM orders WHERE invoice_number = ?", (invoice_number,))
@@ -287,8 +282,7 @@ def cancel_order(invoice_number):
     """
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
-        connection.row_factory = sqlite3.Row
+        connection = database.get_connection(row_factory=True)
         cursor = connection.cursor()
 
         cursor.execute(

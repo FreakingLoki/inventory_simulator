@@ -9,10 +9,8 @@ and `inventory_status`).
 """
 
 import sqlite3
+import database
 import warehouse
-
-# Path to the primary normalized SQLite database file
-DB_FILE = 'wms_normalized.db'
 
 
 def get_stock_level(product_id):
@@ -28,8 +26,7 @@ def get_stock_level(product_id):
     """
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
-        connection.row_factory = sqlite3.Row
+        connection = database.get_connection(row_factory=True)
         cursor = connection.cursor()
         cursor.execute("SELECT quantity_on_hand FROM inventory_status WHERE product_id = ?", (product_id,))
         item = cursor.fetchone()
@@ -54,8 +51,7 @@ def get_allocation_level(product_id):
     """
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
-        connection.row_factory = sqlite3.Row
+        connection = database.get_connection(row_factory=True)
         cursor = connection.cursor()
         cursor.execute("SELECT quantity_allocated FROM inventory_status WHERE product_id = ?", (product_id,))
         item = cursor.fetchone()
@@ -80,8 +76,7 @@ def get_restock_info(product_id):
     """
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
-        connection.row_factory = sqlite3.Row
+        connection = database.get_connection(row_factory=True)
         cursor = connection.cursor()
         cursor.execute("SELECT quantity_incoming, expected_restock_date FROM inventory_status WHERE product_id = ?",
                        (product_id,))
@@ -107,8 +102,7 @@ def display_inventory_list(only_heroes=True):
     """
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
-        connection.row_factory = sqlite3.Row
+        connection = database.get_connection(row_factory=True)
         cursor = connection.cursor()
 
         # Reconstruct flat catalog view from 3NF lookup tables
@@ -152,7 +146,7 @@ def receive_po():
       to on-hand stock, zeroes `quantity_incoming`, and clears `expected_restock_date`.
     """
     product_id = input("\nEnter Product ID to receive: ").strip()
-    connection = sqlite3.connect(DB_FILE)
+    connection = database.get_connection()
     cursor = connection.cursor()
 
     try:
@@ -235,7 +229,7 @@ def cycle_count():
     if a discrepancy is found.
     """
     product_id = input("\nEnter Product ID to audit: ").strip()
-    connection = sqlite3.connect(DB_FILE)
+    connection = database.get_connection()
     cursor = connection.cursor()
 
     try:
@@ -292,7 +286,7 @@ def add_product():
     print("\n--- Add New Product ---")
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
+        connection = database.get_connection()
         cursor = connection.cursor()
 
         # 1. Brand Resolution (case-insensitive lookup; create dynamically if missing)
@@ -416,7 +410,7 @@ def add_brand():
 
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
+        connection = database.get_connection()
         cursor = connection.cursor()
 
         # Check if the brand already exists (case-insensitive)
@@ -463,7 +457,7 @@ def add_category():
 
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
+        connection = database.get_connection()
         cursor = connection.cursor()
 
         # Prevent duplicate category names regardless of casing
@@ -512,7 +506,7 @@ def add_sub_category(category_id):
 
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
+        connection = database.get_connection()
         cursor = connection.cursor()
 
         # Check if this exact sub-category already exists underneath this specific parent category
@@ -561,8 +555,7 @@ def view_product():
 
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
-        connection.row_factory = sqlite3.Row
+        connection = database.get_connection(row_factory=True)
         cursor = connection.cursor()
 
         # Complex JOIN to reconstruct the 3NF data and aggregate lifetime units sold
@@ -658,8 +651,7 @@ def update_product():
 
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
-        connection.row_factory = sqlite3.Row
+        connection = database.get_connection(row_factory=True)
         cursor = connection.cursor()
 
         # Load current field values to display as defaults
@@ -737,10 +729,8 @@ def delete_product():
 
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
+        connection = database.get_connection()
         cursor = connection.cursor()
-        # Enable foreign key enforcement so ON DELETE CASCADE cleans up product_locations
-        cursor.execute("PRAGMA foreign_keys = ON;")
 
         # Verify the product exists before attempting safeguards or deletion
         cursor.execute("SELECT product_name, sub_type FROM products WHERE product_id = ?", (prod_id,))
@@ -789,7 +779,7 @@ def remove_brand():
 
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
+        connection = database.get_connection()
         cursor = connection.cursor()
 
         cursor.execute("SELECT brand_id FROM brands WHERE LOWER(brand_name) = LOWER(?)", (brand_name,))
@@ -830,7 +820,7 @@ def remove_category():
 
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
+        connection = database.get_connection()
         cursor = connection.cursor()
 
         cursor.execute("SELECT category_id FROM categories WHERE LOWER(category_name) = LOWER(?)", (cat_name,))
@@ -873,7 +863,7 @@ def remove_sub_category():
 
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
+        connection = database.get_connection()
         cursor = connection.cursor()
 
         cursor.execute("""
@@ -951,8 +941,7 @@ def update_product_pricing():
 
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
-        connection.row_factory = sqlite3.Row
+        connection = database.get_connection(row_factory=True)
         cursor = connection.cursor()
 
         cursor.execute(

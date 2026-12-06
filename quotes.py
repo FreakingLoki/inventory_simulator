@@ -9,9 +9,7 @@ smart inventory shortage alerts with expected restock ETAs.
 
 import math
 import sqlite3
-
-# Path to the primary normalized SQLite database file
-DB_FILE = 'wms_normalized.db'
+import database
 
 # --- Industry-Standard Material Coverage & Estimation Constants ---
 # Used by calculate_site_specific() to translate physical job-site dimensions
@@ -410,8 +408,7 @@ def generate_quote(product_id):
     """
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
-        connection.row_factory = sqlite3.Row
+        connection = database.get_connection(row_factory=True)
         cursor = connection.cursor()
 
         # Reconstruct the full hero product profile, landed cost inputs, and live stock

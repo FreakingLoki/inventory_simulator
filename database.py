@@ -17,7 +17,30 @@ PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(PROJECT_ROOT, 'data')
 
 # Path to the primary normalized SQLite database file
-DB_FILE = 'wms_normalized.db'
+DB_FILE = os.path.join(PROJECT_ROOT, 'wms_normalized.db')
+
+
+def get_connection(row_factory=False):
+    """
+    Open a SQLite connection to `DB_FILE` with foreign-key enforcement enabled.
+
+    Centralizes connection creation across all application modules so every
+    query resolves the anchored database path and enforces `PRAGMA foreign_keys = ON`.
+    Calls `sqlite3.connect(DB_FILE)` directly so pytest's `mock_db` fixture
+    transparently redirects connections to the in-memory test database.
+
+    Args:
+        row_factory (bool): When True, attaches `sqlite3.Row` so rows support
+                            dict-style column name access.
+
+    Returns:
+        sqlite3.Connection: Configured SQLite connection.
+    """
+    connection = sqlite3.connect(DB_FILE)
+    connection.execute("PRAGMA foreign_keys = ON;")
+    if row_factory:
+        connection.row_factory = sqlite3.Row
+    return connection
 
 
 def ensure_schema_updates(connection):
@@ -77,7 +100,7 @@ def initialize_local_database():
 
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
+        connection = get_connection()
 
         # Apply any missing incremental columns to existing local databases
         ensure_schema_updates(connection)
@@ -125,7 +148,7 @@ def check_setup():
         print(f"{DB_FILE}: Found\nVerifying integrity of database...")
         connection = None
         try:
-            connection = sqlite3.connect(DB_FILE)
+            connection = get_connection()
             cursor = connection.cursor()
 
             # Retrieve all existing table names from SQLite's internal schema catalog

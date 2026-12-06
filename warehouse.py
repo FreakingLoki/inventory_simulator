@@ -7,9 +7,7 @@ to primary pick-slots and overstock storage bins with calculated unit capacities
 """
 
 import sqlite3
-
-# Path to the primary normalized SQLite database file
-DB_FILE = 'wms_normalized.db'
+import database
 
 
 def add_location():
@@ -55,7 +53,7 @@ def add_location():
 
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
+        connection = database.get_connection()
         cursor = connection.cursor()
 
         cursor.execute("""
@@ -90,8 +88,7 @@ def view_location():
 
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
-        connection.row_factory = sqlite3.Row
+        connection = database.get_connection(row_factory=True)
         cursor = connection.cursor()
 
         # Fetch the physical bin metadata
@@ -151,8 +148,7 @@ def update_location():
 
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
-        connection.row_factory = sqlite3.Row
+        connection = database.get_connection(row_factory=True)
         cursor = connection.cursor()
 
         # Look up the current bin configuration
@@ -226,7 +222,7 @@ def delete_location():
 
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
+        connection = database.get_connection()
         cursor = connection.cursor()
 
         # Verify the target bin exists
@@ -289,8 +285,7 @@ def assign_product_to_bin(prod_id=None):
 
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
-        connection.row_factory = sqlite3.Row
+        connection = database.get_connection(row_factory=True)
         cursor = connection.cursor()
 
         # 1. Verify the product exists and retrieve its pallet multiplier
@@ -376,7 +371,7 @@ def remove_product_from_bin():
 
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
+        connection = database.get_connection()
         cursor = connection.cursor()
 
         # Resolve the location_id from the entered barcode
@@ -437,8 +432,7 @@ def list_locations():
 
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
-        connection.row_factory = sqlite3.Row
+        connection = database.get_connection(row_factory=True)
         cursor = connection.cursor()
 
         if choice == '01':

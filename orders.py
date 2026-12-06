@@ -12,11 +12,9 @@ and rendering historical sales ledgers and invoices.
 import sqlite3
 import math
 from datetime import datetime
+import database
 import quotes
 import customers
-
-# Path to the primary normalized SQLite database file
-DB_FILE = 'wms_normalized.db'
 
 
 def get_next_invoice_number():
@@ -29,7 +27,7 @@ def get_next_invoice_number():
     Returns:
         int: Next available unique invoice number.
     """
-    connection = sqlite3.connect(DB_FILE)
+    connection = database.get_connection()
     cursor = connection.cursor()
     cursor.execute("SELECT MAX(invoice_number) FROM orders;")
     result = cursor.fetchone()[0]
@@ -125,9 +123,8 @@ def submit_order(quote_data, customer, grand_total, order_date):
         grand_total (float): Total dollar value of the finalized order.
         order_date (str): Target fulfillment/order date in 'YYYY-MM-DD' format.
     """
-    connection = sqlite3.connect(DB_FILE)
+    connection = database.get_connection()
     cursor = connection.cursor()
-    cursor.execute("PRAGMA foreign_keys = ON;")
     invoice_nbr = get_next_invoice_number()
     # Guest orders are logged under account number 0
     acct_num = customer['account_number'] if customer else 0
@@ -411,8 +408,7 @@ def get_invoice_data(invoice_number):
     """
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
-        connection.row_factory = sqlite3.Row
+        connection = database.get_connection(row_factory=True)
         cursor = connection.cursor()
         sql_query = """
             SELECT o.invoice_number, o.order_date as date, o.order_status, o.shipped_date,
@@ -489,8 +485,7 @@ def get_recent_orders_summary():
     """
     connection = None
     try:
-        connection = sqlite3.connect(DB_FILE)
-        connection.row_factory = sqlite3.Row
+        connection = database.get_connection(row_factory=True)
         cursor = connection.cursor()
         sql_query = """
             SELECT o.invoice_number, o.order_date as date, o.order_status as status,
