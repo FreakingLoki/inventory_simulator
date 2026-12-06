@@ -81,11 +81,13 @@ def test_check_setup_missing_tables(tmp_path, monkeypatch, capsys):
 
 
 def test_check_setup_valid_schema(tmp_path, monkeypatch, capsys):
-    """Verify `check_setup()` returns True when all 11 core normalized tables exist."""
+    """Verify `check_setup()` returns True when all 13 tables, columns, and integrity checks pass."""
     db_path = tmp_path / "valid.db"
     _create_db_from_schema(db_path)
 
     monkeypatch.setattr(database, 'DB_FILE', str(db_path))
+    database.initialize_local_database()
+
     assert database.check_setup() is True
     assert "Database Integrity: Good" in capsys.readouterr().out
 
@@ -105,3 +107,84 @@ def test_initialize_local_database_loads_rulebooks(tmp_path, monkeypatch):
 
     assert req_count > 0
     assert rule_count > 0
+
+
+def test_get_connection_enables_foreign_keys_and_row_factory(tmp_path, monkeypatch):
+    """Verify `get_connection()` enables `PRAGMA foreign_keys = ON` and optional `sqlite3.Row`."""
+    db_path = tmp_path / "conn_test.db"
+    _create_db_from_schema(db_path)
+    monkeypatch.setattr(database, 'DB_FILE', str(db_path))
+
+    conn = database.get_connection()
+    fk_enabled = conn.execute("PRAGMA foreign_keys;").fetchone()[0]
+    assert fk_enabled == 1
+    assert conn.row_factory is None
+    conn.close()
+
+    row_conn = database.get_connection(row_factory=True)
+    assert row_conn.row_factory is sqlite3.Row
+    assert row_conn.execute("PRAGMA foreign_keys;").fetchone()[0] == 1
+    row_conn.close()
+
+
+def test_check_setup_missing_rulebook_csv(tmp_path, monkeypatch, capsys):
+    """Verify `check_setup()` fails gracefully when required CSV rulebooks are absent."""
+    db_path = tmp_path / "valid.db"
+    _create_db_from_schema(db_path)
+    empty_data_dir = tmp_path / "empty_data"
+    empty_data_dir.mkdir()
+
+    monkeypatch.setattr(database, 'DATA_DIR', str(empty_data_dir))
+    monkeypatch.setattr(database, 'DB_FILE', str(db_path))
+
+    assert database.check_setup() is False
+    assert "Missing required CSV files" in capsys.readouterr().out
+
+
+def test_check_setup_missing_required_columns(tmp_path, monkeypatch, capsys):
+    """Verify `check_setup()` detects missing columns on existing tables via `PRAGMA table_info`."""
+    db_path = tmp_path / "stale_cols.db"
+    _create_db_from_schema(db_path)
+    monkeypatch.setattr(database, 'DB_FILE', str(db_path))
+    database.initialize_local_database()
+
+    # Recreate `products` missing `units_per_pallet` to simulate an un-migrated table
+    conn = sqlite3.connect(db_path)
+    conn.executescript("""
+        PRAGMA foreign_keys = OFF;
+        DROP TABLE products;
+        CREATE TABLE products (
+            product_id INTEGER PRIMARY KEY,
+            brand_id INTEGER,
+            sub_category_id INTEGER,
+            product_name TEXT,
+            sub_type TEXT,
+            unit TEXT,
+            unit_price REAL
+        );
+    """)
+    conn.close()
+
+    assert database.check_setup() is False
+    out = capsys.readouterr().out
+    assert "Missing required columns" in out
+    assert "products" in out
+
+
+def test_check_setup_detects_foreign_key_violation(tmp_path, monkeypatch, capsys):
+    """Verify `check_setup()` catches orphaned rows via `PRAGMA foreign_key_check`."""
+    db_path = tmp_path / "fk_broken.db"
+    _create_db_from_schema(db_path)
+    monkeypatch.setattr(database, 'DB_FILE', str(db_path))
+    database.initialize_local_database()
+
+    # Insert an orphaned inventory_status row with foreign_keys disabled
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "INSERT INTO inventory_status (product_id, quantity_on_hand) VALUES (999999, 5);"
+    )
+    conn.commit()
+    conn.close()
+
+    assert database.check_setup() is False
+    assert "Integrity violations detected" in capsys.readouterr().out

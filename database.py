@@ -19,6 +19,48 @@ DATA_DIR = os.path.join(PROJECT_ROOT, 'data')
 # Path to the primary normalized SQLite database file
 DB_FILE = os.path.join(PROJECT_ROOT, 'wms_normalized.db')
 
+# Minimum supported Python runtime and required operational CSV rulebooks
+MIN_PYTHON_VERSION = (3, 10)
+REQUIRED_RULEBOOK_FILES = ('requirements.csv', 'category_rules.csv')
+
+# Expected 3NF schema + dynamic rulebook tables and their required columns
+REQUIRED_TABLES_AND_COLUMNS = {
+    'brands': ('brand_id', 'brand_name'),
+    'categories': ('category_id', 'category_name'),
+    'sub_categories': ('sub_category_id', 'category_id', 'sub_category_name'),
+    'products': (
+        'product_id', 'brand_id', 'sub_category_id', 'product_name',
+        'sub_type', 'unit', 'unit_price', 'base_cost', 'avg_freight_cost',
+        'units_per_pallet',
+    ),
+    'inventory_status': (
+        'product_id', 'quantity_on_hand', 'quantity_allocated',
+        'quantity_incoming', 'expected_restock_date',
+    ),
+    'customers': (
+        'account_number', 'customer_name', 'credit_limit',
+        'unpaid_balance', 'last_payment_date',
+    ),
+    'orders': (
+        'invoice_number', 'account_number', 'order_date',
+        'order_status', 'shipped_date',
+    ),
+    'order_items': (
+        'order_item_id', 'invoice_number', 'product_id',
+        'quantity', 'price_at_sale', 'cost_at_sale',
+    ),
+    'payments': ('payment_id', 'account_number', 'payment_amount', 'payment_date'),
+    'warehouse_locations': (
+        'location_id', 'building', 'floor', 'room', 'aisle', 'rack',
+        'level', 'location_type', 'pallet_capacity', 'barcode',
+    ),
+    'product_locations': (
+        'product_id', 'location_id', 'is_primary_pick', 'max_unit_capacity',
+    ),
+    'requirements': ('category', 'required_accessory', 'quantity_multiplier'),
+    'rules': ('category', 'color_matching_type'),
+}
+
 
 def get_connection(row_factory=False):
     """
@@ -124,58 +166,114 @@ def initialize_local_database():
 
 def check_setup():
     """
-    Verify Python runtime environment and SQLite database table integrity.
+    Verify Python runtime, operational rulebook CSVs, and SQLite database integrity.
 
-    Reports whether the app is running inside a virtual environment, confirms
-    that the database file exists, and verifies that all core normalized tables
-    are present in `sqlite_master`.
+    Performs progressive environment validation before launching the interactive CLI:
+        1. Confirms Python version meets `MIN_PYTHON_VERSION` (>= 3.10).
+        2. Reports whether a virtual environment is active.
+        3. Confirms required operational rulebook CSVs (`requirements.csv`,
+           `category_rules.csv`) exist under `DATA_DIR`.
+        4. Verifies `DB_FILE` exists on disk.
+        5. Verifies all 13 required tables (11 core 3NF tables + `requirements`
+           + `rules`) exist in SQLite.
+        6. Inspects `PRAGMA table_info` for each required table to ensure no
+           critical columns are missing.
+        7. Executes `PRAGMA integrity_check` and `PRAGMA foreign_key_check` to
+           detect database corruption or orphaned relational keys.
 
     Returns:
-        bool: True if the database exists and contains every expected table;
+        bool: True if the environment and database pass all integrity checks,
               False otherwise (preventing the application from launching into a
               broken state).
     """
     print("--- Environment Check ---")
 
-    # Detect whether an isolated virtual environment is active
+    # 1. Verify minimum supported Python runtime version
+    if sys.version_info < MIN_PYTHON_VERSION:
+        print(
+            f"Python Version: {sys.version.split()[0]} "
+            f"(Requires Python {MIN_PYTHON_VERSION[0]}.{MIN_PYTHON_VERSION[1]}+)"
+        )
+        return False
+    print(f"Python Version: {sys.version.split()[0]} (OK)")
+
+    # 2. Detect whether an isolated virtual environment is active (informational)
     if sys.prefix != sys.base_prefix:
         print("Virtual Environment: Active")
     else:
         print("Running in Global Python")
 
-    # Verify the database file exists and inspect its table schema
-    if os.path.exists(DB_FILE):
-        print(f"{DB_FILE}: Found\nVerifying integrity of database...")
-        connection = None
-        try:
-            connection = get_connection()
-            cursor = connection.cursor()
-
-            # Retrieve all existing table names from SQLite's internal schema catalog
-            cursor.execute("SELECT name FROM sqlite_master WHERE type='table';")
-            tables = [row[0] for row in cursor.fetchall()]
-
-            # Core 3NF tables required for all WMS modules to operate cleanly
-            expected_tables = [
-                'brands', 'categories', 'sub_categories', 'products', 'inventory_status',
-                'customers', 'orders', 'order_items', 'payments', 'warehouse_locations',
-                'product_locations'
-            ]
-
-            if all(table in tables for table in expected_tables):
-                print("Database: All core normalized tables found\nDatabase Integrity: Good")
-                return True
-            else:
-                # Report any missing tables to aid troubleshooting
-                missing = [table for table in expected_tables if table not in tables]
-                print(f"Database: Missing tables\n{missing}")
-                return False
-        except sqlite3.Error as e:
-            print(f"Database verification error:\n{e}")
-            return False
-        finally:
-            if connection:
-                connection.close()
-    else:
-        print(f"{DB_FILE}: Not found. Please run migrate.py first.")
+    # 3. Verify operational CSV rulebooks exist in DATA_DIR
+    missing_rulebooks = [
+        filename
+        for filename in REQUIRED_RULEBOOK_FILES
+        if not os.path.exists(os.path.join(DATA_DIR, filename))
+    ]
+    if missing_rulebooks:
+        print(f"Rulebooks: Missing required CSV files in {DATA_DIR}: {missing_rulebooks}")
         return False
+    print("Rulebooks: Found requirements.csv & category_rules.csv")
+
+    # 4. Verify the database file exists before opening a connection
+    if not os.path.exists(DB_FILE):
+        print(
+            f"{DB_FILE}: Not found. Please run python seeding/create_fictional_data.py "
+            "or python migrations/migrate.py first."
+        )
+        return False
+
+    print(f"{DB_FILE}: Found\nVerifying integrity of database...")
+    connection = None
+    try:
+        connection = get_connection()
+        cursor = connection.cursor()
+
+        # 5. Retrieve all existing table names from SQLite's internal schema catalog
+        cursor.execute("SELECT name FROM sqlite_master WHERE type='table';")
+        tables = {row[0] for row in cursor.fetchall()}
+
+        missing_tables = [
+            table for table in REQUIRED_TABLES_AND_COLUMNS if table not in tables
+        ]
+        if missing_tables:
+            print(f"Database: Missing tables\n{missing_tables}")
+            return False
+
+        # 6. Validate required columns for every required table
+        missing_columns = {}
+        for table_name, expected_cols in REQUIRED_TABLES_AND_COLUMNS.items():
+            cursor.execute(f"PRAGMA table_info({table_name});")
+            existing_cols = {row[1] for row in cursor.fetchall()}
+            absent = [col for col in expected_cols if col not in existing_cols]
+            if absent:
+                missing_columns[table_name] = absent
+
+        if missing_columns:
+            print(f"Database: Missing required columns\n{missing_columns}")
+            return False
+
+        # 7. Run SQLite structural integrity check
+        cursor.execute("PRAGMA integrity_check;")
+        integrity_results = [row[0] for row in cursor.fetchall()]
+        if integrity_results != ['ok']:
+            print(f"Database Integrity: Failed ({integrity_results})")
+            return False
+
+        # 8. Run SQLite foreign-key referential integrity check
+        cursor.execute("PRAGMA foreign_key_check;")
+        fk_violations = cursor.fetchall()
+        if fk_violations:
+            print(
+                "Database Foreign Keys: Integrity violations detected "
+                f"({len(fk_violations)} row(s))"
+            )
+            return False
+
+        print("Database: All core normalized & rulebook tables verified\nDatabase Integrity: Good")
+        return True
+    except sqlite3.Error as e:
+        print(f"Database verification error:\n{e}")
+        return False
+    finally:
+        if connection:
+            connection.close()
