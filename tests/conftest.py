@@ -161,6 +161,45 @@ def mock_db():
             UNIQUE(po_number, product_id)
         );
 
+        CREATE TABLE inventory_transactions (
+            transaction_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            product_id INTEGER NOT NULL,
+            transaction_type TEXT NOT NULL,
+            quantity_delta INTEGER NOT NULL,
+            quantity_before INTEGER NOT NULL,
+            quantity_after INTEGER NOT NULL,
+            reference_id TEXT,
+            notes TEXT,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (product_id) REFERENCES products(product_id)
+        );
+
+        CREATE TABLE cycle_count_books (
+            book_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            book_name TEXT NOT NULL,
+            strategy TEXT NOT NULL,
+            scope_filter TEXT,
+            blind_mode INTEGER NOT NULL DEFAULT 1,
+            status TEXT NOT NULL DEFAULT 'OPEN',
+            created_at TEXT NOT NULL,
+            completed_at TEXT
+        );
+
+        CREATE TABLE cycle_count_items (
+            book_item_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            book_id INTEGER NOT NULL,
+            product_id INTEGER NOT NULL,
+            bin_barcode TEXT,
+            expected_qty INTEGER,
+            counted_qty INTEGER,
+            variance INTEGER,
+            unit_landed_cost REAL,
+            counted_at TEXT,
+            FOREIGN KEY (book_id) REFERENCES cycle_count_books(book_id) ON DELETE CASCADE,
+            FOREIGN KEY (product_id) REFERENCES products(product_id),
+            UNIQUE(book_id, product_id)
+        );
+
         -- Seed baseline hierarchy and Hero product (#100001) used across unit tests
         INSERT INTO brands (brand_id, brand_name) VALUES (1, 'Vertex Premium');
         INSERT INTO categories (category_id, category_name) VALUES (1, 'Siding');

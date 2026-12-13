@@ -65,6 +65,18 @@ REQUIRED_TABLES_AND_COLUMNS = {
         'po_item_id', 'po_number', 'product_id', 'quantity_ordered',
         'quantity_received', 'unit_cost',
     ),
+    'inventory_transactions': (
+        'transaction_id', 'product_id', 'transaction_type', 'quantity_delta',
+        'quantity_before', 'quantity_after', 'reference_id', 'notes', 'created_at',
+    ),
+    'cycle_count_books': (
+        'book_id', 'book_name', 'strategy', 'scope_filter',
+        'blind_mode', 'status', 'created_at', 'completed_at',
+    ),
+    'cycle_count_items': (
+        'book_item_id', 'book_id', 'product_id', 'bin_barcode',
+        'expected_qty', 'counted_qty', 'variance', 'unit_landed_cost', 'counted_at',
+    ),
     'requirements': ('category', 'required_accessory', 'quantity_multiplier'),
     'rules': ('category', 'color_matching_type'),
 }
@@ -100,9 +112,10 @@ def ensure_schema_updates(connection):
     Ensures pre-existing local databases receive incremental columns
     (`inventory_status.quantity_allocated`, `inventory_status.reorder_point`,
     `orders.order_status`, `orders.shipped_date`, `products.units_per_pallet`)
-    and new relational tables (`purchase_orders`, `po_items`) without losing live data.
-    Historical orders that existed prior to order lifecycle tracking are backfilled
-    as `'SHIPPED'` with `shipped_date = order_date`.
+    and new relational tables (`purchase_orders`, `po_items`,
+    `inventory_transactions`, `cycle_count_books`, `cycle_count_items`) without
+    losing live data. Historical orders that existed prior to order lifecycle
+    tracking are backfilled as `'SHIPPED'` with `shipped_date = order_date`.
 
     Args:
         connection (sqlite3.Connection): Open connection to the target database.
@@ -160,6 +173,50 @@ def ensure_schema_updates(connection):
         );
     """)
 
+    # 5. Ensure Inventory Audit Ledger & Cycle Count Book tables exist on pre-existing DBs
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS inventory_transactions (
+            transaction_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            product_id INTEGER NOT NULL,
+            transaction_type TEXT NOT NULL,
+            quantity_delta INTEGER NOT NULL,
+            quantity_before INTEGER NOT NULL,
+            quantity_after INTEGER NOT NULL,
+            reference_id TEXT,
+            notes TEXT,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (product_id) REFERENCES products(product_id)
+        );
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS cycle_count_books (
+            book_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            book_name TEXT NOT NULL,
+            strategy TEXT NOT NULL,
+            scope_filter TEXT,
+            blind_mode INTEGER NOT NULL DEFAULT 1,
+            status TEXT NOT NULL DEFAULT 'OPEN',
+            created_at TEXT NOT NULL,
+            completed_at TEXT
+        );
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS cycle_count_items (
+            book_item_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            book_id INTEGER NOT NULL,
+            product_id INTEGER NOT NULL,
+            bin_barcode TEXT,
+            expected_qty INTEGER,
+            counted_qty INTEGER,
+            variance INTEGER,
+            unit_landed_cost REAL,
+            counted_at TEXT,
+            FOREIGN KEY (book_id) REFERENCES cycle_count_books(book_id) ON DELETE CASCADE,
+            FOREIGN KEY (product_id) REFERENCES products(product_id),
+            UNIQUE(book_id, product_id)
+        );
+    """)
+
     connection.commit()
 
 
@@ -212,7 +269,7 @@ def check_setup():
         3. Confirms required operational rulebook CSVs (`requirements.csv`,
            `category_rules.csv`) exist under `DATA_DIR`.
         4. Verifies `DB_FILE` exists on disk.
-        5. Verifies all 15 required tables (13 core 3NF tables + `requirements`
+        5. Verifies all 18 required tables (16 core 3NF tables + `requirements`
            + `rules`) exist in SQLite.
         6. Inspects `PRAGMA table_info` for each required table to ensure no
            critical columns are missing.

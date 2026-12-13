@@ -572,11 +572,12 @@ def delete_product():
     Permanently delete a product and its inventory record if unreferenced.
 
     Enforces referential integrity safeguards: if the product appears on any
-    historical invoice in `order_items` or any purchase order in `po_items`,
-    deletion is blocked so financial and purchasing records remain intact.
-    Otherwise, removes matching rows from both `inventory_status` and
-    `products` (cascading to `product_locations` via `PRAGMA foreign_keys = ON`)
-    inside a single transaction.
+    historical invoice in `order_items`, any purchase order in `po_items`, or
+    any audit trail / cycle count record in `inventory_transactions` /
+    `cycle_count_items`, deletion is blocked so financial, purchasing, and audit
+    records remain intact. Otherwise, removes matching rows from both
+    `inventory_status` and `products` (cascading to `product_locations` via
+    `PRAGMA foreign_keys = ON`) inside a single transaction.
     """
     print("\n--- Delete Product ---")
     try:
@@ -615,6 +616,21 @@ def delete_product():
         if po_count > 0:
             print(f"[!] ERROR: Cannot delete '{product[0]} ({product[1]})'.")
             print(f"    This item exists on {po_count} purchase order line(s).")
+            return
+
+        # SAFEGUARD: Block deletion if any audit ledger or cycle count records reference this product
+        cursor.execute("SELECT COUNT(*) FROM inventory_transactions WHERE product_id = ?", (prod_id,))
+        txn_count = cursor.fetchone()[0]
+        if txn_count > 0:
+            print(f"[!] ERROR: Cannot delete '{product[0]} ({product[1]})'.")
+            print(f"    This item has {txn_count} inventory audit ledger transaction(s).")
+            return
+
+        cursor.execute("SELECT COUNT(*) FROM cycle_count_items WHERE product_id = ?", (prod_id,))
+        book_count = cursor.fetchone()[0]
+        if book_count > 0:
+            print(f"[!] ERROR: Cannot delete '{product[0]} ({product[1]})'.")
+            print(f"    This item exists on {book_count} cycle count book sheet(s).")
             return
 
         # Delete from inventory_status first, then products, to prevent orphaned records

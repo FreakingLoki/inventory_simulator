@@ -3,7 +3,7 @@
 -- =============================================================================
 -- Decouples static product catalog metadata, fluid warehouse logistics,
 -- customer financial ledgers, immutable historical transactions, and
--- physical warehouse bin mapping into 13 core relational tables.
+-- physical warehouse bin mapping into 16 core relational tables.
 -- =============================================================================
 
 -- Enforce referential integrity constraints across all foreign keys in SQLite
@@ -159,4 +159,48 @@ CREATE TABLE po_items (
     FOREIGN KEY (po_number) REFERENCES purchase_orders(po_number) ON DELETE CASCADE,
     FOREIGN KEY (product_id) REFERENCES products(product_id),
     UNIQUE(po_number, product_id)
+);
+
+-- -----------------------------------------------------------------------------
+-- 7. Inventory Audit Ledger & Cycle Count Books
+-- Records an immutable history of physical stock movements and persisted
+-- multi-SKU cycle count sheets (Random, Zone/Aisle, or ABC velocity).
+-- -----------------------------------------------------------------------------
+CREATE TABLE inventory_transactions (
+    transaction_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id INTEGER NOT NULL,
+    transaction_type TEXT NOT NULL,  -- 'PO_RECEIVE', 'ORDER_SHIP', 'CYCLE_COUNT', 'BOOK_COUNT', 'INITIAL_STOCK'
+    quantity_delta INTEGER NOT NULL, -- Positive for receipts/surpluses, negative for shipments/shrinkage
+    quantity_before INTEGER NOT NULL,
+    quantity_after INTEGER NOT NULL,
+    reference_id TEXT,               -- Optional 'PO-5001', 'INV-1001', 'BOOK-1', 'MANUAL', etc.
+    notes TEXT,
+    created_at TEXT NOT NULL,        -- ISO-8601 timestamp ('YYYY-MM-DD HH:MM:SS')
+    FOREIGN KEY (product_id) REFERENCES products(product_id)
+);
+
+CREATE TABLE cycle_count_books (
+    book_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    book_name TEXT NOT NULL,
+    strategy TEXT NOT NULL,          -- 'RANDOM', 'ZONE', 'ABC'
+    scope_filter TEXT,               -- Summary of generation scope (e.g., 'Sample 10', 'Aisle A', 'Class A')
+    blind_mode INTEGER NOT NULL DEFAULT 1, -- 1 = Blind Count (hide system stock), 0 = Visible Count
+    status TEXT NOT NULL DEFAULT 'OPEN',   -- 'OPEN', 'COMPLETED', 'CANCELLED'
+    created_at TEXT NOT NULL,
+    completed_at TEXT
+);
+
+CREATE TABLE cycle_count_items (
+    book_item_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    book_id INTEGER NOT NULL,
+    product_id INTEGER NOT NULL,
+    bin_barcode TEXT,                -- Primary pick bin (or first assigned bin) snapshot for walking order
+    expected_qty INTEGER,            -- Live quantity_on_hand captured at the moment of count
+    counted_qty INTEGER,             -- Physical count entered by operator (NULL until counted)
+    variance INTEGER,                -- counted_qty - expected_qty
+    unit_landed_cost REAL,           -- Snapshot of (base_cost + avg_freight_cost) at count time
+    counted_at TEXT,
+    FOREIGN KEY (book_id) REFERENCES cycle_count_books(book_id) ON DELETE CASCADE,
+    FOREIGN KEY (product_id) REFERENCES products(product_id),
+    UNIQUE(book_id, product_id)
 );

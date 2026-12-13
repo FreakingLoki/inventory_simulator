@@ -90,6 +90,40 @@ def test_delete_product_blocked_by_purchase_order(mock_input, mock_db, capsys):
     assert cursor.fetchone()[0] == 1
 
 
+@patch('builtins.input', side_effect=['100001', '100001'])
+def test_delete_product_blocked_by_audit_history(mock_input, mock_db, capsys):
+    """Verify `delete_product()` blocks deletion when the SKU has ledger transactions or cycle count books."""
+    cursor = mock_db.cursor()
+    cursor.execute("""
+        INSERT INTO inventory_transactions (
+            product_id, transaction_type, quantity_delta, quantity_before, quantity_after, reference_id, notes, created_at
+        )
+        VALUES (100001, 'CYCLE_COUNT', 5, 82, 87, 'MANUAL', 'Audit test', '2026-12-13 10:00:00')
+    """)
+    mock_db.commit()
+
+    catalog.delete_product()
+    out1 = capsys.readouterr().out
+    assert "audit ledger transaction" in out1
+
+    cursor.execute("DELETE FROM inventory_transactions WHERE product_id = 100001")
+    cursor.execute("""
+        INSERT INTO cycle_count_books (book_id, book_name, strategy, scope_filter, blind_mode, status, created_at)
+        VALUES (1, 'Test Book', 'RANDOM', 'Sample 1', 1, 'OPEN', '2026-12-13 10:00:00')
+    """)
+    cursor.execute("""
+        INSERT INTO cycle_count_items (book_id, product_id) VALUES (1, 100001)
+    """)
+    mock_db.commit()
+
+    catalog.delete_product()
+    out2 = capsys.readouterr().out
+    assert "cycle count book sheet" in out2
+
+    cursor.execute("SELECT COUNT(*) FROM products WHERE product_id = 100001")
+    assert cursor.fetchone()[0] == 1
+
+
 # --- Brand & Category Hierarchy Tests ---
 
 @patch('builtins.input', side_effect=['Atlas Roofing'])
