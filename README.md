@@ -104,6 +104,20 @@ from `warehouse_locations`.
 deducts floor stock, releases `quantity_allocated`, and records `order_status = 'SHIPPED'` with `shipped_date`. Unshipped
 allocations can also be cancelled cleanly, releasing reserved stock and refunding the customer's unpaid balance.
 
+### Purchase Orders & Replenishment
+To close the inbound supply-chain loop alongside outbound order allocations, `purchasing.py` manages vendor Purchase
+Orders and threshold-driven restocking:
+- **Reorder Points & Replenishment Report:** Each SKU tracks a configurable `reorder_point` in `inventory_status`. The
+replenishment report flags `BACKORDERED`, `OUT OF STOCK`, and `LOW STOCK` items based on inventory position
+(`(on_hand - allocated) + incoming`) and calculates target suggested reorder quantities.
+- **Brand-Grouped Auto-POs & Manual Creation:** Staff can automatically generate consolidated vendor POs per brand for
+all flagged low-stock SKUs in a single flow, or construct manual vendor Purchase Orders with custom ETAs and unit costs.
+- **PO-Backed Dock Receiving & FIFO Sync:** Receipts against open or partial POs update `po_items.quantity_received`,
+track cumulative shipment freight bills, update moving-average landed freight cost, transition PO statuses
+(`OPEN` -> `PARTIAL` -> `RECEIVED`), and automatically recalculate `inventory_status.quantity_incoming` and the earliest
+`expected_restock_date`. SKU-level receiving in `logistics.py` allocates incoming units FIFO across open PO lines, and
+unreceived `OPEN` POs can be cancelled cleanly with pipeline synchronization.
+
 ## Technical Architecture
 
 ### The Stack
@@ -111,19 +125,22 @@ Python 3.x and standard built-in `sqlite3` for pure SQL transaction handling (wi
 initializing basic operational rule sets).
 
 ### Data Model
-The project relies on a 3NF relational layout with 11 core tables:
+The project relies on a 3NF relational layout with 13 core tables:
 - **Lookup Tables (`brands`, `categories`, `sub_categories`):** Independent structures defining hierarchies so
 categories can exist without products.
 - **`products`:** The core catalog containing static descriptions (`id`, `brand_id`, `sub_category_id`, `name`,
 `sub_type`, `unit`, `unit_price`, `base_cost`, `avg_freight_cost`, `units_per_pallet`).
 - **`inventory_status`:** The logistical layer tracking fluid data independently (`product_id`, `quantity_on_hand`,
-`quantity_allocated`, `quantity_incoming`, `expected_restock_date`).
+`quantity_allocated`, `quantity_incoming`, `expected_restock_date`, `reorder_point`).
 - **`customers` & `payments`:** Client profiles, active credit/balance ledgers, and immutable payment transaction records.
 - **`orders` & `order_items`:** Transactional headers (`invoice_number`, `account_number`, `order_date`, `order_status`,
 `shipped_date`) and specific line items tracking historical point-of-sale prices and locked-in landed costs.
 - **`warehouse_locations` & `product_locations`:** The physical facility grid (buildings, floors, rooms, aisles, racks,
 levels, pallet capacities, and unique barcodes) and the "Putaway" junction table mapping products to Primary Pick and
 Overstock bins with calculated unit capacities.
+- **`purchase_orders` & `po_items`:** Vendor purchase order headers (`po_number`, `brand_id`, `order_date`,
+`expected_delivery_date`, `status`, `total_freight_cost`, `received_date`) and line-level receipt tracking serving as
+the relational source of truth for inbound stock and ETAs.
 
 The `data/requirements.csv` and `data/category_rules.csv` continue to serve as the local "rulebooks" determining how
 many accessories map to hero products and how color matching is handled per material type.
@@ -132,14 +149,14 @@ many accessories map to hero products and how color matching is handled per mate
 All runtime modules open SQLite connections through `database.get_connection()`, which anchors the database path to the
 project root and enables `PRAGMA foreign_keys = ON` on every connection. Before launching the menu loop, `check_setup()`
 verifies Python runtime compatibility (`>= 3.10`), reports virtual environment status, confirms required operational
-CSV rulebooks (`data/requirements.csv` and `data/category_rules.csv`) exist, checks that all 13 core 3NF and rulebook
+CSV rulebooks (`data/requirements.csv` and `data/category_rules.csv`) exist, checks that all 15 core 3NF and rulebook
 tables plus their required columns are present via `PRAGMA table_info`, and runs `PRAGMA integrity_check` and
 `PRAGMA foreign_key_check`. If any structural or referential problem is detected, `check_setup()` returns `False` so the
 application exits safely after warning the user.
 
 ### Automated Testing
-The application employs a comprehensive unit testing suite built with `pytest` (**107 passing tests achieving 92%
-statement coverage** across all **10 core modules**). To protect the integrity of live data, tests route calls from
+The application employs a comprehensive unit testing suite built with `pytest` (**117 passing tests achieving 91%
+statement coverage** across all **11 core modules**). To protect the integrity of live data, tests route calls from
 `database.get_connection()` through an isolated, in-memory SQLite database initialized via a shared `conftest.py`
 fixture (alongside `tmp_path` isolation for database bootstrap and environment integrity tests). This ensures complex
 business logic—including push order date constraints, landed cost calculations, catalog CRUD safeguards, and warehouse
@@ -188,6 +205,7 @@ contain functions and classes related to their concerns, and further modularized
 - `quotes.py`: Contains all Precision Quoting math and `category_rules` color-matching logic.
 - `warehouse.py`: Manages physical bin location CRUD, bin directory/search, putaway assignments, capacity synchronization, and bin removal.
 - `fulfillment.py`: Handles open allocation queues, geographically sorted pick tickets, Hard Fulfillment shipping, and order cancellations.
+- `purchasing.py`: Manages vendor purchase orders, reorder-point replenishment reports, brand-grouped auto-PO creation, and PO-backed dock receiving.
 
 This modular approach significantly improves both readability and maintainability.
 
@@ -224,9 +242,9 @@ a suite of data analysis tools. I plan to build automated reporting that visuali
 variance, and historical sales trends for the simulated business.
 
 ### Advanced Inventory Control Tools
-While basic inventory manipulation, physical bin capacity tracking, and geographically sorted Pick Tickets are built, I
-still need to add a "generate purchase order" flow and a "cycle count book" generator that randomly selects a group of
-items and requests the inventory control worker to go out and physically count them.
+While Purchase Order generation, threshold-based replenishment, physical bin capacity tracking, and geographically sorted
+Pick Tickets are now built, I still plan to add a "cycle count book" generator that randomly selects a group of items
+and requests the inventory control worker to go out and physically count them.
 
 I also plan to build seasonal space reallocation on top of the warehouse mapping layer, allowing staff to shift bin
 allocations dynamically as seasonal demand changes.
