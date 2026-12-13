@@ -66,6 +66,30 @@ def test_delete_product_safeguard(mock_input, mock_db, capsys):
     assert cursor.fetchone()[0] == 1
 
 
+@patch('builtins.input', side_effect=['100001'])
+def test_delete_product_blocked_by_purchase_order(mock_input, mock_db, capsys):
+    """Verify `delete_product()` blocks deletion when the SKU appears on a purchase order in `po_items`."""
+    cursor = mock_db.cursor()
+    cursor.execute("""
+        INSERT INTO purchase_orders (po_number, brand_id, order_date, expected_delivery_date, status)
+        VALUES (5001, 1, '2026-12-01', '2026-12-15', 'OPEN')
+    """)
+    cursor.execute("""
+        INSERT INTO po_items (po_number, product_id, quantity_ordered, unit_cost)
+        VALUES (5001, 100001, 25, 150.0)
+    """)
+    mock_db.commit()
+
+    catalog.delete_product()
+
+    output = capsys.readouterr().out
+    assert "ERROR: Cannot delete" in output
+    assert "purchase order line" in output
+
+    cursor.execute("SELECT COUNT(*) FROM products WHERE product_id = 100001")
+    assert cursor.fetchone()[0] == 1
+
+
 # --- Brand & Category Hierarchy Tests ---
 
 @patch('builtins.input', side_effect=['Atlas Roofing'])

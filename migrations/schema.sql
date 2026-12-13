@@ -3,7 +3,7 @@
 -- =============================================================================
 -- Decouples static product catalog metadata, fluid warehouse logistics,
 -- customer financial ledgers, immutable historical transactions, and
--- physical warehouse bin mapping into 10 core relational tables.
+-- physical warehouse bin mapping into 13 core relational tables.
 -- =============================================================================
 
 -- Enforce referential integrity constraints across all foreign keys in SQLite
@@ -61,6 +61,7 @@ CREATE TABLE inventory_status (
     quantity_allocated INTEGER NOT NULL DEFAULT 0, -- Soft-reserved stock awaiting truck loading
     quantity_incoming INTEGER NOT NULL DEFAULT 0,
     expected_restock_date TEXT, -- SQLite stores ISO-8601 dates ('YYYY-MM-DD') as TEXT
+    reorder_point INTEGER NOT NULL DEFAULT 20, -- Minimum threshold before triggering PO replenishment
     FOREIGN KEY (product_id) REFERENCES products(product_id)
 );
 
@@ -129,4 +130,33 @@ CREATE TABLE product_locations (
     FOREIGN KEY (product_id) REFERENCES products(product_id) ON DELETE CASCADE,
     FOREIGN KEY (location_id) REFERENCES warehouse_locations(location_id) ON DELETE CASCADE,
     PRIMARY KEY (product_id, location_id)
+);
+
+-- -----------------------------------------------------------------------------
+-- 6. Purchasing & Replenishment Layer
+-- Tracks vendor Purchase Orders (keyed to `brands`) and line-level receipt
+-- progress (`OPEN` -> `PARTIAL` -> `RECEIVED` / `CANCELLED`), serving as the
+-- relational source of truth for inbound stock and restock ETAs.
+-- -----------------------------------------------------------------------------
+CREATE TABLE purchase_orders (
+    po_number INTEGER PRIMARY KEY AUTOINCREMENT,
+    brand_id INTEGER NOT NULL,
+    order_date TEXT NOT NULL,
+    expected_delivery_date TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'OPEN', -- 'OPEN', 'PARTIAL', 'RECEIVED', or 'CANCELLED'
+    total_freight_cost REAL NOT NULL DEFAULT 0.0,
+    received_date TEXT,
+    FOREIGN KEY (brand_id) REFERENCES brands(brand_id)
+);
+
+CREATE TABLE po_items (
+    po_item_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    po_number INTEGER NOT NULL,
+    product_id INTEGER NOT NULL,
+    quantity_ordered INTEGER NOT NULL,
+    quantity_received INTEGER NOT NULL DEFAULT 0,
+    unit_cost REAL NOT NULL,
+    FOREIGN KEY (po_number) REFERENCES purchase_orders(po_number) ON DELETE CASCADE,
+    FOREIGN KEY (product_id) REFERENCES products(product_id),
+    UNIQUE(po_number, product_id)
 );

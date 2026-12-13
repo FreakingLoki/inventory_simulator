@@ -52,8 +52,11 @@ def test_ensure_schema_updates_upgrades_legacy_db_idempotently(tmp_path):
     order_cols = {row[1] for row in cursor.execute("PRAGMA table_info(orders);")}
 
     assert 'units_per_pallet' in prod_cols
-    assert 'quantity_allocated' in inv_cols
+    assert {'quantity_allocated', 'reorder_point'}.issubset(inv_cols)
     assert {'order_status', 'shipped_date'}.issubset(order_cols)
+
+    tables = {row[0] for row in cursor.execute("SELECT name FROM sqlite_master WHERE type='table';")}
+    assert {'purchase_orders', 'po_items'}.issubset(tables)
 
     # Verify legacy order was backfilled as SHIPPED with shipped_date = order_date
     cursor.execute("SELECT order_status, shipped_date FROM orders WHERE invoice_number = 1001")
@@ -81,7 +84,7 @@ def test_check_setup_missing_tables(tmp_path, monkeypatch, capsys):
 
 
 def test_check_setup_valid_schema(tmp_path, monkeypatch, capsys):
-    """Verify `check_setup()` returns True when all 13 tables, columns, and integrity checks pass."""
+    """Verify `check_setup()` returns True when all 15 tables, columns, and integrity checks pass."""
     db_path = tmp_path / "valid.db"
     _create_db_from_schema(db_path)
 

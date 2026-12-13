@@ -351,6 +351,7 @@ def view_product():
                     p.product_id, b.brand_name, c.category_name, sc.sub_category_name, 
                     p.product_name, p.sub_type, p.unit, p.unit_price, p.units_per_pallet,
                     i.quantity_on_hand, i.quantity_allocated, i.quantity_incoming, i.expected_restock_date,
+                    i.reorder_point,
                     COALESCE(SUM(oi.quantity), 0) as total_sold
                 FROM products p
                 JOIN brands b ON p.brand_id = b.brand_id
@@ -406,6 +407,7 @@ def view_product():
         incoming_str = f"{product['quantity_incoming']} (ETA: {product['expected_restock_date']})" if product[
                                                                                                           'quantity_incoming'] > 0 else "0"
         print(f" Incoming    : {incoming_str}")
+        print(f" Reorder Pt  : {product['reorder_point']} {product['unit']}s")
         print(f" Total Sold  : {product['total_sold']} {product['unit']}s (Lifetime)")
         print(f"----------------------------------------------------------")
         print(f" WAREHOUSE MAPPING")
@@ -567,12 +569,13 @@ def update_product_pricing():
 
 def delete_product():
     """
-    Permanently delete a product and its inventory record if it has no sales history.
+    Permanently delete a product and its inventory record if unreferenced.
 
-    Enforces a referential integrity safeguard: if the product appears on any
-    historical invoice in `order_items`, deletion is blocked so financial records
-    remain intact. Otherwise, removes matching rows from both `inventory_status`
-    and `products` (cascading to `product_locations` via `PRAGMA foreign_keys = ON`)
+    Enforces referential integrity safeguards: if the product appears on any
+    historical invoice in `order_items` or any purchase order in `po_items`,
+    deletion is blocked so financial and purchasing records remain intact.
+    Otherwise, removes matching rows from both `inventory_status` and
+    `products` (cascading to `product_locations` via `PRAGMA foreign_keys = ON`)
     inside a single transaction.
     """
     print("\n--- Delete Product ---")
@@ -604,6 +607,14 @@ def delete_product():
             print(f"    This item exists on {sales_count} historical invoice(s).")
             print(
                 "    To remove it from the active catalog, an 'is_active' status must be added to the database schema.")
+            return
+
+        # SAFEGUARD: Block deletion if any purchase order lines reference this product
+        cursor.execute("SELECT COUNT(*) FROM po_items WHERE product_id = ?", (prod_id,))
+        po_count = cursor.fetchone()[0]
+        if po_count > 0:
+            print(f"[!] ERROR: Cannot delete '{product[0]} ({product[1]})'.")
+            print(f"    This item exists on {po_count} purchase order line(s).")
             return
 
         # Delete from inventory_status first, then products, to prevent orphaned records

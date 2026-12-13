@@ -35,7 +35,7 @@ REQUIRED_TABLES_AND_COLUMNS = {
     ),
     'inventory_status': (
         'product_id', 'quantity_on_hand', 'quantity_allocated',
-        'quantity_incoming', 'expected_restock_date',
+        'quantity_incoming', 'expected_restock_date', 'reorder_point',
     ),
     'customers': (
         'account_number', 'customer_name', 'credit_limit',
@@ -56,6 +56,14 @@ REQUIRED_TABLES_AND_COLUMNS = {
     ),
     'product_locations': (
         'product_id', 'location_id', 'is_primary_pick', 'max_unit_capacity',
+    ),
+    'purchase_orders': (
+        'po_number', 'brand_id', 'order_date', 'expected_delivery_date',
+        'status', 'total_freight_cost', 'received_date',
+    ),
+    'po_items': (
+        'po_item_id', 'po_number', 'product_id', 'quantity_ordered',
+        'quantity_received', 'unit_cost',
     ),
     'requirements': ('category', 'required_accessory', 'quantity_multiplier'),
     'rules': ('category', 'color_matching_type'),
@@ -87,24 +95,27 @@ def get_connection(row_factory=False):
 
 def ensure_schema_updates(connection):
     """
-    Apply idempotent incremental column upgrades to an existing SQLite database.
+    Apply idempotent incremental column and table upgrades to an existing SQLite database.
 
-    Ensures pre-existing local databases created before the Order Allocation vs.
-    Fulfillment update receive `inventory_status.quantity_allocated`,
-    `orders.order_status`, and `orders.shipped_date` without losing live data.
-    Historical orders that existed prior to this upgrade are backfilled as
-    `'SHIPPED'` with `shipped_date = order_date`.
+    Ensures pre-existing local databases receive incremental columns
+    (`inventory_status.quantity_allocated`, `inventory_status.reorder_point`,
+    `orders.order_status`, `orders.shipped_date`, `products.units_per_pallet`)
+    and new relational tables (`purchase_orders`, `po_items`) without losing live data.
+    Historical orders that existed prior to order lifecycle tracking are backfilled
+    as `'SHIPPED'` with `shipped_date = order_date`.
 
     Args:
         connection (sqlite3.Connection): Open connection to the target database.
     """
     cursor = connection.cursor()
 
-    # 1. Ensure inventory_status tracks soft-allocated stock
+    # 1. Ensure inventory_status tracks soft-allocated stock and reorder thresholds
     cursor.execute("PRAGMA table_info(inventory_status);")
     inv_cols = {row[1] for row in cursor.fetchall()}
     if 'quantity_allocated' not in inv_cols:
         cursor.execute("ALTER TABLE inventory_status ADD COLUMN quantity_allocated INTEGER NOT NULL DEFAULT 0;")
+    if 'reorder_point' not in inv_cols:
+        cursor.execute("ALTER TABLE inventory_status ADD COLUMN reorder_point INTEGER NOT NULL DEFAULT 20;")
 
     # 2. Ensure orders tracks fulfillment lifecycle status and actual shipped date
     cursor.execute("PRAGMA table_info(orders);")
@@ -121,6 +132,33 @@ def ensure_schema_updates(connection):
     prod_cols = {row[1] for row in cursor.fetchall()}
     if 'units_per_pallet' not in prod_cols:
         cursor.execute("ALTER TABLE products ADD COLUMN units_per_pallet INTEGER DEFAULT 0;")
+
+    # 4. Ensure Purchasing & Replenishment tables exist on pre-existing local databases
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS purchase_orders (
+            po_number INTEGER PRIMARY KEY AUTOINCREMENT,
+            brand_id INTEGER NOT NULL,
+            order_date TEXT NOT NULL,
+            expected_delivery_date TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'OPEN',
+            total_freight_cost REAL NOT NULL DEFAULT 0.0,
+            received_date TEXT,
+            FOREIGN KEY (brand_id) REFERENCES brands(brand_id)
+        );
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS po_items (
+            po_item_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            po_number INTEGER NOT NULL,
+            product_id INTEGER NOT NULL,
+            quantity_ordered INTEGER NOT NULL,
+            quantity_received INTEGER NOT NULL DEFAULT 0,
+            unit_cost REAL NOT NULL,
+            FOREIGN KEY (po_number) REFERENCES purchase_orders(po_number) ON DELETE CASCADE,
+            FOREIGN KEY (product_id) REFERENCES products(product_id),
+            UNIQUE(po_number, product_id)
+        );
+    """)
 
     connection.commit()
 
@@ -174,7 +212,7 @@ def check_setup():
         3. Confirms required operational rulebook CSVs (`requirements.csv`,
            `category_rules.csv`) exist under `DATA_DIR`.
         4. Verifies `DB_FILE` exists on disk.
-        5. Verifies all 13 required tables (11 core 3NF tables + `requirements`
+        5. Verifies all 15 required tables (13 core 3NF tables + `requirements`
            + `rules`) exist in SQLite.
         6. Inspects `PRAGMA table_info` for each required table to ensure no
            critical columns are missing.
