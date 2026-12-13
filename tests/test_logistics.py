@@ -8,6 +8,7 @@ allocation warnings), and quick stock/restock ETA lookups (`check_stock_status`)
 
 from unittest.mock import patch
 import logistics
+import purchasing
 
 
 @patch('builtins.input', side_effect=['100001', '32', '160'])
@@ -152,3 +153,35 @@ def test_logistics_edge_paths(mock_db, capsys):
     stock_out = capsys.readouterr().out
     assert "not found in inventory" in stock_out
     assert "Incoming Shipment: None scheduled" in stock_out
+
+
+def test_receive_po_updates_open_purchase_orders_fifo(mock_db):
+    """Verify SKU receiving in `logistics.receive_po()` allocates receipts FIFO across open POs."""
+    po1 = purchasing.create_purchase_order(
+        1, [{'product_id': 100001, 'quantity_ordered': 20, 'unit_cost': 150.0}], '2030-05-01'
+    )
+    po2 = purchasing.create_purchase_order(
+        1, [{'product_id': 100001, 'quantity_ordered': 30, 'unit_cost': 155.0}], '2030-05-20'
+    )
+
+    # Receive 35 units total with $175 freight ($5/unit): 20 closes PO1, 15 partially fills PO2
+    with patch('builtins.input', side_effect=['100001', '35', '175']):
+        logistics.receive_po()
+
+    cursor = mock_db.cursor()
+    cursor.execute(
+        "SELECT quantity_on_hand, quantity_incoming, expected_restock_date FROM inventory_status WHERE product_id = 100001"
+    )
+    assert cursor.fetchone() == (122, 15, '2030-05-20')
+
+    cursor.execute("SELECT avg_freight_cost FROM products WHERE product_id = 100001")
+    assert cursor.fetchone()[0] == 10.0
+
+    h1, l1 = purchasing.get_po_details(po1)
+    h2, l2 = purchasing.get_po_details(po2)
+    assert h1['status'] == 'RECEIVED'
+    assert h1['total_freight_cost'] == 100.0
+    assert l1[0]['quantity_received'] == 20
+    assert h2['status'] == 'PARTIAL'
+    assert h2['total_freight_cost'] == 75.0
+    assert l2[0]['quantity_received'] == 15

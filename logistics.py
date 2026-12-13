@@ -8,7 +8,9 @@ manual physical cycle-count reconciliations.
 """
 
 import sqlite3
+from datetime import datetime
 import database
+import purchasing
 
 
 def get_stock_level(product_id):
@@ -140,7 +142,24 @@ def receive_po():
             print(f"[!] Product ID {product_id} not found in inventory.")
             return
 
-        incoming, restock_date = result
+        # Prefer relational Purchase Order lines ordered FIFO by ETA & PO #
+        cursor.execute("""
+            SELECT pi.po_item_id, pi.po_number, pi.quantity_ordered, pi.quantity_received, po.expected_delivery_date
+            FROM po_items pi
+            JOIN purchase_orders po ON pi.po_number = po.po_number
+            WHERE pi.product_id = ?
+              AND po.status IN ('OPEN', 'PARTIAL')
+              AND pi.quantity_ordered > pi.quantity_received
+            ORDER BY po.expected_delivery_date ASC, po.po_number ASC
+        """, (product_id,))
+        open_po_lines = cursor.fetchall()
+
+        if open_po_lines:
+            incoming = sum(row[2] - row[3] for row in open_po_lines)
+            restock_date = open_po_lines[0][4]
+        else:
+            incoming, restock_date = result
+
         if incoming <= 0:
             print(f"[-] No incoming stock expected for Product {product_id}.")
             return
@@ -170,27 +189,77 @@ def receive_po():
                     SET avg_freight_cost = ((avg_freight_cost + ?) / 2)
                     WHERE product_id = ?
                     """, (freight_per_unit, product_id))
-                connection.commit()
 
-            # Apply inventory receipt: partial delivery vs. complete fulfillment of the PO
-            if received_qty < incoming:
+            if open_po_lines:
+                # Allocate received units FIFO across open PO lines (over-deliveries apply to final open line)
+                remaining_to_apply = received_qty
+                touched_pos = {}
+                last_idx = len(open_po_lines) - 1
+                for idx, (po_item_id, po_number, qty_ordered, qty_received, _) in enumerate(open_po_lines):
+                    open_rem = qty_ordered - qty_received
+                    apply_qty = remaining_to_apply if idx == last_idx else min(open_rem, remaining_to_apply)
+                    if apply_qty > 0:
+                        cursor.execute("""
+                            UPDATE po_items
+                            SET quantity_received = quantity_received + ?
+                            WHERE po_item_id = ?
+                        """, (apply_qty, po_item_id))
+                        touched_pos[po_number] = touched_pos.get(po_number, 0) + apply_qty
+                        remaining_to_apply -= apply_qty
+                    if remaining_to_apply <= 0:
+                        break
+
+                today_str = datetime.now().strftime("%Y-%m-%d")
+                for po_number, po_units in touched_pos.items():
+                    po_freight = round(freight_bill * (po_units / received_qty), 2) if freight_bill > 0 else 0.0
+                    cursor.execute("""
+                        SELECT COUNT(*)
+                        FROM po_items
+                        WHERE po_number = ? AND quantity_received < quantity_ordered
+                    """, (po_number,))
+                    still_open = cursor.fetchone()[0]
+                    new_status = 'RECEIVED' if still_open == 0 else 'PARTIAL'
+                    rec_date = today_str if new_status == 'RECEIVED' else None
+                    cursor.execute("""
+                        UPDATE purchase_orders
+                        SET total_freight_cost = total_freight_cost + ?,
+                            status = ?,
+                            received_date = COALESCE(?, received_date)
+                        WHERE po_number = ?
+                    """, (po_freight, new_status, rec_date, po_number))
+
                 cursor.execute("""
-                    UPDATE inventory_status 
-                    SET quantity_on_hand = quantity_on_hand + ?,
-                        quantity_incoming = quantity_incoming - ?
-                    WHERE product_id = ?
-                """, (received_qty, received_qty, product_id))
-                print(
-                    f"[SUCCESS] Partial delivery of {received_qty} received. {incoming - received_qty} still on backorder.")
-            else:
-                cursor.execute("""
-                    UPDATE inventory_status 
-                    SET quantity_on_hand = quantity_on_hand + ?,
-                        quantity_incoming = 0,
-                        expected_restock_date = NULL
+                    UPDATE inventory_status
+                    SET quantity_on_hand = quantity_on_hand + ?
                     WHERE product_id = ?
                 """, (received_qty, product_id))
-                print(f"[SUCCESS] Shipment fully received! {received_qty} units added.")
+                purchasing.sync_incoming_pipeline(cursor, product_id)
+
+                if received_qty < incoming:
+                    print(
+                        f"[SUCCESS] Partial delivery of {received_qty} received. {incoming - received_qty} still on backorder.")
+                else:
+                    print(f"[SUCCESS] Shipment fully received! {received_qty} units added.")
+            else:
+                # Legacy scalar fallback when no relational PO lines exist for the SKU
+                if received_qty < incoming:
+                    cursor.execute("""
+                        UPDATE inventory_status 
+                        SET quantity_on_hand = quantity_on_hand + ?,
+                            quantity_incoming = quantity_incoming - ?
+                        WHERE product_id = ?
+                    """, (received_qty, received_qty, product_id))
+                    print(
+                        f"[SUCCESS] Partial delivery of {received_qty} received. {incoming - received_qty} still on backorder.")
+                else:
+                    cursor.execute("""
+                        UPDATE inventory_status 
+                        SET quantity_on_hand = quantity_on_hand + ?,
+                            quantity_incoming = 0,
+                            expected_restock_date = NULL
+                        WHERE product_id = ?
+                    """, (received_qty, product_id))
+                    print(f"[SUCCESS] Shipment fully received! {received_qty} units added.")
             connection.commit()
         except ValueError:
             print("Invalid input. Must be a whole number.")
