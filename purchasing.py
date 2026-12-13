@@ -1,0 +1,1026 @@
+"""
+Purchasing & Inventory Replenishment Module.
+
+Provides relational Purchase Order (PO) lifecycle management and threshold-based
+stock replenishment:
+    - Reorder-point evaluation across on-hand, allocated, and incoming inventory
+      (`get_low_stock_products`, `display_replenishment_report`, `update_reorder_point`).
+    - Automated brand-grouped replenishment PO generation (`auto_generate_replenishment_pos`)
+      and interactive manual PO creation (`generate_po_interactive`, `create_purchase_order`).
+    - Multi-line PO receiving with moving-average freight cost tracking and automatic
+      `inventory_status.quantity_incoming` / `expected_restock_date` pipeline sync
+      (`receive_purchase_order`, `sync_incoming_pipeline`).
+    - PO directory queries, line-item detail sheets, cancellation safeguards, and
+      the interactive Purchasing CLI submenu (`purchasing_menu`).
+"""
+
+import sqlite3
+from datetime import datetime, timedelta
+import database
+
+
+def _validate_iso_date(date_text):
+    """Validate that `date_text` is formatted as YYYY-MM-DD and return it, or None."""
+    try:
+        datetime.strptime(date_text, "%Y-%m-%d")
+        return date_text
+    except (TypeError, ValueError):
+        return None
+
+
+def sync_incoming_pipeline(cursor, product_id):
+    """
+    Reconcile `inventory_status` incoming qty and earliest ETA from active PO lines.
+
+    Queries remaining undelivered quantities (`quantity_ordered - quantity_received`)
+    across all `'OPEN'` and `'PARTIAL'` purchase orders for `product_id`, then
+    writes the summed `quantity_incoming` and earliest `expected_restock_date`
+    (or `NULL` when nothing remains on order) onto `inventory_status`.
+
+    Args:
+        cursor (sqlite3.Cursor): Active database cursor inside an open transaction.
+        product_id (int | str): Catalog ID of the product to synchronize.
+    """
+    cursor.execute("""
+        SELECT
+            COALESCE(SUM(pi.quantity_ordered - pi.quantity_received), 0) AS total_incoming,
+            MIN(po.expected_delivery_date) AS earliest_eta
+        FROM po_items pi
+        JOIN purchase_orders po ON pi.po_number = po.po_number
+        WHERE pi.product_id = ?
+          AND po.status IN ('OPEN', 'PARTIAL')
+          AND pi.quantity_ordered > pi.quantity_received
+    """, (product_id,))
+    total_incoming, earliest_eta = cursor.fetchone()
+
+    cursor.execute("""
+        UPDATE inventory_status
+        SET quantity_incoming = ?,
+            expected_restock_date = ?
+        WHERE product_id = ?
+    """, (total_incoming, earliest_eta if total_incoming > 0 else None, product_id))
+
+
+def get_low_stock_products(include_incoming=True):
+    """
+    Identify SKUs whose net inventory position is below their configured reorder point.
+
+    Calculates `net_available = quantity_on_hand - quantity_allocated` and
+    `inventory_position = net_available + quantity_incoming`. Depending on
+    `include_incoming`, flags items where `metric < reorder_point` (or where
+    unallocated stock is already negative/backordered with `metric <= 0`).
+
+    Args:
+        include_incoming (bool): When True (default), evaluates total incoming
+                                 pipeline before recommending reorders; when False,
+                                 evaluates unallocated floor stock only.
+
+    Returns:
+        list[dict]: Flagged SKUs sorted by urgency (`BACKORDERED`, `OUT OF STOCK`,
+                    `LOW STOCK`), deficit relative to reorder point, and product ID.
+    """
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        cursor.execute("""
+            SELECT
+                p.product_id,
+                p.brand_id,
+                b.brand_name,
+                c.category_name,
+                sc.sub_category_name,
+                p.product_name,
+                p.sub_type,
+                p.unit,
+                p.base_cost,
+                i.quantity_on_hand,
+                i.quantity_allocated,
+                i.quantity_incoming,
+                i.reorder_point
+            FROM products p
+            JOIN brands b ON p.brand_id = b.brand_id
+            JOIN sub_categories sc ON p.sub_category_id = sc.sub_category_id
+            JOIN categories c ON sc.category_id = c.category_id
+            JOIN inventory_status i ON p.product_id = i.product_id
+            ORDER BY p.product_id ASC
+        """)
+        rows = cursor.fetchall()
+
+        flagged = []
+        for row in rows:
+            on_hand = row['quantity_on_hand'] or 0
+            allocated = row['quantity_allocated'] or 0
+            incoming = row['quantity_incoming'] or 0
+            reorder_pt = row['reorder_point'] if row['reorder_point'] is not None else 20
+
+            net_available = on_hand - allocated
+            inventory_position = net_available + incoming
+            metric = inventory_position if include_incoming else net_available
+
+            if metric < reorder_pt or (net_available < 0 and metric <= 0):
+                # Target restock level is 2x reorder point for healthy buffer depth
+                suggested_qty = max(1, (reorder_pt * 2) - metric)
+                if net_available < 0:
+                    urgency = 'BACKORDERED'
+                elif on_hand == 0:
+                    urgency = 'OUT OF STOCK'
+                else:
+                    urgency = 'LOW STOCK'
+
+                flagged.append({
+                    'product_id': row['product_id'],
+                    'brand_id': row['brand_id'],
+                    'brand_name': row['brand_name'],
+                    'category_name': row['category_name'],
+                    'sub_category_name': row['sub_category_name'],
+                    'product_name': row['product_name'],
+                    'sub_type': row['sub_type'],
+                    'unit': row['unit'],
+                    'base_cost': float(row['base_cost'] or 0.0),
+                    'quantity_on_hand': on_hand,
+                    'quantity_allocated': allocated,
+                    'net_available': net_available,
+                    'quantity_incoming': incoming,
+                    'inventory_position': inventory_position,
+                    'metric': metric,
+                    'reorder_point': reorder_pt,
+                    'suggested_order_qty': suggested_qty,
+                    'urgency': urgency,
+                })
+
+        urgency_rank = {'BACKORDERED': 0, 'OUT OF STOCK': 1, 'LOW STOCK': 2}
+        flagged.sort(
+            key=lambda item: (
+                urgency_rank[item['urgency']],
+                item['metric'] - item['reorder_point'],
+                item['product_id'],
+            )
+        )
+        return flagged
+    except sqlite3.Error as e:
+        print(f"Database Error:\n{e}")
+        return []
+    finally:
+        if connection:
+            connection.close()
+
+
+def display_replenishment_report():
+    """Display the low-stock replenishment report with suggested reorder quantities."""
+    items = get_low_stock_products(include_incoming=True)
+    print("\n--- Low-Stock Replenishment Report ---")
+    if not items:
+        print("All SKUs are above their reorder points (considering incoming PO pipeline).")
+        return
+
+    print(
+        f"{'ID':<7} | {'Brand':<15} | {'Product':<28} | {'OnHand':>6} | {'Alloc':>5} | "
+        f"{'Incom':>5} | {'Pos':>5} | {'ROP':>4} | {'Suggest':>7} | {'Status'}"
+    )
+    print("-" * 115)
+    for item in items:
+        label = f"{item['product_name']} ({item['sub_type']})"[:28]
+        print(
+            f"{item['product_id']:<7} | {item['brand_name'][:15]:<15} | {label:<28} | "
+            f"{item['quantity_on_hand']:>6} | {item['quantity_allocated']:>5} | "
+            f"{item['quantity_incoming']:>5} | {item['inventory_position']:>5} | "
+            f"{item['reorder_point']:>4} | {item['suggested_order_qty']:>7} | {item['urgency']}"
+        )
+
+
+def create_purchase_order(brand_id, items, expected_delivery_date, order_date=None):
+    """
+    Validate inputs and persist a new Purchase Order with line items atomically.
+
+    All line items must belong to the specified vendor `brand_id`. Duplicate
+    product entries in `items` are merged cleanly, missing unit costs default
+    to `products.base_cost`, and `inventory_status` incoming pipelines are synced
+    for every ordered SKU inside the same transaction.
+
+    Args:
+        brand_id (int): Vendor brand ID from `brands`.
+        items (list[dict]): Line specs containing `product_id`, `quantity_ordered`,
+                            and optional `unit_cost`.
+        expected_delivery_date (str): Expected delivery date in `'YYYY-MM-DD'`.
+        order_date (str | None): Optional order date (`'YYYY-MM-DD'`); defaults to today.
+
+    Returns:
+        int | None: Newly assigned `po_number` on success, or None if validation fails.
+    """
+    if not items:
+        print("[!] Cannot create a purchase order without line items.")
+        return None
+
+    if not _validate_iso_date(expected_delivery_date):
+        print("[!] Invalid expected delivery date. Use YYYY-MM-DD format.")
+        return None
+
+    resolved_order_date = order_date if order_date is not None else datetime.now().strftime("%Y-%m-%d")
+    if not _validate_iso_date(resolved_order_date):
+        print("[!] Invalid order date. Use YYYY-MM-DD format.")
+        return None
+
+    # Validate line items and merge duplicate product rows
+    merged_lines = {}
+    for entry in items:
+        try:
+            pid = int(entry['product_id'])
+            qty = entry['quantity_ordered']
+            if isinstance(qty, bool) or int(qty) != float(qty):
+                raise ValueError
+            qty = int(qty)
+        except (KeyError, TypeError, ValueError):
+            print("[!] Invalid purchase order item specification.")
+            return None
+
+        if qty <= 0:
+            print(f"[!] Order quantity for Product #{pid} must be greater than zero.")
+            return None
+
+        raw_cost = entry.get('unit_cost')
+        if raw_cost is not None:
+            try:
+                raw_cost = float(raw_cost)
+            except (TypeError, ValueError):
+                print(f"[!] Invalid unit cost for Product #{pid}.")
+                return None
+            if raw_cost < 0:
+                print(f"[!] Unit cost for Product #{pid} cannot be negative.")
+                return None
+
+        if pid in merged_lines:
+            merged_lines[pid]['quantity_ordered'] += qty
+            if raw_cost is not None:
+                merged_lines[pid]['unit_cost'] = raw_cost
+        else:
+            merged_lines[pid] = {'quantity_ordered': qty, 'unit_cost': raw_cost}
+
+    connection = None
+    try:
+        connection = database.get_connection()
+        cursor = connection.cursor()
+
+        # Verify vendor brand exists
+        cursor.execute("SELECT brand_id FROM brands WHERE brand_id = ?", (brand_id,))
+        if not cursor.fetchone():
+            print(f"[!] Brand ID #{brand_id} not found.")
+            return None
+
+        # Verify each product exists and belongs to the selected brand; default unit_cost
+        resolved_lines = []
+        for pid, line in merged_lines.items():
+            cursor.execute(
+                "SELECT brand_id, base_cost FROM products WHERE product_id = ?",
+                (pid,),
+            )
+            prod_row = cursor.fetchone()
+            if not prod_row:
+                print(f"[!] Product ID #{pid} not found in catalog.")
+                return None
+
+            prod_brand_id, catalog_base_cost = prod_row
+            if prod_brand_id != int(brand_id):
+                print(f"[!] Product ID #{pid} does not belong to Brand ID #{brand_id}.")
+                return None
+
+            unit_cost = line['unit_cost'] if line['unit_cost'] is not None else float(catalog_base_cost or 0.0)
+            resolved_lines.append((pid, line['quantity_ordered'], round(unit_cost, 2)))
+
+        # Assign sequential PO numbers starting from 5001
+        cursor.execute("SELECT COALESCE(MAX(po_number), 5000) + 1 FROM purchase_orders")
+        po_number = cursor.fetchone()[0]
+
+        cursor.execute("""
+            INSERT INTO purchase_orders (po_number, brand_id, order_date, expected_delivery_date, status, total_freight_cost)
+            VALUES (?, ?, ?, ?, 'OPEN', 0.0)
+        """, (po_number, int(brand_id), resolved_order_date, expected_delivery_date))
+
+        for pid, qty, unit_cost in resolved_lines:
+            cursor.execute("""
+                INSERT INTO po_items (po_number, product_id, quantity_ordered, quantity_received, unit_cost)
+                VALUES (?, ?, ?, 0, ?)
+            """, (po_number, pid, qty, unit_cost))
+            sync_incoming_pipeline(cursor, pid)
+
+        connection.commit()
+        return po_number
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        print(f"Database Error: Purchase Order cancelled.\n{e}")
+        return None
+    finally:
+        if connection:
+            connection.close()
+
+
+def generate_po_interactive():
+    """Interactively create a vendor Purchase Order for one brand."""
+    print("\n--- Create Manual Purchase Order ---")
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+
+        cursor.execute("SELECT brand_id, brand_name FROM brands ORDER BY brand_id ASC")
+        brands = cursor.fetchall()
+        if not brands:
+            print("[!] No brands found in the catalog.")
+            return None
+
+        print("Available Brands:")
+        for b in brands:
+            print(f"  {b['brand_id']:>3}: {b['brand_name']}")
+
+        brand_input = input("\nEnter Brand ID or Brand Name: ").strip()
+        selected_brand = None
+        if brand_input.isdigit():
+            target_id = int(brand_input)
+            selected_brand = next((b for b in brands if b['brand_id'] == target_id), None)
+        if not selected_brand:
+            selected_brand = next(
+                (b for b in brands if b['brand_name'].lower() == brand_input.lower()),
+                None,
+            )
+
+        if not selected_brand:
+            print(f"[!] Brand '{brand_input}' not found.")
+            return None
+
+        brand_id = selected_brand['brand_id']
+        brand_name = selected_brand['brand_name']
+
+        default_eta = (datetime.now() + timedelta(days=14)).strftime("%Y-%m-%d")
+        eta_input = input(f"Enter expected delivery date (YYYY-MM-DD) [Default {default_eta}]: ").strip()
+        expected_eta = eta_input if eta_input else default_eta
+        if not _validate_iso_date(expected_eta):
+            print("[!] Invalid date format. Expected YYYY-MM-DD.")
+            return None
+
+        # Collect PO line items belonging to the chosen brand
+        draft_items = []
+        while True:
+            sku_raw = input("\nEnter Product ID to add (or 'done' to finish): ").strip()
+            if sku_raw.lower() == 'done':
+                break
+            try:
+                prod_id = int(sku_raw)
+            except ValueError:
+                print("[!] Invalid Product ID.")
+                continue
+
+            cursor.execute("""
+                SELECT product_id, brand_id, product_name, sub_type, unit, base_cost
+                FROM products
+                WHERE product_id = ?
+            """, (prod_id,))
+            prod = cursor.fetchone()
+            if not prod:
+                print(f"[!] Product #{prod_id} not found.")
+                continue
+            if prod['brand_id'] != brand_id:
+                print(f"[!] Product #{prod_id} belongs to a different brand than '{brand_name}'.")
+                continue
+
+            default_cost = float(prod['base_cost'] or 0.0)
+            print(
+                f"  Selected: {prod['product_name']} ({prod['sub_type']}) | "
+                f"Unit: {prod['unit']} | Default Base Cost: ${default_cost:,.2f}"
+            )
+
+            try:
+                qty = int(input("Enter quantity to order: ").strip())
+                if qty <= 0:
+                    print("[!] Quantity must be greater than zero.")
+                    continue
+            except ValueError:
+                print("[!] Quantity must be a whole number.")
+                continue
+
+            cost_raw = input(f"Enter unit wholesale cost [Enter for ${default_cost:,.2f}]: ").strip()
+            if cost_raw:
+                try:
+                    unit_cost = float(cost_raw)
+                    if unit_cost < 0:
+                        print("[!] Unit cost cannot be negative.")
+                        continue
+                except ValueError:
+                    print("[!] Invalid unit cost.")
+                    continue
+            else:
+                unit_cost = default_cost
+
+            draft_items.append({
+                'product_id': prod_id,
+                'name': f"{prod['product_name']} ({prod['sub_type']})",
+                'quantity_ordered': qty,
+                'unit_cost': unit_cost,
+            })
+
+        if not draft_items:
+            print("[-] No line items added. PO creation cancelled.")
+            return None
+
+        # Print draft summary and request confirmation
+        subtotal = sum(line['quantity_ordered'] * line['unit_cost'] for line in draft_items)
+        print(f"\nDraft Purchase Order Summary | Brand: {brand_name} | ETA: {expected_eta}")
+        print("-" * 72)
+        for line in draft_items:
+            line_ext = line['quantity_ordered'] * line['unit_cost']
+            print(
+                f"  #{line['product_id']:<7} {line['name'][:32]:<32} "
+                f"x {line['quantity_ordered']:<5} @ ${line['unit_cost']:,.2f} = ${line_ext:,.2f}"
+            )
+        print(f"Estimated Merchandise Total: ${subtotal:,.2f}")
+
+        confirm = input("Submit Purchase Order? (y/n): ").strip().lower()
+        if confirm != 'y':
+            print("[-] Purchase Order discarded.")
+            return None
+
+        # Close read connection before opening write transaction inside create_purchase_order
+        connection.close()
+        connection = None
+
+        po_number = create_purchase_order(brand_id, draft_items, expected_eta)
+        if po_number:
+            print(f"[SUCCESS] Purchase Order #{po_number} created for {brand_name} (ETA: {expected_eta}).")
+        return po_number
+    except sqlite3.Error as e:
+        print(f"Database Error:\n{e}")
+        return None
+    finally:
+        if connection:
+            connection.close()
+
+
+def auto_generate_replenishment_pos():
+    """
+    Generate vendor-grouped Purchase Orders for all SKUs below their reorder point.
+
+    Inspects `get_low_stock_products(include_incoming=True)`, groups flagged
+    items by brand so each supplier receives one consolidated PO, previews the
+    projected quantities and wholesale spend, prompts for lead time and user
+    confirmation, and persists all generated POs.
+
+    Returns:
+        list[int]: Newly created `po_number`s, or empty list if cancelled or no SKUs qualify.
+    """
+    low_stock = get_low_stock_products(include_incoming=True)
+    print("\n--- Auto-Generate Replenishment Purchase Orders ---")
+    if not low_stock:
+        print("All SKUs are healthy! No replenishment Purchase Orders needed.")
+        return []
+
+    # Group flagged SKUs by vendor brand
+    grouped = {}
+    for item in low_stock:
+        key = (item['brand_id'], item['brand_name'])
+        grouped.setdefault(key, []).append(item)
+
+    print("Proposed Vendor Purchase Orders:")
+    print(f"{'Brand':<20} | {'SKUs':>5} | {'Total Units':>11} | {'Est. Wholesale Cost'}")
+    print("-" * 65)
+    for (brand_id, brand_name), items in grouped.items():
+        total_units = sum(i['suggested_order_qty'] for i in items)
+        est_cost = sum(i['suggested_order_qty'] * i['base_cost'] for i in items)
+        print(f"{brand_name[:20]:<20} | {len(items):>5} | {total_units:>11} | ${est_cost:,.2f}")
+
+    lead_raw = input("\nEnter vendor lead time in days [Default 14]: ").strip()
+    if lead_raw:
+        try:
+            lead_days = int(lead_raw)
+            if lead_days < 0:
+                print("[!] Lead time cannot be negative.")
+                return []
+        except ValueError:
+            print("[!] Invalid lead time. Must be a whole number of days.")
+            return []
+    else:
+        lead_days = 14
+
+    eta_date = (datetime.now() + timedelta(days=lead_days)).strftime("%Y-%m-%d")
+    confirm = input(
+        f"Generate {len(grouped)} Purchase Order(s) with ETA {eta_date}? (y/n): "
+    ).strip().lower()
+    if confirm != 'y':
+        print("[-] Auto-replenishment cancelled.")
+        return []
+
+    created_pos = []
+    for (brand_id, brand_name), items in grouped.items():
+        po_items_payload = [
+            {
+                'product_id': i['product_id'],
+                'quantity_ordered': i['suggested_order_qty'],
+                'unit_cost': i['base_cost'],
+            }
+            for i in items
+        ]
+        po_num = create_purchase_order(brand_id, po_items_payload, eta_date)
+        if po_num:
+            created_pos.append(po_num)
+            print(f"[SUCCESS] Created PO #{po_num} for {brand_name} ({len(items)} SKU(s), ETA: {eta_date}).")
+
+    return created_pos
+
+
+def get_purchase_orders(status_filter='ACTIVE'):
+    """
+    Query Purchase Order summary headers filtered by workflow status.
+
+    Args:
+        status_filter (str): `'ACTIVE'` (`OPEN` + `PARTIAL`), `'ALL'`, or an explicit
+                             status (`'OPEN'`, `'PARTIAL'`, `'RECEIVED'`, `'CANCELLED'`).
+
+    Returns:
+        list[dict]: PO summary dictionaries ordered by expected delivery date and PO #.
+    """
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+
+        base_sql = """
+            SELECT
+                po.po_number,
+                po.brand_id,
+                b.brand_name,
+                po.order_date,
+                po.expected_delivery_date,
+                po.status,
+                po.total_freight_cost,
+                po.received_date,
+                COUNT(pi.po_item_id) AS line_count,
+                COALESCE(SUM(pi.quantity_ordered), 0) AS total_ordered,
+                COALESCE(SUM(pi.quantity_received), 0) AS total_received,
+                COALESCE(SUM(pi.quantity_ordered * pi.unit_cost), 0.0) AS merchandise_total
+            FROM purchase_orders po
+            JOIN brands b ON po.brand_id = b.brand_id
+            LEFT JOIN po_items pi ON po.po_number = pi.po_number
+        """
+        params = ()
+        upper_filter = (status_filter or 'ACTIVE').upper()
+        if upper_filter == 'ACTIVE':
+            base_sql += " WHERE po.status IN ('OPEN', 'PARTIAL')"
+        elif upper_filter != 'ALL':
+            base_sql += " WHERE po.status = ?"
+            params = (upper_filter,)
+
+        base_sql += """
+            GROUP BY po.po_number
+            ORDER BY po.expected_delivery_date ASC, po.po_number ASC
+        """
+        cursor.execute(base_sql, params)
+        return [dict(row) for row in cursor.fetchall()]
+    except sqlite3.Error as e:
+        print(f"Database Error:\n{e}")
+        return []
+    finally:
+        if connection:
+            connection.close()
+
+
+def display_purchase_orders(status_filter='ACTIVE'):
+    """Print a formatted table of Purchase Orders for the requested status filter."""
+    pos = get_purchase_orders(status_filter=status_filter)
+    label = "Active (OPEN / PARTIAL)" if status_filter.upper() == 'ACTIVE' else status_filter.upper()
+    print(f"\n--- Purchase Orders ({label}) ---")
+    if not pos:
+        print(f"No {label.lower()} purchase orders found.")
+        return
+
+    print(
+        f"{'PO #':<6} | {'Brand':<18} | {'Status':<9} | {'Order Date':<10} | "
+        f"{'ETA':<10} | {'Lines':>5} | {'Rec/Ord':<11} | {'Merch Total'}"
+    )
+    print("-" * 96)
+    for po in pos:
+        rec_ord = f"{po['total_received']}/{po['total_ordered']}"
+        print(
+            f"{po['po_number']:<6} | {po['brand_name'][:18]:<18} | {po['status']:<9} | "
+            f"{po['order_date']:<10} | {po['expected_delivery_date']:<10} | "
+            f"{po['line_count']:>5} | {rec_ord:<11} | ${po['merchandise_total']:,.2f}"
+        )
+
+
+def get_po_details(po_number):
+    """
+    Fetch the header dictionary and line items list for a single Purchase Order.
+
+    Args:
+        po_number (int | str): Target Purchase Order number.
+
+    Returns:
+        tuple[dict | None, list[dict]]: `(header, lines)` or `(None, [])` if missing.
+    """
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+
+        cursor.execute("""
+            SELECT po.*, b.brand_name
+            FROM purchase_orders po
+            JOIN brands b ON po.brand_id = b.brand_id
+            WHERE po.po_number = ?
+        """, (po_number,))
+        header = cursor.fetchone()
+        if not header:
+            return None, []
+
+        cursor.execute("""
+            SELECT
+                pi.po_item_id,
+                pi.product_id,
+                p.product_name,
+                p.sub_type,
+                p.unit,
+                pi.quantity_ordered,
+                pi.quantity_received,
+                pi.unit_cost
+            FROM po_items pi
+            JOIN products p ON pi.product_id = p.product_id
+            WHERE pi.po_number = ?
+            ORDER BY pi.po_item_id ASC
+        """, (po_number,))
+        lines = [dict(row) for row in cursor.fetchall()]
+        return dict(header), lines
+    except sqlite3.Error as e:
+        print(f"Database Error:\n{e}")
+        return None, []
+    finally:
+        if connection:
+            connection.close()
+
+
+def display_po_details(po_number):
+    """Display the formatted header, line breakdown, and landed cost totals for a PO."""
+    header, lines = get_po_details(po_number)
+    if not header:
+        print(f"[!] Purchase Order #{po_number} not found.")
+        return
+
+    print("\n================================================================================")
+    print(f" PURCHASE ORDER #{header['po_number']} | {header['brand_name']} | Status: {header['status']}")
+    print("================================================================================")
+    print(
+        f" Order Date: {header['order_date']} | Expected ETA: {header['expected_delivery_date']} | "
+        f"Received Date: {header['received_date'] or 'Pending'}"
+    )
+    print("-" * 80)
+    print(f"{'SKU':<7} | {'Product':<30} | {'Ord':>5} | {'Rec':>5} | {'Rem':>5} | {'Cost':>8} | {'Line Total'}")
+    print("-" * 80)
+
+    merch_total = 0.0
+    for line in lines:
+        rem = max(0, line['quantity_ordered'] - line['quantity_received'])
+        line_total = line['quantity_ordered'] * line['unit_cost']
+        merch_total += line_total
+        desc = f"{line['product_name']} ({line['sub_type']})"[:30]
+        print(
+            f"{line['product_id']:<7} | {desc:<30} | {line['quantity_ordered']:>5} | "
+            f"{line['quantity_received']:>5} | {rem:>5} | ${line['unit_cost']:>7,.2f} | ${line_total:,.2f}"
+        )
+
+    freight_total = float(header['total_freight_cost'] or 0.0)
+    print("-" * 80)
+    print(f" Merchandise Subtotal : ${merch_total:,.2f}")
+    print(f" Total Freight Billed : ${freight_total:,.2f}")
+    print(f" Total Landed PO Cost : ${merch_total + freight_total:,.2f}")
+    print("================================================================================\n")
+
+
+def receive_purchase_order(po_number=None):
+    """
+    Receive dock deliveries against an open or partial Purchase Order.
+
+    Prompts for received quantities per open line (0/blank skips a line),
+    captures the shipment's outside carrier freight bill, updates each received
+    SKU's moving-average `avg_freight_cost` (`(current_avg + freight_per_unit) / 2`),
+    increments physical `quantity_on_hand` and `po_items.quantity_received`,
+    transitions the PO status (`PARTIAL` vs. `RECEIVED`), and synchronizes
+    `inventory_status.quantity_incoming` and `expected_restock_date`.
+
+    Args:
+        po_number (int | str | None): Optional PO number; prompts interactively when None.
+
+    Returns:
+        bool: True if at least one unit was received, False otherwise.
+    """
+    if po_number is None:
+        display_purchase_orders(status_filter='ACTIVE')
+        po_number = input("\nEnter PO # to receive: ").strip()
+
+    connection = None
+    try:
+        po_id = int(po_number)
+    except (TypeError, ValueError):
+        print("[!] Invalid PO number. Must be a whole number.")
+        return False
+
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+
+        cursor.execute("""
+            SELECT po.po_number, po.status, b.brand_name
+            FROM purchase_orders po
+            JOIN brands b ON po.brand_id = b.brand_id
+            WHERE po.po_number = ?
+        """, (po_id,))
+        po = cursor.fetchone()
+        if not po:
+            print(f"[!] Purchase Order #{po_id} not found.")
+            return False
+
+        if po['status'] not in ('OPEN', 'PARTIAL'):
+            print(f"[!] Purchase Order #{po_id} cannot be received (Status: {po['status']}).")
+            return False
+
+        cursor.execute("""
+            SELECT
+                pi.po_item_id,
+                pi.product_id,
+                p.product_name,
+                p.sub_type,
+                pi.quantity_ordered,
+                pi.quantity_received
+            FROM po_items pi
+            JOIN products p ON pi.product_id = p.product_id
+            WHERE pi.po_number = ?
+              AND pi.quantity_ordered > pi.quantity_received
+            ORDER BY pi.po_item_id ASC
+        """, (po_id,))
+        open_lines = cursor.fetchall()
+
+        if not open_lines:
+            print(f"[-] Purchase Order #{po_id} has no remaining open quantities.")
+            return False
+
+        print(f"\n--- Receiving PO #{po_id} ({po['brand_name']}) ---")
+        receipts = []
+        for line in open_lines:
+            remaining = line['quantity_ordered'] - line['quantity_received']
+            raw_qty = input(
+                f"#{line['product_id']} {line['product_name']} ({line['sub_type']}) "
+                f"[Remaining: {remaining}] - Enter qty received [0 to skip]: "
+            ).strip()
+            if not raw_qty:
+                qty = 0
+            else:
+                try:
+                    qty = int(raw_qty)
+                except ValueError:
+                    print("[!] Invalid quantity. Must be a whole number. Receiving cancelled.")
+                    return False
+
+            if qty < 0:
+                print("[!] Received quantity cannot be negative. Receiving cancelled.")
+                return False
+
+            if qty > 0:
+                receipts.append((line['po_item_id'], line['product_id'], qty))
+
+        total_received_units = sum(qty for _, _, qty in receipts)
+        if total_received_units <= 0:
+            print("[-] No units entered. Receiving cancelled.")
+            return False
+
+        freight_raw = input("Enter total outside carrier freight cost for this delivery: $").strip()
+        try:
+            freight_bill = float(freight_raw) if freight_raw else 0.0
+        except ValueError:
+            print("[!] Invalid freight amount. Receiving cancelled.")
+            return False
+
+        if freight_bill < 0:
+            print("[!] Freight cost cannot be negative. Receiving cancelled.")
+            return False
+
+        freight_per_unit = (freight_bill / total_received_units) if freight_bill > 0 else 0.0
+
+        # Apply line receipts, on-hand increments, and moving-average freight updates atomically
+        for po_item_id, product_id, qty in receipts:
+            cursor.execute("""
+                UPDATE po_items
+                SET quantity_received = quantity_received + ?
+                WHERE po_item_id = ?
+            """, (qty, po_item_id))
+
+            cursor.execute("""
+                UPDATE inventory_status
+                SET quantity_on_hand = quantity_on_hand + ?
+                WHERE product_id = ?
+            """, (qty, product_id))
+
+            if freight_bill > 0:
+                cursor.execute("""
+                    UPDATE products
+                    SET avg_freight_cost = ((avg_freight_cost + ?) / 2)
+                    WHERE product_id = ?
+                """, (freight_per_unit, product_id))
+
+        # Check whether any line on this PO still has remaining undelivered quantity
+        cursor.execute("""
+            SELECT COUNT(*)
+            FROM po_items
+            WHERE po_number = ? AND quantity_received < quantity_ordered
+        """, (po_id,))
+        remaining_open_lines = cursor.fetchone()[0]
+
+        new_status = 'RECEIVED' if remaining_open_lines == 0 else 'PARTIAL'
+        received_date = datetime.now().strftime("%Y-%m-%d") if new_status == 'RECEIVED' else None
+
+        cursor.execute("""
+            UPDATE purchase_orders
+            SET total_freight_cost = total_freight_cost + ?,
+                status = ?,
+                received_date = COALESCE(?, received_date)
+            WHERE po_number = ?
+        """, (freight_bill, new_status, received_date, po_id))
+
+        for _, product_id, _ in receipts:
+            sync_incoming_pipeline(cursor, product_id)
+
+        connection.commit()
+        print(
+            f"[SUCCESS] Received {total_received_units} unit(s) across {len(receipts)} line(s) "
+            f"for PO #{po_id}. Status: {new_status}."
+        )
+        return True
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        print(f"Database Error: Receiving rolled back.\n{e}")
+        return False
+    finally:
+        if connection:
+            connection.close()
+
+
+def cancel_purchase_order(po_number):
+    """
+    Cancel an unreceived (`OPEN`) Purchase Order and update affected incoming pipelines.
+
+    Partially received, already completed, or already cancelled Purchase Orders
+    cannot be cancelled to preserve audit and receiving history.
+
+    Args:
+        po_number (int | str): Target Purchase Order number.
+
+    Returns:
+        bool: True if cancelled cleanly, False otherwise.
+    """
+    try:
+        po_id = int(po_number)
+    except (TypeError, ValueError):
+        print("[!] Invalid PO number. Must be a whole number.")
+        return False
+
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+
+        cursor.execute("SELECT po_number, status FROM purchase_orders WHERE po_number = ?", (po_id,))
+        po = cursor.fetchone()
+        if not po:
+            print(f"[!] Purchase Order #{po_id} not found.")
+            return False
+
+        if po['status'] != 'OPEN':
+            print(f"[!] Cannot cancel PO #{po_id} because its status is '{po['status']}'.")
+            return False
+
+        cursor.execute("""
+            SELECT product_id, quantity_received
+            FROM po_items
+            WHERE po_number = ?
+        """, (po_id,))
+        lines = cursor.fetchall()
+        if any(line['quantity_received'] > 0 for line in lines):
+            print(f"[!] Cannot cancel PO #{po_id}: partial deliveries have already been received.")
+            return False
+
+        cursor.execute("UPDATE purchase_orders SET status = 'CANCELLED' WHERE po_number = ?", (po_id,))
+        for line in lines:
+            sync_incoming_pipeline(cursor, line['product_id'])
+
+        connection.commit()
+        print(f"[SUCCESS] Purchase Order #{po_id} has been CANCELLED.")
+        return True
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        print(f"Database Error:\n{e}")
+        return False
+    finally:
+        if connection:
+            connection.close()
+
+
+def update_reorder_point():
+    """Interactively update the minimum reorder threshold (`reorder_point`) for a SKU."""
+    print("\n--- Update Product Reorder Point ---")
+    try:
+        product_id = int(input("Enter Product ID: ").strip())
+    except ValueError:
+        print("[!] Invalid Product ID. Must be a number.")
+        return
+
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+
+        cursor.execute("""
+            SELECT p.product_name, p.sub_type, i.quantity_on_hand, i.quantity_allocated, i.reorder_point
+            FROM products p
+            JOIN inventory_status i ON p.product_id = i.product_id
+            WHERE p.product_id = ?
+        """, (product_id,))
+        row = cursor.fetchone()
+        if not row:
+            print(f"[!] Product ID #{product_id} not found.")
+            return
+
+        print(
+            f"Product #{product_id}: {row['product_name']} ({row['sub_type']}) | "
+            f"On-Hand: {row['quantity_on_hand']} | Allocated: {row['quantity_allocated']} | "
+            f"Current Reorder Point: {row['reorder_point']}"
+        )
+
+        try:
+            new_rop = int(input("Enter new Reorder Point (>= 0): ").strip())
+        except ValueError:
+            print("[!] Invalid Reorder Point. Must be a whole number.")
+            return
+
+        if new_rop < 0:
+            print("[!] Reorder Point cannot be negative.")
+            return
+
+        cursor.execute(
+            "UPDATE inventory_status SET reorder_point = ? WHERE product_id = ?",
+            (new_rop, product_id),
+        )
+        connection.commit()
+        print(f"[SUCCESS] Reorder Point for Product #{product_id} updated to {new_rop}.")
+    except sqlite3.Error as e:
+        print(f"Database Error:\n{e}")
+    finally:
+        if connection:
+            connection.close()
+
+
+def purchasing_menu():
+    """
+    Display and handle the interactive Purchasing & Replenishment submenu.
+
+    Loops until the user selects `'99'` to return to the Main Menu.
+    """
+    while True:
+        print("\n --- Purchasing & Replenishment ---")
+        print("01: Low-Stock Replenishment Report")
+        print("02: Auto-Generate Replenishment POs")
+        print("03: Create Manual Purchase Order")
+        print("04: View Active Purchase Orders")
+        print("05: View All Purchase Orders")
+        print("06: View Purchase Order Details")
+        print("07: Receive Purchase Order (Dock Delivery)")
+        print("08: Cancel Open Purchase Order")
+        print("09: Update Product Reorder Point")
+        print("99: Return to Main Menu")
+
+        choice = input("\nEnter Selection: ").strip()
+        match choice:
+            case '01':
+                display_replenishment_report()
+            case '02':
+                auto_generate_replenishment_pos()
+            case '03':
+                generate_po_interactive()
+            case '04':
+                display_purchase_orders('ACTIVE')
+            case '05':
+                display_purchase_orders('ALL')
+            case '06':
+                po_num = input("Enter PO #: ").strip()
+                display_po_details(po_num)
+            case '07':
+                receive_purchase_order()
+            case '08':
+                po_num = input("Enter PO # to cancel: ").strip()
+                confirm = input(f"Confirm cancellation of PO #{po_num}? (y/n): ").strip().lower()
+                if confirm == 'y':
+                    cancel_purchase_order(po_num)
+                else:
+                    print("Cancellation aborted.")
+            case '09':
+                update_reorder_point()
+            case '99':
+                break
+            case _:
+                print("Invalid selection.")
