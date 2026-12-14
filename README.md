@@ -118,6 +118,21 @@ track cumulative shipment freight bills, update moving-average landed freight co
 `expected_restock_date`. SKU-level receiving in `logistics.py` allocates incoming units FIFO across open PO lines, and
 unreceived `OPEN` POs can be cancelled cleanly with pipeline synchronization.
 
+### Inventory Audit Ledger & Cycle Count Books
+To guarantee end-to-end physical accountability across warehouse operations, `auditing.py` provides an immutable stock
+movement ledger alongside persisted Cycle Count Books:
+- **Immutable Transaction Ledger (`inventory_transactions`):** Automatically records every physical stock mutation across
+`INITIAL_STOCK` (new catalog creation), `PO_RECEIVE` (vendor dock receiving), `ORDER_SHIP` (Hard Fulfillment),
+`CYCLE_COUNT` (manual single-SKU reconciliation), and `BOOK_COUNT` (Cycle Count Book adjustments), storing signed deltas,
+before/after counts, reference IDs, and timestamps.
+- **Cycle Count Books (`cycle_count_books` & `cycle_count_items`):** Supports generating persistent count sheets via
+**Random Sample**, **Zone / Aisle Sweep** (building/aisle filters), or **ABC Velocity** (Pareto revenue ranking ignoring
+cancelled orders), automatically ordered geographically by primary warehouse bin (`warehouse_locations`).
+- **Blind Count Mode & Shrinkage Reporting:** Newly generated books default to **Blind Count** mode (masking expected
+system quantities on open sheets and during floor execution, with an optional visible toggle). Execution supports pausing
+mid-book (`q`) and resuming safely, computes count accuracy % and landed dollar shrinkage/surplus, and warns when
+physical stock drops below active soft allocations.
+
 ## Technical Architecture
 
 ### The Stack
@@ -125,7 +140,7 @@ Python 3.x and standard built-in `sqlite3` for pure SQL transaction handling (wi
 initializing basic operational rule sets).
 
 ### Data Model
-The project relies on a 3NF relational layout with 13 core tables:
+The project relies on a 3NF relational layout with 16 core tables:
 - **Lookup Tables (`brands`, `categories`, `sub_categories`):** Independent structures defining hierarchies so
 categories can exist without products.
 - **`products`:** The core catalog containing static descriptions (`id`, `brand_id`, `sub_category_id`, `name`,
@@ -141,6 +156,9 @@ Overstock bins with calculated unit capacities.
 - **`purchase_orders` & `po_items`:** Vendor purchase order headers (`po_number`, `brand_id`, `order_date`,
 `expected_delivery_date`, `status`, `total_freight_cost`, `received_date`) and line-level receipt tracking serving as
 the relational source of truth for inbound stock and ETAs.
+- **`inventory_transactions`, `cycle_count_books` & `cycle_count_items`:** The immutable stock movement audit ledger and
+persisted multi-SKU Cycle Count Books tracking strategy metadata, blind-mode configuration, counted variances, and
+landed-cost shrinkage snapshots.
 
 The `data/requirements.csv` and `data/category_rules.csv` continue to serve as the local "rulebooks" determining how
 many accessories map to hero products and how color matching is handled per material type.
@@ -149,14 +167,14 @@ many accessories map to hero products and how color matching is handled per mate
 All runtime modules open SQLite connections through `database.get_connection()`, which anchors the database path to the
 project root and enables `PRAGMA foreign_keys = ON` on every connection. Before launching the menu loop, `check_setup()`
 verifies Python runtime compatibility (`>= 3.10`), reports virtual environment status, confirms required operational
-CSV rulebooks (`data/requirements.csv` and `data/category_rules.csv`) exist, checks that all 15 core 3NF and rulebook
+CSV rulebooks (`data/requirements.csv` and `data/category_rules.csv`) exist, checks that all 18 core 3NF and rulebook
 tables plus their required columns are present via `PRAGMA table_info`, and runs `PRAGMA integrity_check` and
 `PRAGMA foreign_key_check`. If any structural or referential problem is detected, `check_setup()` returns `False` so the
 application exits safely after warning the user.
 
 ### Automated Testing
-The application employs a comprehensive unit testing suite built with `pytest` (**117 passing tests achieving 91%
-statement coverage** across all **11 core modules**). To protect the integrity of live data, tests route calls from
+The application employs a comprehensive unit testing suite built with `pytest` (**124 passing tests achieving 91%
+statement coverage** across all **12 core modules**). To protect the integrity of live data, tests route calls from
 `database.get_connection()` through an isolated, in-memory SQLite database initialized via a shared `conftest.py`
 fixture (alongside `tmp_path` isolation for database bootstrap and environment integrity tests). This ensures complex
 business logic—including push order date constraints, landed cost calculations, catalog CRUD safeguards, and warehouse
@@ -200,7 +218,8 @@ contain functions and classes related to their concerns, and further modularized
 - `customers.py`: Handles customer lookups, account directory, credit checks/limit updates, payment recording, and payment history.
 - `catalog.py`: Handles product and 3NF hierarchy (`brands`, `categories`, `sub_categories`) CRUD, pricing updates, and catalog displays.
 - `logistics.py`: Handles stock/allocation/restock queries, PO receiving, and physical cycle counts.
-- `inventory_control.py`: Interactive Inventory Management menu router dispatching catalog and logistics workflows.
+- `inventory_control.py`: Interactive Inventory Management menu router dispatching catalog, logistics, and auditing workflows.
+- `auditing.py`: Records immutable `inventory_transactions` audit entries and manages persisted Random/Zone/ABC Cycle Count Books and shrinkage summaries.
 - `orders.py`: Houses quote action handling, quote modification, order submission, and historical invoice/ledger tools.
 - `quotes.py`: Contains all Precision Quoting math and `category_rules` color-matching logic.
 - `warehouse.py`: Manages physical bin location CRUD, bin directory/search, putaway assignments, capacity synchronization, and bin removal.
@@ -242,12 +261,9 @@ a suite of data analysis tools. I plan to build automated reporting that visuali
 variance, and historical sales trends for the simulated business.
 
 ### Advanced Inventory Control Tools
-While Purchase Order generation, threshold-based replenishment, physical bin capacity tracking, and geographically sorted
-Pick Tickets are now built, I still plan to add a "cycle count book" generator that randomly selects a group of items
-and requests the inventory control worker to go out and physically count them.
-
-I also plan to build seasonal space reallocation on top of the warehouse mapping layer, allowing staff to shift bin
-allocations dynamically as seasonal demand changes.
+Purchase Order generation, threshold-based replenishment, physical bin capacity tracking, geographically sorted Pick
+Tickets, and Cycle Count Books are now built. Next on the inventory control roadmap is seasonal space reallocation on
+top of the warehouse mapping layer, allowing staff to shift bin allocations dynamically as seasonal demand changes.
 
 ### Role-Based Access Control (RBAC)
 This application is growing into a full Warehouse Management System (WMS), meaning it could theoretically be used by
