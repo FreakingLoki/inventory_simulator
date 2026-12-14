@@ -1,0 +1,312 @@
+"""
+Unit Tests for Inventory Audit Ledger & Cycle Count Books (`auditing.py`).
+
+Covers immutable transaction ledger logging/filtering, strategy-based Cycle Count
+Book generation (`RANDOM`, `ZONE`, `ABC`) with geographical bin sorting, blind vs.
+visible count protection, resumable execution with variance/shrinkage tracking,
+cancellation safeguards, audit summaries, and interactive menu routing.
+"""
+
+from unittest.mock import patch
+import auditing
+
+
+def _seed_slotted_and_sales_catalog(mock_db):
+    """Seed 5 SKUs with warehouse bins and historical sales for strategy testing."""
+    cursor = mock_db.cursor()
+    cursor.executescript("""
+        INSERT INTO products (
+            product_id, brand_id, sub_category_id, product_name, sub_type,
+            unit, unit_price, base_cost, avg_freight_cost, units_per_pallet
+        )
+        VALUES
+            (100002, 1, 1, 'Trim Piece', 'Snow White', 'PC', 20.0, 10.0, 2.0, 50),
+            (100003, 1, 1, 'Corner Post', 'Slate', 'PC', 30.0, 15.0, 3.0, 40),
+            (100004, 1, 1, 'Soffit Panel', 'White', 'Square', 180.0, 100.0, 10.0, 20),
+            (100005, 1, 1, 'Unslotted Item', 'Gray', 'PC', 15.0, 8.0, 1.0, 50);
+
+        INSERT INTO inventory_status (
+            product_id, quantity_on_hand, quantity_allocated,
+            quantity_incoming, expected_restock_date, reorder_point
+        )
+        VALUES
+            (100002, 50, 0, 0, NULL, 20),
+            (100003, 40, 25, 0, NULL, 20),
+            (100004, 30, 0, 0, NULL, 20),
+            (100005, 15, 0, 0, NULL, 20);
+
+        INSERT INTO warehouse_locations (
+            location_id, building, floor, room, aisle, rack, level,
+            location_type, pallet_capacity, barcode
+        )
+        VALUES
+            (1, 'MAIN', 'FL1', 'DRY', 'B', '10', 'L1', 'Pick', 2, 'MAIN-FL1-DRY-B-10-L1'),
+            (2, 'MAIN', 'FL1', 'DRY', 'A', '10', 'L1', 'Pick', 2, 'MAIN-FL1-DRY-A-10-L1'),
+            (3, 'MAIN', 'FL1', 'DRY', 'A', '2', 'L1', 'Pick', 2, 'MAIN-FL1-DRY-A-2-L1'),
+            (4, 'ANNEX', 'FL1', 'DRY', 'C', '1', 'L1', 'Storage', 4, 'ANNEX-FL1-DRY-C-1-L1');
+
+        INSERT INTO product_locations (product_id, location_id, is_primary_pick, max_unit_capacity)
+        VALUES
+            (100001, 1, 1, 40),
+            (100002, 2, 1, 100),
+            (100003, 3, 1, 80),
+            (100004, 4, 0, 80);
+
+        -- Sales history for ABC ranking:
+        -- 100004: $3,600 (SHIPPED) -> Class A (top 1 of 5 = 20%)
+        -- 100001: $2,520 (SHIPPED) -> Class B
+        -- 100002: $400   (SHIPPED) -> Class B
+        -- 100003: $10,000 CANCELLED (must be ignored!) -> $0 -> Class C
+        INSERT INTO customers (account_number, customer_name, credit_limit, unpaid_balance)
+        VALUES (0, 'GUEST', 0.0, 0.0);
+
+        INSERT INTO orders (invoice_number, account_number, order_date, order_status, shipped_date)
+        VALUES
+            (1001, 0, '2026-11-01', 'SHIPPED', '2026-11-01'),
+            (1002, 0, '2026-11-02', 'CANCELLED', NULL);
+
+        INSERT INTO order_items (invoice_number, product_id, quantity, price_at_sale, cost_at_sale)
+        VALUES
+            (1001, 100004, 20, 180.0, 110.0),
+            (1001, 100001, 10, 252.0, 165.0),
+            (1001, 100002, 20, 20.0, 12.0),
+            (1002, 100003, 333, 30.0, 18.0);
+    """)
+    mock_db.commit()
+
+
+def test_transaction_ledger_logging_and_filters(mock_db, capsys):
+    """Verify `log_inventory_transaction()`, `get_inventory_transactions()`, and filters."""
+    auditing.display_transaction_ledger()
+    assert "No matching inventory transactions" in capsys.readouterr().out
+
+    cursor = mock_db.cursor()
+    auditing.log_inventory_transaction(
+        cursor, 100001, 'po_receive', 20, 67, 87, reference_id='PO-5001', notes='Truck delivery'
+    )
+    auditing.log_inventory_transaction(
+        cursor, 100001, 'ORDER_SHIP', -5, 87, 82, reference_id='INV-1001', notes='Shipped order'
+    )
+    mock_db.commit()
+
+    all_rows = auditing.get_inventory_transactions()
+    assert len(all_rows) == 2
+    assert all_rows[0]['transaction_type'] == 'ORDER_SHIP'
+    assert all_rows[1]['transaction_type'] == 'PO_RECEIVE'
+
+    ship_only = auditing.get_inventory_transactions(product_id=100001, transaction_type='order_ship')
+    assert len(ship_only) == 1
+    assert ship_only[0]['reference_id'] == 'INV-1001'
+
+    auditing.display_transaction_ledger(product_id=100001)
+    out = capsys.readouterr().out
+    assert "PO-5001" in out
+    assert "INV-1001" in out
+
+    # Invalid product_id filter handles cleanly
+    assert auditing.get_inventory_transactions(product_id='bad') == []
+
+
+def test_create_books_strategies_and_geo_sorting(mock_db, capsys):
+    """Verify RANDOM, ZONE, ABC strategies, validation guards, and numeric rack geo-sorting."""
+    _seed_slotted_and_sales_catalog(mock_db)
+
+    # Validation guards
+    assert auditing.create_cycle_count_book('BAD_STRAT') is None
+    assert auditing.create_cycle_count_book('RANDOM', count=0) is None
+    assert auditing.create_cycle_count_book('RANDOM', count=True) is None
+    assert auditing.create_cycle_count_book('ABC', abc_class='Z') is None
+    assert auditing.create_cycle_count_book('ZONE', building='NOPE') is None
+
+    # ZONE strategy on Aisle A -> Rack 2 (#100003) MUST come before Rack 10 (#100002)!
+    zone_id = auditing.create_cycle_count_book('ZONE', building='main', aisle='a')
+    header_z, lines_z = auditing.get_book_details(zone_id)
+    assert header_z['strategy'] == 'ZONE'
+    assert header_z['blind_mode'] == 1
+    assert [l['product_id'] for l in lines_z] == [100003, 100002]
+
+    # RANDOM strategy across all 5 SKUs -> numeric geo order with Unslotted (#100005) last
+    rand_id = auditing.create_cycle_count_book('RANDOM', book_name='Full Floor Audit', count=10, blind_mode=False)
+    header_r, lines_r = auditing.get_book_details(rand_id)
+    assert header_r['book_name'] == 'Full Floor Audit'
+    assert header_r['blind_mode'] == 0
+    assert [l['product_id'] for l in lines_r] == [100004, 100003, 100002, 100001, 100005]
+
+    # ABC strategy Class A -> picks highest non-cancelled revenue SKU (#100004), ignores CANCELLED #100003
+    abc_a = auditing.create_cycle_count_book('ABC', count=5, abc_class='A')
+    _, lines_a = auditing.get_book_details(abc_a)
+    assert [l['product_id'] for l in lines_a] == [100004]
+
+    # ABC strategy Class B -> picks #100001 and #100002 sorted geographically (Aisle A #100002 before Aisle B #100001)
+    abc_b = auditing.create_cycle_count_book('ABC', count=5, abc_class='B')
+    _, lines_b = auditing.get_book_details(abc_b)
+    assert [l['product_id'] for l in lines_b] == [100002, 100001]
+
+
+def test_blind_vs_visible_display_and_resumable_execution(mock_db, capsys):
+    """Verify blind count masking, pause/resume execution, variance reconciliation, and ledger sync."""
+    _seed_slotted_and_sales_catalog(mock_db)
+
+    # Create a blind ZONE book covering MAIN Aisle A (#100003 Rack 2, #100002 Rack 10)
+    book_id = auditing.create_cycle_count_book('ZONE', building='MAIN', aisle='A', blind_mode=True)
+    auditing.display_book_details(book_id)
+    blind_sheet = capsys.readouterr().out
+    assert "[BLIND]" in blind_sheet
+    assert "80" not in blind_sheet  # capacity not system stock; neither 40 nor 50 expected shown as expected
+
+    # Execute interactively via prompt, handle bad/negative input, count #100003=20 (< 25 allocated!), then pause 'q'
+    with patch('builtins.input', side_effect=[str(book_id), 'abc', '-2', '20', 'q']):
+        assert auditing.execute_cycle_count_book() is True
+
+    partial_out = capsys.readouterr().out
+    assert "System On-Hand" not in partial_out  # Blind mode hides system stock during execution
+    assert "below allocated stock (25)" in partial_out
+    assert "Pausing Cycle Count Book" in partial_out
+
+    header_mid, lines_mid = auditing.get_book_details(book_id)
+    assert header_mid['status'] == 'OPEN'
+    assert lines_mid[0]['counted_qty'] == 20
+    assert lines_mid[0]['expected_qty'] == 40
+    assert lines_mid[0]['variance'] == -20
+    assert lines_mid[0]['unit_landed_cost'] == 18.0  # 15 + 3
+    assert lines_mid[1]['counted_qty'] is None
+
+    # Resume and skip first (''), wait first is already counted so pending is only #100002 -> match 50!
+    with patch('builtins.input', side_effect=['50']):
+        assert auditing.execute_cycle_count_book(book_id) is True
+
+    done_out = capsys.readouterr().out
+    assert "COMPLETED" in done_out
+    assert "Session Accuracy: 100.0%" in done_out
+
+    header_done, _ = auditing.get_book_details(book_id)
+    assert header_done['status'] == 'COMPLETED'
+    assert header_done['completed_at'] is not None
+
+    # Verify inventory_status updated to 20 for #100003 and BOOK_COUNT ledger row created
+    cursor = mock_db.cursor()
+    cursor.execute("SELECT quantity_on_hand FROM inventory_status WHERE product_id = 100003")
+    assert cursor.fetchone()[0] == 20
+    txns = auditing.get_inventory_transactions(product_id=100003, transaction_type='BOOK_COUNT')
+    assert len(txns) == 1
+    assert txns[0]['quantity_delta'] == -20
+    assert txns[0]['reference_id'] == f"BOOK-{book_id}"
+
+    # Verify completed book now reveals all counts & dollar variance (-$360.00)
+    auditing.display_book_details(book_id)
+    final_sheet = capsys.readouterr().out
+    assert "[BLIND]" not in final_sheet
+    assert "Count Accuracy: 50.0% (1/2 exact)" in final_sheet
+    assert "$-360.00" in final_sheet
+
+    # Visible-mode book shows system on-hand before counting and handles surplus variance
+    vis_id = auditing.create_cycle_count_book('ABC', count=1, abc_class='A', blind_mode=False)
+    auditing.display_book_details(vis_id)
+    assert "[BLIND]" not in capsys.readouterr().out
+    with patch('builtins.input', side_effect=['35']):  # #100004 was 30 -> +5 surplus @ $110 = +$550
+        assert auditing.execute_cycle_count_book(vis_id) is True
+    assert "System On-Hand: 30" in capsys.readouterr().out
+
+    # Audit summary & book directory checks
+    auditing.display_cycle_count_books('ALL')
+    auditing.display_audit_summary()
+    summary_out = capsys.readouterr().out
+    assert "Surplus           : +5 units ($550.00)" in summary_out
+    assert "Shrinkage         : -20 units (-$360.00)" in summary_out
+    assert "Net Variance ($)  : $+190.00" in summary_out
+    assert "BOOK_COUNT" in summary_out
+
+
+def test_book_guards_and_cancellation(mock_db, capsys):
+    """Verify execution/cancellation validation guards on invalid, missing, paused, and completed books."""
+    assert auditing.execute_cycle_count_book('abc') is False
+    assert auditing.execute_cycle_count_book(9999) is False
+    assert auditing.cancel_cycle_count_book('abc') is False
+    assert auditing.cancel_cycle_count_book(9999) is False
+    auditing.display_book_details(9999)
+    auditing.display_cycle_count_books('OPEN')
+
+    _seed_slotted_and_sales_catalog(mock_db)
+    b1 = auditing.create_cycle_count_book('ZONE', building='MAIN', aisle='A')
+
+    # Pausing with zero recorded counts leaves book OPEN and returns False
+    with patch('builtins.input', side_effect=['', 'q']):
+        assert auditing.execute_cycle_count_book(b1) is False
+
+    # Cancel uncounted OPEN book -> succeeds
+    assert auditing.cancel_cycle_count_book(b1) is True
+    assert auditing.cancel_cycle_count_book(b1) is False
+    assert auditing.execute_cycle_count_book(b1) is False
+
+    # Partially counted OPEN book cannot be cancelled
+    b2 = auditing.create_cycle_count_book('ZONE', building='MAIN', aisle='A')
+    with patch('builtins.input', side_effect=['40', 'q']):
+        assert auditing.execute_cycle_count_book(b2) is True
+    assert auditing.cancel_cycle_count_book(b2) is False
+    assert "physical counts have already been recorded" in capsys.readouterr().out
+
+
+def test_generate_book_interactive_and_menu(mock_db, capsys):
+    """Verify `generate_book_interactive()` and `auditing_menu()` dispatch all options cleanly."""
+    _seed_slotted_and_sales_catalog(mock_db)
+
+    # Guard paths in generate_book_interactive
+    with patch('builtins.input', side_effect=['bad']):
+        assert auditing.generate_book_interactive() is None
+    with patch('builtins.input', side_effect=['01', '-1']):
+        assert auditing.generate_book_interactive() is None
+    with patch('builtins.input', side_effect=['03', 'Z']):
+        assert auditing.generate_book_interactive() is None
+    with patch('builtins.input', side_effect=['01', '2', 'maybe']):
+        assert auditing.generate_book_interactive() is None
+
+    # Valid interactive books: Random visible + ABC defaults
+    with patch('builtins.input', side_effect=['01', '2', 'n', 'My Random Sheet']):
+        b1 = auditing.generate_book_interactive()
+    assert b1 is not None
+    h1, l1 = auditing.get_book_details(b1)
+    assert h1['book_name'] == 'My Random Sheet'
+    assert h1['blind_mode'] == 0
+    assert len(l1) == 2
+
+    with patch('builtins.input', side_effect=['03', '', '', '', '']):
+        b2 = auditing.generate_book_interactive()
+    assert b2 is not None
+
+    # Menu routing tests
+    menu_inputs = [
+        '01', '02', '03',
+        '04', '1',
+        '05',
+        '06', '1', 'n',
+        '06', '1', 'y',
+        '07', '100001', 'BOOK_COUNT',
+        '08', '',
+        '08', '100001',
+        '09',
+        'bad', '99',
+    ]
+    with patch('builtins.input', side_effect=menu_inputs), \
+         patch('auditing.generate_book_interactive') as m1, \
+         patch('auditing.display_cycle_count_books') as m_books, \
+         patch('auditing.display_book_details') as m4, \
+         patch('auditing.execute_cycle_count_book') as m5, \
+         patch('auditing.cancel_cycle_count_book') as m6, \
+         patch('auditing.display_transaction_ledger') as m_ledger, \
+         patch('auditing.display_audit_summary') as m9:
+        auditing.auditing_menu()
+
+    m1.assert_called_once()
+    assert m_books.call_args_list[0].args == ('OPEN',)
+    assert m_books.call_args_list[1].args == ('ALL',)
+    m4.assert_called_once_with('1')
+    m5.assert_called_once()
+    m6.assert_called_once_with('1')
+    assert m_ledger.call_args_list[0].kwargs == {'product_id': '100001', 'transaction_type': 'BOOK_COUNT'}
+    assert m_ledger.call_args_list[1].kwargs == {'product_id': '100001'}
+    m9.assert_called_once()
+
+    out = capsys.readouterr().out
+    assert "Cancellation aborted" in out
+    assert "Product ID is required" in out
+    assert "Invalid selection" in out
