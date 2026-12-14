@@ -11,6 +11,7 @@ order cancellation with allocation release and ledger refunds (`cancel_order()`)
 
 import sqlite3
 from datetime import datetime
+import auditing
 import database
 
 
@@ -235,12 +236,24 @@ def fulfill_order(invoice_number):
 
         # Deduct physical stock and release soft allocations for every line item
         for item in items:
+            qty_before = int(item['quantity_on_hand'])
+            qty_int = int(round(item['quantity']))
             cursor.execute("""
                 UPDATE inventory_status
                 SET quantity_on_hand = quantity_on_hand - ?,
                     quantity_allocated = MAX(0, quantity_allocated - ?)
                 WHERE product_id = ?
             """, (item['quantity'], item['quantity'], item['product_id']))
+            auditing.log_inventory_transaction(
+                cursor,
+                item['product_id'],
+                'ORDER_SHIP',
+                -qty_int,
+                qty_before,
+                qty_before - qty_int,
+                reference_id=f"INV-{invoice_number}",
+                notes=f"Shipped invoice #{invoice_number}",
+            )
 
         ship_date = datetime.now().strftime('%Y-%m-%d')
         cursor.execute("""

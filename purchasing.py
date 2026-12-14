@@ -16,6 +16,7 @@ stock replenishment:
 
 import sqlite3
 from datetime import datetime, timedelta
+import auditing
 import database
 
 
@@ -804,6 +805,11 @@ def receive_purchase_order(po_number=None):
         # Apply line receipts, on-hand increments, and moving-average freight updates atomically
         for po_item_id, product_id, qty in receipts:
             cursor.execute("""
+                SELECT quantity_on_hand FROM inventory_status WHERE product_id = ?
+            """, (product_id,))
+            qty_before = int(cursor.fetchone()[0] or 0)
+
+            cursor.execute("""
                 UPDATE po_items
                 SET quantity_received = quantity_received + ?
                 WHERE po_item_id = ?
@@ -814,6 +820,17 @@ def receive_purchase_order(po_number=None):
                 SET quantity_on_hand = quantity_on_hand + ?
                 WHERE product_id = ?
             """, (qty, product_id))
+
+            auditing.log_inventory_transaction(
+                cursor,
+                product_id,
+                'PO_RECEIVE',
+                qty,
+                qty_before,
+                qty_before + qty,
+                reference_id=f"PO-{po_id}",
+                notes=f"PO dock receipt ({po['brand_name']})",
+            )
 
             if freight_bill > 0:
                 cursor.execute("""

@@ -8,6 +8,7 @@ deletions (preventing removal of SKUs with historical invoices).
 """
 
 import sqlite3
+import auditing
 import database
 import warehouse
 
@@ -158,6 +159,18 @@ def add_product():
                 INSERT INTO inventory_status (product_id, quantity_on_hand, quantity_incoming, expected_restock_date)
                 VALUES (?, ?, ?, ?)
             """, (new_product_id, qty_on_hand, qty_incoming, restock_date))
+
+        if qty_on_hand > 0:
+            auditing.log_inventory_transaction(
+                cursor,
+                new_product_id,
+                'INITIAL_STOCK',
+                qty_on_hand,
+                0,
+                qty_on_hand,
+                reference_id="CATALOG-ADD",
+                notes="Initial stock on product creation",
+            )
 
         connection.commit()
         print(f"\n[SUCCESS] '{product_name} ({sub_type})' successfully added as Catalog ID #{new_product_id}.")

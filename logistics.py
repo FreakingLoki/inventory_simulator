@@ -9,6 +9,7 @@ manual physical cycle-count reconciliations.
 
 import sqlite3
 from datetime import datetime
+import auditing
 import database
 import purchasing
 
@@ -133,9 +134,11 @@ def receive_po():
     cursor = connection.cursor()
 
     try:
-        # Look up the product's currently scheduled incoming pipeline
-        cursor.execute("SELECT quantity_incoming, expected_restock_date FROM inventory_status WHERE product_id = ?",
-                       (product_id,))
+        # Look up the product's currently scheduled incoming pipeline and on-hand total
+        cursor.execute(
+            "SELECT quantity_incoming, expected_restock_date, quantity_on_hand FROM inventory_status WHERE product_id = ?",
+            (product_id,),
+        )
         result = cursor.fetchone()
 
         if not result:
@@ -154,11 +157,12 @@ def receive_po():
         """, (product_id,))
         open_po_lines = cursor.fetchall()
 
+        qty_before = int(result[2] or 0)
         if open_po_lines:
             incoming = sum(row[2] - row[3] for row in open_po_lines)
             restock_date = open_po_lines[0][4]
         else:
-            incoming, restock_date = result
+            incoming, restock_date, _ = result
 
         if incoming <= 0:
             print(f"[-] No incoming stock expected for Product {product_id}.")
@@ -234,6 +238,16 @@ def receive_po():
                     WHERE product_id = ?
                 """, (received_qty, product_id))
                 purchasing.sync_incoming_pipeline(cursor, product_id)
+                auditing.log_inventory_transaction(
+                    cursor,
+                    product_id,
+                    'PO_RECEIVE',
+                    received_qty,
+                    qty_before,
+                    qty_before + received_qty,
+                    reference_id=",".join(f"PO-{num}" for num in touched_pos),
+                    notes="FIFO dock delivery receipt",
+                )
 
                 if received_qty < incoming:
                     print(
@@ -260,6 +274,16 @@ def receive_po():
                         WHERE product_id = ?
                     """, (received_qty, product_id))
                     print(f"[SUCCESS] Shipment fully received! {received_qty} units added.")
+                auditing.log_inventory_transaction(
+                    cursor,
+                    product_id,
+                    'PO_RECEIVE',
+                    received_qty,
+                    qty_before,
+                    qty_before + received_qty,
+                    reference_id="DIRECT-RECEIPT",
+                    notes="Direct dock delivery receipt",
+                )
             connection.commit()
         except ValueError:
             print("Invalid input. Must be a whole number.")
@@ -310,6 +334,16 @@ def cycle_count():
             if new_stock != current_stock:
                 cursor.execute("UPDATE inventory_status SET quantity_on_hand = ? WHERE product_id = ?",
                                (new_stock, product_id))
+                auditing.log_inventory_transaction(
+                    cursor,
+                    product_id,
+                    'CYCLE_COUNT',
+                    new_stock - current_stock,
+                    current_stock,
+                    new_stock,
+                    reference_id="MANUAL",
+                    notes="Manual single-item cycle count",
+                )
                 connection.commit()
                 print(f"[SUCCESS] Inventory adjusted by {new_stock - current_stock} units. New total: {new_stock}")
             else:

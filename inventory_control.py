@@ -2,9 +2,11 @@
 Inventory Control CLI Menu Orchestrator.
 
 Provides the interactive Inventory Management submenu routing between catalog
-CRUD operations (`catalog.py`) and warehouse stock logistics (`logistics.py`).
+CRUD operations (`catalog.py`), warehouse stock logistics (`logistics.py`),
+and auditing / cycle count books (`auditing.py`).
 """
 
+import auditing
 import catalog
 import logistics
 
@@ -30,6 +32,7 @@ def inventory_management_menu():
         print("09: Remove Sub-Category")
         print("10: Quick Stock & Restock ETA Check")
         print("11: Update Product Pricing & Cost")
+        print("12: Inventory Auditing & Cycle Count Books")
         print("99: Return to Main Menu")
 
         choice = input("\nEnter Selection: ")
@@ -56,6 +59,8 @@ def inventory_management_menu():
                 logistics.check_stock_status()
             case '11':
                 catalog.update_product_pricing()
+            case '12':
+                auditing.auditing_menu()
             case '99':
                 break
             case _:

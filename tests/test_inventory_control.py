@@ -10,8 +10,8 @@ import inventory_control
 
 
 def test_inventory_management_menu_routes_all_options(capsys):
-    """Verify `inventory_management_menu()` dispatches options 01-11, invalid selection, and 99."""
-    inputs = ['01', '02', '03', '04', '05', '06', '07', '08', '09', '10', '11', 'bad', '99']
+    """Verify `inventory_management_menu()` dispatches options 01-12, invalid selection, and 99."""
+    inputs = ['01', '02', '03', '04', '05', '06', '07', '08', '09', '10', '11', '12', 'bad', '99']
     with patch('builtins.input', side_effect=inputs), \
          patch('catalog.view_product') as m1, \
          patch('logistics.receive_po') as m2, \
@@ -23,9 +23,10 @@ def test_inventory_management_menu_routes_all_options(capsys):
          patch('catalog.remove_category') as m8, \
          patch('catalog.remove_sub_category') as m9, \
          patch('logistics.check_stock_status') as m10, \
-         patch('catalog.update_product_pricing') as m11:
+         patch('catalog.update_product_pricing') as m11, \
+         patch('auditing.auditing_menu') as m12:
         inventory_control.inventory_management_menu()
 
-    for m in (m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11):
+    for m in (m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12):
         m.assert_called_once()
     assert "Invalid selection" in capsys.readouterr().out

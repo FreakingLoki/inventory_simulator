@@ -310,3 +310,70 @@ def test_generate_book_interactive_and_menu(mock_db, capsys):
     assert "Cancellation aborted" in out
     assert "Product ID is required" in out
     assert "Invalid selection" in out
+
+
+def test_automatic_ledger_hooks_across_wms_modules(mock_db):
+    """Verify catalog, purchasing, logistics, and fulfillment automatically write audit transactions."""
+    import catalog
+    import fulfillment
+    import logistics
+    import purchasing
+
+    # 1. catalog.add_product() logs INITIAL_STOCK when initial quantity > 0
+    with patch('builtins.input', side_effect=[
+        'Vertex Premium', 'Siding', 'Hero', 'Ledger Siding',
+        'White', 'Square', '250.0', '150.0', '40', '0', '20', '', 'n'
+    ]):
+        catalog.add_product()
+
+    txns_add = auditing.get_inventory_transactions(product_id=100002, transaction_type='INITIAL_STOCK')
+    assert len(txns_add) == 1
+    assert (txns_add[0]['quantity_delta'], txns_add[0]['quantity_before'], txns_add[0]['quantity_after']) == (40, 0, 40)
+    assert txns_add[0]['reference_id'] == 'CATALOG-ADD'
+
+    # 2. purchasing.receive_purchase_order() logs PO_RECEIVE
+    po_num = purchasing.create_purchase_order(
+        1, [{'product_id': 100002, 'quantity_ordered': 15}], '2030-07-01'
+    )
+    with patch('builtins.input', side_effect=['10', '0']):
+        assert purchasing.receive_purchase_order(po_num) is True
+
+    txns_po = auditing.get_inventory_transactions(product_id=100002, transaction_type='PO_RECEIVE')
+    assert len(txns_po) == 1
+    assert (txns_po[0]['quantity_delta'], txns_po[0]['quantity_before'], txns_po[0]['quantity_after']) == (10, 40, 50)
+    assert txns_po[0]['reference_id'] == f"PO-{po_num}"
+
+    # 3. logistics.receive_po() logs PO_RECEIVE (FIFO reference PO-#)
+    with patch('builtins.input', side_effect=['100002', '5', '0']):
+        logistics.receive_po()
+    txns_fifo = auditing.get_inventory_transactions(product_id=100002, transaction_type='PO_RECEIVE')
+    assert len(txns_fifo) == 2
+    assert (txns_fifo[0]['quantity_delta'], txns_fifo[0]['quantity_before'], txns_fifo[0]['quantity_after']) == (5, 50, 55)
+    assert txns_fifo[0]['reference_id'] == f"PO-{po_num}"
+
+    # 4. logistics.cycle_count() logs CYCLE_COUNT with reference_id MANUAL
+    with patch('builtins.input', side_effect=['100002', '52']):
+        logistics.cycle_count()
+    txns_cc = auditing.get_inventory_transactions(product_id=100002, transaction_type='CYCLE_COUNT')
+    assert len(txns_cc) == 1
+    assert (txns_cc[0]['quantity_delta'], txns_cc[0]['quantity_before'], txns_cc[0]['quantity_after']) == (-3, 55, 52)
+    assert txns_cc[0]['reference_id'] == 'MANUAL'
+
+    # 5. fulfillment.fulfill_order() logs negative ORDER_SHIP delta
+    cursor = mock_db.cursor()
+    cursor.executescript("""
+        INSERT INTO customers (account_number, customer_name, credit_limit, unpaid_balance)
+        VALUES (0, 'GUEST', 0.0, 0.0);
+        INSERT INTO orders (invoice_number, account_number, order_date, order_status)
+        VALUES (2001, 0, '2026-12-13', 'ALLOCATED');
+        INSERT INTO order_items (invoice_number, product_id, quantity, price_at_sale, cost_at_sale)
+        VALUES (2001, 100002, 12, 250.0, 150.0);
+        UPDATE inventory_status SET quantity_allocated = 12 WHERE product_id = 100002;
+    """)
+    mock_db.commit()
+
+    assert fulfillment.fulfill_order(2001) is True
+    txns_ship = auditing.get_inventory_transactions(product_id=100002, transaction_type='ORDER_SHIP')
+    assert len(txns_ship) == 1
+    assert (txns_ship[0]['quantity_delta'], txns_ship[0]['quantity_before'], txns_ship[0]['quantity_after']) == (-12, 52, 40)
+    assert txns_ship[0]['reference_id'] == 'INV-2001'
