@@ -10,45 +10,13 @@ smart inventory shortage alerts with expected restock ETAs.
 import math
 import sqlite3
 import database
+import estimators
 
-# --- Industry-Standard Material Coverage & Estimation Constants ---
-# Used by calculate_site_specific() to translate physical job-site dimensions
-# into exact hero product quantities and accessory multipliers.
-
-SIDING_FACTORS = {
-    "stick_length": 12.5,         # Standard linear feet per piece of trim/channel
-    "window_j_ft": 13.0,          # Average linear feet of J-Channel per window opening
-    "window_finish_ft": 3.0,      # Average linear feet of Finish Trim per window
-    "door_j_ft": 16.5,            # Average linear feet of J-Channel per door opening
-    "gable_pitch_mult": 1.25,     # Pitch multiplier converting gable base width to slope length
-    "sqft_per_square": 100.0,     # 1 "Square" of siding covers 100 sq ft
-    "corner_post_length": 10.0,   # Standard length (ft) of a corner post
-    "avg_wall_height": 9.0        # Assumed average wall height (ft) for corner post counts
-}
-
-ROOFING_FACTORS = {
-    "bundle_per_square": 3.0,     # Standard 3 bundles of shingles per 100 sq ft square
-    "ridge_cap_coverage": 30.0,   # Linear feet covered per bundle of ridge cap
-    "starter_coverage": 100.0,    # Linear feet covered per roll/bundle of shingle starter
-    "ice_water_sqft": 200.0,      # Square feet covered per roll of Ice & Water Shield
-    "ice_water_width_ft": 3.0,    # Width (ft) of a single course of Ice & Water Shield
-    "underlayment_sqft": 1000.0,  # Square feet covered per roll of synthetic underlayment
-    "sqft_per_square": 100.0      # 1 "Square" of roofing covers 100 sq ft
-}
-
-SHEETROCK_FACTORS = {
-    "sqft_per_panel": 32.0,       # Standard 4x8 drywall sheet covers 32 sq ft
-    "tape_coverage": 50.0,        # Sq ft of wall coverage per roll of mesh tape
-    "screws_sqft_per_pound": 150, # Sq ft covered per box/pound of drywall screws
-    "mud_sqft_per_pail": 600      # Sq ft covered per bucket/pail of joint compound
-}
-
-INSULATION_FACTORS = {
-    "sqft_per_bag": 50.0,         # Sq ft covered per bag of batt/loose insulation
-    "sqft_per_board": 32.0,       # Sq ft covered per rigid foamboard sheet
-    "sqft_per_roll": 100.0,       # Sq ft covered per roll of poly barrier or fabric backing
-    "sqft_per_wire_box": 200      # Sq ft supported per box of insulation support wires
-}
+# Re-export factor dictionaries from estimators.py for backward compatibility
+SIDING_FACTORS = estimators.SIDING_FACTORS
+ROOFING_FACTORS = estimators.ROOFING_FACTORS
+SHEETROCK_FACTORS = estimators.SHEETROCK_FACTORS
+INSULATION_FACTORS = estimators.INSULATION_FACTORS
 
 
 def display_quote(hero, quantity, accessories, warnings=None):
@@ -119,144 +87,46 @@ def get_calculation_mode():
 
 def get_site_specs(category):
     """
-    Collect category-specific job-site measurements from the user.
-
-    Prompts only for the physical dimensions relevant to the selected product
-    category (e.g., openings/corners for Siding, ridges/eaves/valleys for
-    Roofing, or total square footage for Sheetrock and Insulation).
+    Collect category-specific job-site measurements via the registered estimator.
 
     Args:
         category (str): Top-level product category name.
 
     Returns:
-        dict: Key-value mapping of numeric site measurements (defaulting to 0
-              when left blank).
+        dict: Key-value mapping of numeric site measurements, or `{}` if no
+              site-specific estimator is registered for `category`.
     """
-    specs = {}
-    if category == "Siding":
-        print("\n--- Siding Site Details ---")
-        specs['windows'] = int(input("Number of Windows: ") or 0)
-        specs['doors'] = int(input("Number of Doors: ") or 0)
-        specs['foundation_ft'] = float(input("Total Foundation Linear Feet: ") or 0)
-        specs['gable_width'] = float(input("Total Width of Gable Bases (ft): ") or 0)
-        specs['outside_corners'] = int(input("Number of Outside Corners: ") or 0)
-        specs['inside_corners'] = int(input("Number of Inside Corners: ") or 0)
-        specs['total_wall_sqft'] = float(input("Total Wall Square Footage: ") or 0)
-    elif category == "Roofing":
-        print("\n--- Roofing Site Details ---")
-        specs['ridges_ft'] = float(input("Total Linear Feet of Ridges: ") or 0)
-        specs['eaves_ft'] = float(input("Total Linear Feet of Eaves: ") or 0)
-        specs['rakes_ft'] = float(input("Total Linear Feet of Rakes: ") or 0)
-        specs['valleys_ft'] = float(input("Total Linear Feet of Valleys: ") or 0)
-        specs['total_sqft'] = float(input("Total Roof Square Footage (Deck Area): ") or 0)
-    elif category in ["Sheetrock", "Insulation"]:
-        print(f"\n--- {category} Site Details ---")
-        specs['total_sqft'] = float(input("Total Square Feet: ") or 0)
-    return specs
+    estimator = estimators.get_estimator(category)
+    return estimator.prompt_specs() if estimator else {}
 
 
 def calculate_site_specific(category, hero_qty):
     """
-    Compute hero quantity and per-hero accessory multipliers from site specs.
+    Compute hero quantity and per-hero accessory multipliers via the Estimator Registry.
 
-    Gathers job-site measurements via `get_site_specs()`, derives the required
-    hero product count if not already provided, and converts exact accessory
-    unit requirements into normalized multipliers (`accessory_units / hero_qty`)
-    so downstream quote display and order submission use a uniform data shape.
+    Delegates measurement prompting and calculation to the registered
+    `BaseEstimator` strategy in `estimators.py`. Categories without a registered
+    site-specific estimator return `(0, {})` with a helpful fallback message.
 
     Args:
-        category (str): Product category ('Siding', 'Roofing', 'Sheetrock', or 'Insulation').
+        category (str): Product category name.
         hero_qty (float | None): Pre-determined hero quantity, or None to derive
-                                 from the entered square footage.
+                                 from the entered job-site measurements.
 
     Returns:
-        tuple[float, dict[str, float]]: (final_hero_qty, calculated_results)
-            where `calculated_results` maps each accessory sub-category name to
-            its normalized quantity multiplier.
+        tuple[float, dict[str, float]]: `(final_hero_qty, calculated_results)`
+            mapping each accessory sub-category name to its quantity multiplier.
     """
-    specs = get_site_specs(category)
-    calculated_results = {}
-    final_hero_qty = hero_qty
+    estimator = estimators.get_estimator(category)
+    if not estimator:
+        print(
+            f"[!] No site-specific estimator is registered for category '{category}'. "
+            "Use Standard BOM, Custom, or Standalone mode."
+        )
+        return 0, {}
 
-    if category == "Siding":
-        # Derive squares of siding from total wall area if hero_qty wasn't supplied
-        if final_hero_qty is None:
-            final_hero_qty = math.ceil(specs['total_wall_sqft'] / SIDING_FACTORS['sqft_per_square'])
-        if final_hero_qty <= 0:
-            print("[!] Total wall square footage must be greater than zero.")
-            return 0, {}
-
-        # J-Channel covers windows, doors, and sloped gable edges
-        total_j_ft = (specs['windows'] * SIDING_FACTORS['window_j_ft']) + (
-                    specs['doors'] * SIDING_FACTORS['door_j_ft']) + (
-                                 specs['gable_width'] * SIDING_FACTORS['gable_pitch_mult'])
-        calculated_results['J-Channel'] = math.ceil(total_j_ft / SIDING_FACTORS['stick_length']) / final_hero_qty
-
-        # Finish Trim covers window sills/tops and top-of-wall perimeter
-        calculated_results['Finish Trim'] = math.ceil(
-            ((specs['windows'] * SIDING_FACTORS['window_finish_ft']) + specs['foundation_ft']) / SIDING_FACTORS[
-                'stick_length']) / final_hero_qty
-
-        # Corner posts scale by wall height relative to standard post length
-        posts = math.ceil(SIDING_FACTORS['avg_wall_height'] / SIDING_FACTORS['corner_post_length'])
-        calculated_results['Outside Corner Post'] = (specs['outside_corners'] * posts) / final_hero_qty
-        calculated_results['Inside Corner Post'] = (specs['inside_corners'] * posts) / final_hero_qty
-
-        # Starter Strip runs along the foundation perimeter
-        calculated_results['Starter Strip'] = math.ceil(
-            specs['foundation_ft'] / SIDING_FACTORS['stick_length']) / final_hero_qty
-
-    elif category == "Roofing":
-        # Convert roof deck square footage into shingle bundles (3 bundles per square)
-        if final_hero_qty is None:
-            final_hero_qty = math.ceil(
-                (specs['total_sqft'] / ROOFING_FACTORS['sqft_per_square']) * ROOFING_FACTORS['bundle_per_square'])
-        if final_hero_qty <= 0:
-            print("[!] Total roof square footage must be greater than zero.")
-            return 0, {}
-
-        calculated_results['Ridge Cap'] = math.ceil(
-            specs['ridges_ft'] / ROOFING_FACTORS['ridge_cap_coverage']) / final_hero_qty
-        calculated_results['Shingle Starter'] = math.ceil(
-            (specs['eaves_ft'] + specs['rakes_ft']) / ROOFING_FACTORS['starter_coverage']) / final_hero_qty
-
-        # Ice & Water Shield: 2 courses (6 ft) along eaves plus 1 course (3 ft) in valleys
-        total_ice_water_sqft = (specs['eaves_ft'] * 6.0) + (specs['valleys_ft'] * 3.0)
-        calculated_results['Ice and Water Shield'] = math.ceil(
-            total_ice_water_sqft / ROOFING_FACTORS['ice_water_sqft']) / final_hero_qty
-
-        # Synthetic Underlayment covers the remaining roof deck not covered by Ice & Water
-        remaining_area = max(0, specs['total_sqft'] - total_ice_water_sqft)
-        calculated_results['Synthetic Underlayment'] = math.ceil(
-            remaining_area / ROOFING_FACTORS['underlayment_sqft']) / final_hero_qty
-
-    elif category == "Sheetrock":
-        if final_hero_qty is None:
-            final_hero_qty = math.ceil(specs['total_sqft'] / SHEETROCK_FACTORS['sqft_per_panel'])
-        if final_hero_qty <= 0:
-            print("[!] Total square footage must be greater than zero.")
-            return 0, {}
-        calculated_results['Screws'] = math.ceil(
-            specs['total_sqft'] / SHEETROCK_FACTORS['screws_sqft_per_pound']) / final_hero_qty
-        calculated_results['Mud'] = math.ceil(
-            specs['total_sqft'] / SHEETROCK_FACTORS['mud_sqft_per_pail']) / final_hero_qty
-        calculated_results['Tape'] = math.ceil(
-            specs['total_sqft'] / SHEETROCK_FACTORS['tape_coverage']) / final_hero_qty
-
-    elif category == "Insulation":
-        if final_hero_qty is None:
-            final_hero_qty = math.ceil(specs['total_sqft'] / INSULATION_FACTORS['sqft_per_bag'])
-        if final_hero_qty <= 0:
-            print("[!] Total square footage must be greater than zero.")
-            return 0, {}
-        calculated_results['6-mil Poly Vapor Barrier'] = math.ceil(
-            specs['total_sqft'] / INSULATION_FACTORS['sqft_per_roll']) / final_hero_qty
-        calculated_results['Insulation Fabric Backing'] = math.ceil(
-            specs['total_sqft'] / INSULATION_FACTORS['sqft_per_roll']) / final_hero_qty
-        calculated_results['Insulation Support Wires'] = math.ceil(
-            specs['total_sqft'] / INSULATION_FACTORS['sqft_per_wire_box']) / final_hero_qty
-
-    return final_hero_qty, calculated_results
+    specs = estimator.prompt_specs()
+    return estimator.estimate(specs, hero_qty)
 
 
 def rebuild_stock_warnings(hero, quantity, accessories):
