@@ -349,3 +349,48 @@ def test_kit_rules_crud_display_and_menu(mock_db, capsys):
     assert "not found" in menu_out
     assert "Invalid selection" in menu_out
 
+
+def test_cart_helpers_merge_warnings_and_display(mock_db, capsys):
+    """Verify cart helpers fetch SKUs, merge duplicates, compute totals/ATP alerts, and display cleanly."""
+    _seed_siding_accessory(mock_db, prod_id=100002, on_hand=15, allocated=5, incoming=10, restock_date='2030-05-01')
+
+    cart = quotes.create_empty_cart()
+    quotes.display_cart(cart)
+    assert "Cart is empty" in capsys.readouterr().out
+
+    hero = quotes.fetch_product_for_cart(100001)
+    acc = quotes.fetch_product_for_cart(100002)
+    assert quotes.fetch_product_for_cart(999999) is None
+
+    # Invalid quantity guards
+    assert quotes.add_line_to_cart(cart, hero, 0) is False
+    assert quotes.add_line_to_cart(cart, hero, True) is False
+    assert quotes.add_line_to_cart(cart, None, 2) is False
+
+    # Add standalone accessory, then merge a package containing the same SKU
+    assert quotes.add_line_to_cart(cart, acc, 5, package_label="Standalone") is True
+    pkg = {
+        'hero': hero,
+        'quantity': 4,
+        'accessories': [dict(acc, quantity_multiplier=2.0)],  # 8 units
+    }
+    assert quotes.add_package_to_cart(cart, pkg) == 2
+
+    # #100002 merged: 5 + 8 = 13 > 10 available (15 - 5) -> ATP alert triggered!
+    assert len(cart['items']) == 2
+    merged_acc = next(i for i in cart['items'] if i['id'] == 100002)
+    assert merged_acc['quantity'] == 13.0
+    assert "Standalone" in merged_acc['package_label']
+    assert "Double-4 Siding Package" in merged_acc['package_label']
+    assert len(cart['warnings']) == 1
+    assert "Need 13, only 10 available" in cart['warnings'][0]
+    assert "10 arriving 2030-05-01" in cart['warnings'][0]
+
+    # Total: 4 * 252.0 + 13 * 17.5 = 1008.0 + 227.5 = 1235.5
+    assert quotes.calculate_cart_total(cart) == 1235.5
+
+    quotes.display_cart(cart)
+    out = capsys.readouterr().out
+    assert "1,235.50" in out
+    assert "STOCK ALERTS" in out
+

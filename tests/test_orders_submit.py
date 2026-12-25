@@ -125,3 +125,43 @@ def test_submit_order_guest_creates_reserved_guest_account(mock_db):
     order_row = cursor.fetchone()
     assert order_row == (0,)
 
+
+def test_submit_order_multi_line_cart(mock_db):
+    """Verify submitting a mixed multi-line cart locks landed costs and allocates every SKU on one invoice."""
+    cursor = mock_db.cursor()
+    cursor.executescript("""
+        INSERT INTO products (product_id, brand_id, sub_category_id, product_name, sub_type, unit, unit_price, base_cost, avg_freight_cost)
+        VALUES (200001, 1, 1, 'Spray Foam Can', 'Universal', 'Can', 20.0, 10.0, 2.0);
+        INSERT INTO inventory_status (product_id, quantity_on_hand, quantity_allocated, quantity_incoming, expected_restock_date)
+        VALUES (200001, 50, 0, 0, NULL);
+    """)
+    mock_db.commit()
+
+    cart = {
+        'items': [
+            {
+                'id': 100001, 'name': 'Double-4 Siding', 'price': 252.0,
+                'base_cost': 150.0, 'avg_freight_cost': 15.0, 'quantity': 4,
+            },
+            {
+                'id': 200001, 'name': 'Spray Foam Can', 'price': 20.0,
+                'base_cost': 10.0, 'avg_freight_cost': 2.0, 'quantity': 6,
+            },
+            {
+                'id': 200001, 'name': 'Spray Foam Can', 'price': 20.0,
+                'base_cost': 10.0, 'avg_freight_cost': 2.0, 'quantity': 4,
+            },
+        ]
+    }
+    customer = {'account_number': 1001, 'unpaid_balance': 0.0}
+    orders.submit_order(cart, customer, 1208.0, datetime.now().strftime('%Y-%m-%d'))
+
+    cursor.execute("SELECT product_id, quantity, price_at_sale, cost_at_sale FROM order_items ORDER BY product_id")
+    rows = cursor.fetchall()
+    assert rows == [
+        (100001, 4.0, 252.0, 165.0),
+        (200001, 10.0, 20.0, 12.0),  # Merged 6 + 4
+    ]
+    cursor.execute("SELECT product_id, quantity_allocated FROM inventory_status ORDER BY product_id")
+    assert cursor.fetchall() == [(100001, 4), (200001, 10)]
+

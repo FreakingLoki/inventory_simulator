@@ -192,28 +192,23 @@ def test_order_history_manager_flows(mock_db, capsys):
 # --- Interactive Quote Flow & Action Gates Tests ---
 
 def test_start_quote_flow_guards_and_delegation(capsys):
-    """Verify `start_quote_flow()` validates Product ID, warns on missing customer, and delegates Guest."""
-    # Blank product ID
-    with patch('builtins.input', side_effect=['']):
-        orders.start_quote_flow()
-    assert "Invalid Product ID" in capsys.readouterr().out
-
-    # Invalid customer account number warns and returns without calling generate_quote
-    with patch('builtins.input', side_effect=['100001', '9999']), \
+    """Verify `start_quote_flow()` warns on missing customer and delegates Guest cart to `handle_cart_actions()`."""
+    # Invalid customer account number warns and returns without opening a cart
+    with patch('builtins.input', side_effect=['9999']), \
          patch('customers.find_customer', return_value=None), \
-         patch('quotes.generate_quote') as mock_gen:
+         patch('orders.handle_cart_actions') as mock_cart_actions:
         orders.start_quote_flow()
     assert "Customer Account #9999 not found" in capsys.readouterr().out
-    mock_gen.assert_not_called()
+    mock_cart_actions.assert_not_called()
 
-    # Valid Guest ('0') delegates to generate_quote and handle_quote_actions
-    fake_quote = {'hero': {'id': 100001, 'price': 252.0}, 'quantity': 2, 'accessories': "None", 'warnings': []}
-    with patch('builtins.input', side_effect=['100001', '0']), \
-         patch('quotes.generate_quote', return_value=fake_quote) as mock_gen, \
-         patch('orders.handle_quote_actions') as mock_actions:
+    # Valid Guest ('0') initializes an empty cart and delegates to handle_cart_actions
+    with patch('builtins.input', side_effect=['0']), \
+         patch('orders.handle_cart_actions') as mock_cart_actions:
         orders.start_quote_flow()
-    mock_gen.assert_called_once_with('100001')
-    mock_actions.assert_called_once_with(fake_quote, None)
+    mock_cart_actions.assert_called_once()
+    cart_arg, cust_arg = mock_cart_actions.call_args.args
+    assert cart_arg == {'items': [], 'warnings': []}
+    assert cust_arg is None
 
 
 def test_handle_quote_actions_gates_and_discard(mock_db, capsys):
@@ -301,3 +296,67 @@ def test_modify_quote_updates_quantities_removes_accessories_and_refreshes_warni
     assert updated['quantity'] == 50.0
     assert updated['accessories'] == "None"
     assert updated['warnings'] == []
+
+
+def test_cart_feasibility_aggregates_duplicate_skus():
+    """Verify multi-line cart feasibility sums repeated SKU quantities across lines."""
+    empty_ok, _, empty_msg = orders.check_order_feasibility({'items': []})
+    assert empty_ok is False
+    assert "no line items" in empty_msg
+
+    # Two lines for #100001: 60 + 40 = 100 > 87 available, <= 87 + 62 incoming -> DELAY REQUIRED
+    cart = {
+        'items': [
+            {'id': 100001, 'name': 'Double-4 Siding', 'quantity': 60, 'inventory': 87, 'allocated': 0, 'incoming': 62, 'restock_date': '2030-04-28'},
+            {'id': 100001, 'name': 'Double-4 Siding', 'quantity': 40, 'inventory': 87, 'allocated': 0, 'incoming': 62, 'restock_date': '2030-04-28'},
+        ]
+    }
+    possible, order_date, status = orders.check_order_feasibility(cart)
+    assert possible is True
+    assert status == "DELAY REQUIRED"
+    assert order_date == '2030-04-28'
+
+
+def test_handle_cart_actions_multi_item_checkout_and_editing(mock_db, capsys):
+    """Verify `handle_cart_actions()` supports standalone + package items, editing, removal, and submit."""
+    cursor = mock_db.cursor()
+    cursor.executescript("""
+        INSERT INTO categories (category_id, category_name) VALUES (2, 'Ceiling Tiles');
+        INSERT INTO sub_categories (sub_category_id, category_id, sub_category_name) VALUES (2, 2, 'Tile');
+        INSERT INTO products (product_id, brand_id, sub_category_id, product_name, sub_type, unit, unit_price, base_cost, avg_freight_cost, units_per_pallet)
+        VALUES (200001, 1, 2, 'Acoustic Tile', 'White', 'Carton', 40.0, 22.0, 3.0, 24);
+        INSERT INTO inventory_status (product_id, quantity_on_hand, quantity_allocated, quantity_incoming, expected_restock_date)
+        VALUES (200001, 30, 0, 0, NULL);
+    """)
+    mock_db.commit()
+
+    import quotes
+    cart = quotes.create_empty_cart()
+    fake_pkg = {
+        'hero': quotes.fetch_product_for_cart(100001),
+        'quantity': 5,
+        'accessories': "None",
+    }
+
+    inputs = [
+        '05',            # Guard: cannot submit empty cart
+        '01', '200001', '4',  # Add standalone Acoustic Tile x4 ($160)
+        '02', '100001',       # Add Siding package x5 ($1,260) via mocked generate_quote
+        '03', '1', '6',       # Edit line 1 (Acoustic Tile) -> 6 ($240)
+        '04', '2',            # Remove line 2 (Siding)
+        '02', '100001',       # Re-add Siding package x5 ($1,260)
+        '05',                 # Submit order (total = $1,500) -> Guest checkout
+    ]
+    with patch('builtins.input', side_effect=inputs), \
+         patch('quotes.generate_quote', return_value=fake_pkg):
+        orders.handle_cart_actions(cart, None)
+
+    out = capsys.readouterr().out
+    assert "Cannot submit an empty cart" in out
+    assert "Added 4 Carton of Acoustic Tile" in out
+    assert "Updated Acoustic Tile to 6" in out
+    assert "Removed Double-4 Siding" in out
+    assert "Invoice #1001 successfully logged" in out
+
+    cursor.execute("SELECT product_id, quantity FROM order_items WHERE invoice_number = 1001 ORDER BY product_id")
+    assert cursor.fetchall() == [(100001, 5.0), (200001, 6.0)]

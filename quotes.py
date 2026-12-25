@@ -665,3 +665,230 @@ def manage_kit_rules_menu():
                 break
             case _:
                 print("Invalid selection.")
+
+
+# --- Unified Multi-Line Quote & Order Cart Helpers ---
+
+def fetch_product_for_cart(product_id):
+    """
+    Fetch any catalog SKU (hero, accessory, or standalone item) for cart entry.
+
+    Args:
+        product_id (int | str): Product Catalog ID.
+
+    Returns:
+        dict | None: Product profile with pricing, landed cost inputs, and live
+                     inventory status, or None if not found or on DB error.
+    """
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        cursor.execute("""
+            SELECT p.product_id as id, b.brand_name as brand, c.category_name as category,
+                   sc.sub_category_name as sub_category, p.product_name as name,
+                   p.sub_type, p.unit, p.unit_price as price,
+                   p.base_cost, p.avg_freight_cost,
+                   i.quantity_on_hand as inventory, i.quantity_allocated as allocated,
+                   i.quantity_incoming as incoming, i.expected_restock_date as restock_date
+            FROM products p
+            JOIN brands b ON p.brand_id = b.brand_id
+            JOIN sub_categories sc ON p.sub_category_id = sc.sub_category_id
+            JOIN categories c ON sc.category_id = c.category_id
+            JOIN inventory_status i ON p.product_id = i.product_id
+            WHERE p.product_id = ?
+        """, (product_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+    except sqlite3.Error as e:
+        print(f"Database Error: {e}")
+        return None
+    finally:
+        if connection:
+            connection.close()
+
+
+def quote_to_cart_lines(quote_data, package_label=None):
+    """
+    Convert a single-hero `quote_data` payload into normalized cart line dicts.
+
+    Rounds accessory quantities up via `math.ceil` and tags every line with
+    `package_label` so invoices and carts remain easy to audit.
+
+    Args:
+        quote_data (dict): Payload produced by `generate_quote()`.
+        package_label (str | None): Optional package tag; defaults to `'<Hero> Package'`.
+
+    Returns:
+        list[dict]: Normalized cart line dictionaries.
+    """
+    hero = quote_data['hero']
+    qty = float(quote_data['quantity'])
+    hero_label = hero.get('name') or f"Item #{hero['id']}"
+    tag = package_label or f"{hero_label} Package"
+
+    lines = [dict(hero, quantity=qty, package_label=tag)]
+    accessories = quote_data.get('accessories')
+    if accessories and accessories != "None":
+        for acc in accessories:
+            acc_qty = math.ceil(qty * acc['quantity_multiplier'])
+            if acc_qty > 0:
+                lines.append(dict(acc, quantity=acc_qty, package_label=tag))
+    return lines
+
+
+def rebuild_cart_warnings(cart_items):
+    """
+    Compute Available-To-Promise (ATP) stock alerts across an entire multi-line cart.
+
+    Aggregates total requested quantity per `product_id` so shared SKUs across
+    multiple packages or standalone lines are validated against unallocated stock.
+
+    Args:
+        cart_items (list[dict]): Line dictionaries in `cart['items']`.
+
+    Returns:
+        list[str]: Formatted stock alert messages (empty when all lines are covered).
+    """
+    grouped = {}
+    for item in cart_items:
+        pid = int(item['id'])
+        if pid not in grouped:
+            grouped[pid] = {'item': item, 'needed': 0.0}
+        grouped[pid]['needed'] += float(item['quantity'])
+
+    warnings = []
+    for entry in grouped.values():
+        item = entry['item']
+        needed = entry['needed']
+        on_hand = item['inventory']
+        allocated = item.get('allocated', 0)
+        avail = max(0, on_hand - allocated)
+        if needed > avail:
+            msg = (
+                f"ITEM #{item['id']} {item['name']} - Need {needed:g}, only {avail} available "
+                f"({on_hand} on hand, {allocated} allocated)."
+            )
+            incoming = item.get('incoming') or 0
+            if int(incoming) > 0:
+                msg += f" ({incoming} arriving {item.get('restock_date')})"
+            warnings.append(msg)
+    return warnings
+
+
+def create_empty_cart():
+    """Return a fresh multi-line quote/order cart container."""
+    return {'items': [], 'warnings': []}
+
+
+def add_line_to_cart(cart, product_dict, quantity, package_label=None):
+    """
+    Add or merge a SKU line into a multi-line cart and refresh ATP warnings.
+
+    If `product_dict['id']` already exists in `cart['items']`, quantities are
+    summed and distinct package labels are joined with `', '`.
+
+    Args:
+        cart (dict): Active cart dict (`{'items': [...], 'warnings': [...]}`).
+        product_dict (dict): Product dictionary (e.g., from `fetch_product_for_cart()`).
+        quantity (float | int): Positive quantity to add.
+        package_label (str | None): Optional package source label.
+
+    Returns:
+        bool: True if added/merged cleanly, False on invalid quantity or item.
+    """
+    if not product_dict or 'id' not in product_dict:
+        print("[!] Invalid product record.")
+        return False
+    if isinstance(quantity, bool):
+        print("[!] Quantity must be a positive number.")
+        return False
+    try:
+        qty = float(quantity)
+    except (TypeError, ValueError):
+        print("[!] Quantity must be a positive number.")
+        return False
+    if qty <= 0:
+        print("[!] Quantity must be greater than zero.")
+        return False
+
+    target_id = int(product_dict['id'])
+    label = (package_label or "Standalone").strip()
+
+    for existing in cart['items']:
+        if int(existing['id']) == target_id:
+            existing['quantity'] = float(existing['quantity']) + qty
+            existing_labels = [p.strip() for p in (existing.get('package_label') or "").split(",") if p.strip()]
+            if label and label not in existing_labels:
+                existing_labels.append(label)
+                existing['package_label'] = ", ".join(existing_labels)
+            cart['warnings'] = rebuild_cart_warnings(cart['items'])
+            return True
+
+    new_line = dict(product_dict)
+    new_line['id'] = target_id
+    new_line['quantity'] = qty
+    new_line['package_label'] = label
+    cart['items'].append(new_line)
+    cart['warnings'] = rebuild_cart_warnings(cart['items'])
+    return True
+
+
+def add_package_to_cart(cart, quote_data, package_label=None):
+    """
+    Convert an estimated job package into cart lines and merge them into `cart`.
+
+    Returns:
+        int: Number of package lines added or merged.
+    """
+    lines = quote_to_cart_lines(quote_data, package_label=package_label)
+    added = 0
+    for line in lines:
+        if add_line_to_cart(cart, line, line['quantity'], package_label=line.get('package_label')):
+            added += 1
+    return added
+
+
+def calculate_cart_total(cart):
+    """Compute the rounded monetary grand total across all lines in `cart`."""
+    return round(
+        sum(float(item['price']) * float(item['quantity']) for item in cart.get('items', [])),
+        2,
+    )
+
+
+def display_cart(cart):
+    """Render a formatted multi-line Quote/Order Cart table with stock alerts."""
+    items = cart.get('items', [])
+    print("\n" + "=" * 98)
+    print(f"{'QUOTE / ORDER CART':^98}")
+    print("=" * 98)
+    if not items:
+        print("  [Cart is empty — add a standalone SKU or estimated job package to begin.]")
+        print("=" * 98 + "\n")
+        return
+
+    print(
+        f"{'#':>2} | {'SKU':<7} | {'Item':<30} | {'Qty':>6} | {'Unit':<7} | "
+        f"{'Unit $':>9} | {'Line Total':>11} | {'Package'}"
+    )
+    print("-" * 98)
+    for idx, item in enumerate(items, start=1):
+        desc = f"{item.get('name', '')} ({item.get('sub_type', '')})"[:30]
+        line_total = float(item['price']) * float(item['quantity'])
+        pkg = (item.get('package_label') or "Standalone")[:18]
+        print(
+            f"{idx:>2} | {item['id']:<7} | {desc:<30} | {item['quantity']:>6g} | "
+            f"{str(item.get('unit', ''))[:7]:<7} | ${float(item['price']):>8,.2f} | "
+            f"${line_total:>10,.2f} | {pkg}"
+        )
+    print("-" * 98)
+    print(f"{'Grand Total:':>78} ${calculate_cart_total(cart):>11,.2f}")
+
+    warnings = cart.get('warnings') or []
+    if warnings:
+        print("\n" + "!" * 20 + " STOCK ALERTS " + "!" * 20)
+        for msg in warnings:
+            print(msg)
+        print("!" * 54)
+    print("=" * 98 + "\n")

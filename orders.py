@@ -35,14 +35,47 @@ def get_next_invoice_number():
     return result + 1 if result else 1001
 
 
+def normalize_order_lines(order_payload):
+    """
+    Normalize either a Multi-Line Cart or a legacy single-hero quote into aggregated lines.
+
+    Combines duplicate `product_id` entries so ATP feasibility validation and
+    soft-allocation updates always reflect total SKU demand across the order.
+
+    Args:
+        order_payload (dict): Cart payload (`{'items': [...]}`) or legacy quote
+                              payload (`{'hero': ..., 'quantity': ..., 'accessories': ...}`).
+
+    Returns:
+        list[dict]: Aggregated line item dicts keyed with `id`, `name`, `inventory`,
+                    `allocated`, `incoming`, `restock_date`, `price`, `base_cost`,
+                    `avg_freight_cost`, and summed `quantity`.
+    """
+    if 'items' in order_payload:
+        raw_lines = order_payload['items']
+    else:
+        raw_lines = quotes.quote_to_cart_lines(order_payload)
+
+    merged = {}
+    for line in raw_lines:
+        pid = int(line['id'])
+        if pid in merged:
+            merged[pid]['quantity'] = float(merged[pid]['quantity']) + float(line['quantity'])
+        else:
+            copied = dict(line)
+            copied['id'] = pid
+            copied['quantity'] = float(line['quantity'])
+            merged[pid] = copied
+    return list(merged.values())
+
+
 def check_order_feasibility(quote_data):
     """
-    Evaluate whether an order can be allocated immediately, delayed, or rejected.
+    Evaluate whether an order (cart or single-hero quote) can be allocated now, delayed, or rejected.
 
-    Computes Available-To-Promise (ATP) stock by subtracting already-allocated
-    units from on-hand stock (`available = inventory - allocated`) and comparing
-    required quantities for the hero item and every accessory against
-    `available` and `available + incoming`:
+    Computes Available-To-Promise (ATP) stock per aggregated SKU by subtracting
+    already-allocated units from on-hand stock (`available = inventory - allocated`)
+    and comparing required quantities against `available` and `available + incoming`:
     - If any item exceeds `available + incoming`, the order is rejected.
     - If any item exceeds `available` alone but is covered by `incoming`, the
       order requires a delay and the fulfillment date is pushed to the latest
@@ -50,7 +83,7 @@ def check_order_feasibility(quote_data):
     - Otherwise, the order is ready for immediate fulfillment today.
 
     Args:
-        quote_data (dict): Quote payload returned by `quotes.generate_quote()`.
+        quote_data (dict): Cart payload (`{'items': [...]}`) or legacy quote dict.
 
     Returns:
         tuple[bool, str | None, str]:
@@ -58,43 +91,33 @@ def check_order_feasibility(quote_data):
             - order_date (str | None): ISO date ('YYYY-MM-DD') of fulfillment, or None if rejected.
             - status_msg (str): 'READY NOW', 'DELAY REQUIRED', or a detailed 'REJECTED: ...' reason.
     """
+    lines = normalize_order_lines(quote_data)
+    if not lines:
+        return False, None, "REJECTED: Order contains no line items."
+
     latest_restock_date = datetime.now()
     requires_delay = False
-    hero = quote_data['hero']
-    hero_needed = quote_data['quantity']
-    hero_allocated = hero.get('allocated', 0)
-    hero_available = hero['inventory'] - hero_allocated
-    hero_incoming = hero['incoming'] or 0
 
-    # Evaluate hero product unallocated availability and incoming ATP pipeline
-    if hero_needed > hero_available:
-        if not hero_incoming or hero_needed > (hero_available + hero_incoming):
-            return False, None, (
-                f"REJECTED: '{hero['name']}' requires {hero_needed}, but warehouse only has "
-                f"{max(0, hero_available)} available ({hero['inventory']} on hand, {hero_allocated} allocated) "
-                f"and {hero_incoming} incoming."
+    for item in lines:
+        needed = item['quantity']
+        allocated = item.get('allocated', 0)
+        available = item['inventory'] - allocated
+        incoming = item.get('incoming') or 0
+
+        if needed > available:
+            if not incoming or needed > (available + incoming):
+                return False, None, (
+                    f"REJECTED: '{item['name']}' requires {needed:g}, but warehouse only has "
+                    f"{max(0, available)} available ({item['inventory']} on hand, {allocated} allocated) "
+                    f"and {incoming} incoming."
+                )
+            requires_delay = True
+            item_date = (
+                datetime.strptime(item['restock_date'], '%Y-%m-%d')
+                if item.get('restock_date')
+                else datetime.now()
             )
-        requires_delay = True
-        hero_date = datetime.strptime(hero['restock_date'], '%Y-%m-%d') if hero['restock_date'] else datetime.now()
-        latest_restock_date = max(latest_restock_date, hero_date)
-
-    # Evaluate each accessory's unallocated availability and track the latest bottleneck ETA
-    if quote_data['accessories'] != "None":
-        for acc in quote_data['accessories']:
-            acc_needed = math.ceil(quote_data['quantity'] * acc['quantity_multiplier'])
-            acc_allocated = acc.get('allocated', 0)
-            acc_available = acc['inventory'] - acc_allocated
-            acc_incoming = acc['incoming'] or 0
-            if acc_needed > acc_available:
-                if not acc_incoming or acc_needed > (acc_available + acc_incoming):
-                    return False, None, (
-                        f"REJECTED: '{acc['name']}' requires {acc_needed}, but warehouse only has "
-                        f"{max(0, acc_available)} available ({acc['inventory']} on hand, {acc_allocated} allocated) "
-                        f"and {acc_incoming} incoming."
-                    )
-                requires_delay = True
-                acc_date = datetime.strptime(acc['restock_date'], '%Y-%m-%d') if acc['restock_date'] else datetime.now()
-                latest_restock_date = max(latest_restock_date, acc_date)
+            latest_restock_date = max(latest_restock_date, item_date)
 
     if requires_delay:
         return True, latest_restock_date.strftime('%Y-%m-%d'), "DELAY REQUIRED"
@@ -105,24 +128,25 @@ def submit_order(quote_data, customer, grand_total, order_date):
     """
     Atomically persist an allocated order, soft-reserve stock, and bill the customer.
 
-    Within a single SQLite transaction (with foreign keys enabled):
+    Supports both Multi-Line Carts (`{'items': [...]}`) and legacy single-hero
+    quote dictionaries via `normalize_order_lines()`. Within one transaction:
     1. Creates the invoice header in `orders` with `order_status = 'ALLOCATED'`.
-    2. Inserts hero and accessory line items into `order_items`, permanently
-       locking in both `price_at_sale` and fully landed `cost_at_sale`
-       (`base_cost + avg_freight_cost`) for accurate historical gross profit reporting.
-    3. Soft-allocates stock by incrementing `inventory_status.quantity_allocated`
-       without touching physical `quantity_on_hand` or `quantity_incoming`
-       (physical stock is deducted later upon truck loading via `fulfillment.py`).
+    2. Inserts every line item into `order_items`, locking in both
+       `price_at_sale` and fully landed `cost_at_sale` (`base_cost + avg_freight_cost`).
+    3. Soft-allocates stock by incrementing `inventory_status.quantity_allocated`.
     4. Adds `grand_total` to the customer's `unpaid_balance` if not a Guest order.
 
-    Rolls back the entire transaction if any database error occurs.
-
     Args:
-        quote_data (dict): Quote payload containing hero, quantity, and accessories.
+        quote_data (dict): Cart payload or legacy hero quote dict.
         customer (dict | None): Customer record dict, or None for Guest checkouts.
         grand_total (float): Total dollar value of the finalized order.
         order_date (str): Target fulfillment/order date in 'YYYY-MM-DD' format.
     """
+    lines = normalize_order_lines(quote_data)
+    if not lines:
+        print("[!] Cannot submit an empty order.")
+        return
+
     connection = database.get_connection()
     cursor = connection.cursor()
     invoice_nbr = get_next_invoice_number()
@@ -143,43 +167,21 @@ def submit_order(quote_data, customer, grand_total, order_date):
             (invoice_nbr, acct_num, order_date)
         )
 
-        def allocate_inventory(item_id, qty_needed):
-            """
-            Soft-allocate required units without deducting physical on-hand stock.
-
-            Args:
-                item_id (int): Product ID to soft-reserve.
-                qty_needed (float | int): Quantity to add to `quantity_allocated`.
-            """
+        # 2. Log every normalized line item with locked POS price/landed cost and soft-allocate stock
+        for item in lines:
+            prod_id = int(item['id'])
+            qty_needed = item['quantity']
+            landed_cost = float(item.get('base_cost', 0.0)) + float(item.get('avg_freight_cost', 0.0))
+            cursor.execute(
+                "INSERT INTO order_items (invoice_number, product_id, quantity, price_at_sale, cost_at_sale) VALUES (?, ?, ?, ?, ?)",
+                (invoice_nbr, prod_id, qty_needed, item['price'], landed_cost)
+            )
             cursor.execute(
                 "UPDATE inventory_status SET quantity_allocated = quantity_allocated + ? WHERE product_id = ?",
-                (qty_needed, item_id)
+                (qty_needed, prod_id)
             )
 
-        # 2. Log the hero product line item with locked-in POS price and landed cost
-        hero_id = int(quote_data['hero']['id'])
-        hero_landed_cost = quote_data['hero']['base_cost'] + quote_data['hero']['avg_freight_cost']
-        cursor.execute(
-            "INSERT INTO order_items (invoice_number, product_id, quantity, price_at_sale, cost_at_sale) VALUES (?, ?, ?, ?, ?)",
-            (invoice_nbr, hero_id, quote_data['quantity'], quote_data['hero']['price'], hero_landed_cost)
-        )
-        allocate_inventory(hero_id, quote_data['quantity'])
-
-        # 3. Log each accessory line item and soft-allocate its inventory
-        if quote_data['accessories'] != "None":
-            for acc in quote_data['accessories']:
-                acc_id = int(acc['id'])
-                qty_needed = math.ceil(quote_data['quantity'] * acc['quantity_multiplier'])
-                # Lock in the accessory's fully landed cost at point of sale
-                acc_landed_cost = acc['base_cost'] + acc['avg_freight_cost']
-
-                cursor.execute(
-                    "INSERT INTO order_items (invoice_number, product_id, quantity, price_at_sale, cost_at_sale) VALUES (?, ?, ?, ?, ?)",
-                    (invoice_nbr, acc_id, qty_needed, acc['price'], acc_landed_cost)
-                )
-                allocate_inventory(acc_id, qty_needed)
-
-        # 4. Update the customer's unpaid balance ledger (skipped for Guest checkouts)
+        # 3. Update the customer's unpaid balance ledger (skipped for Guest checkouts)
         if customer:
             cursor.execute("UPDATE customers SET unpaid_balance = unpaid_balance + ? WHERE account_number = ?",
                            (grand_total, acct_num))
@@ -363,21 +365,144 @@ def handle_quote_actions(quote_data, customer=None):
                     break
 
 
+def handle_cart_actions(cart, customer=None):
+    """
+    Interactive multi-line quote/order builder allowing standalone SKUs and estimator packages.
+
+    Supports mixing any catalog items (e.g., ceiling tiles, spray foam, corrugated panels)
+    with full kit/site-estimated packages on one invoice, enforcing customer credit,
+    aggregated ATP feasibility, and push-date confirmation before submission.
+
+    Args:
+        cart (dict): Active cart dictionary created by `quotes.create_empty_cart()`.
+        customer (dict | None): Associated customer record, or None for Guest.
+    """
+    while True:
+        quotes.display_cart(cart)
+        grand_total = quotes.calculate_cart_total(cart)
+
+        print(f" --- Customer: {customer['customer_name'] if customer else 'Guest'} ---")
+        print("01: Add Standalone Product (Any SKU)")
+        print("02: Add Estimated Job Package (Kit / Site Estimator)")
+        print("03: Edit Line Item Quantity")
+        print("04: Remove Line Item")
+        print("05: Submit and Finalize Order")
+        print("06: Discard Quote / Cart")
+
+        choice = input("\nEnter Selection: ").strip()
+        match choice:
+            case '01':
+                prod_id = input("Enter Product ID: ").strip()
+                product = quotes.fetch_product_for_cart(prod_id)
+                if not product:
+                    print(f"[!] Product ID '{prod_id}' not found.")
+                    continue
+                try:
+                    qty = float(input(f"Enter quantity of {product['unit']}s: ").strip())
+                except ValueError:
+                    print("[!] Invalid numeric quantity.")
+                    continue
+                if quotes.add_line_to_cart(cart, product, qty, package_label="Standalone"):
+                    print(f"[SUCCESS] Added {qty:g} {product['unit']} of {product['name']} to cart.")
+
+            case '02':
+                prod_id = input("Enter Main / Hero Product ID for package: ").strip()
+                if not prod_id:
+                    print("[!] Invalid Product ID.")
+                    continue
+                pkg_quote = quotes.generate_quote(prod_id)
+                if pkg_quote:
+                    count = quotes.add_package_to_cart(cart, pkg_quote)
+                    print(f"[SUCCESS] Added/merged {count} package line(s) into cart.")
+
+            case '03':
+                if not cart['items']:
+                    print("[!] Cart is empty.")
+                    continue
+                try:
+                    sel = int(input("Select line # to edit: ").strip())
+                    if not (1 <= sel <= len(cart['items'])):
+                        print("[!] Selection out of range.")
+                        continue
+                    new_qty = float(input(f"Enter new quantity for {cart['items'][sel - 1]['name']} (0 to remove): ").strip())
+                    if new_qty < 0:
+                        print("[!] Quantity cannot be negative.")
+                        continue
+                    if new_qty == 0:
+                        removed = cart['items'].pop(sel - 1)
+                        print(f"[SUCCESS] Removed {removed['name']} from cart.")
+                    else:
+                        cart['items'][sel - 1]['quantity'] = new_qty
+                        print(f"[SUCCESS] Updated {cart['items'][sel - 1]['name']} to {new_qty:g}.")
+                    cart['warnings'] = quotes.rebuild_cart_warnings(cart['items'])
+                except ValueError:
+                    print("[!] Invalid numeric entry.")
+
+            case '04':
+                if not cart['items']:
+                    print("[!] Cart is empty.")
+                    continue
+                try:
+                    sel = int(input("Select line # to remove: ").strip())
+                    if not (1 <= sel <= len(cart['items'])):
+                        print("[!] Selection out of range.")
+                        continue
+                    removed = cart['items'].pop(sel - 1)
+                    cart['warnings'] = quotes.rebuild_cart_warnings(cart['items'])
+                    print(f"[SUCCESS] Removed {removed['name']} from cart.")
+                except ValueError:
+                    print("[!] Invalid numeric entry.")
+
+            case '05':
+                if not cart['items']:
+                    print("[!] Cannot submit an empty cart. Add at least one item.")
+                    continue
+
+                # Gate 1: Customer credit limit verification
+                if customer:
+                    allowed, message = customers.check_credit_status(customer, grand_total)
+                    if not allowed:
+                        print(f"\n{message}")
+                        continue
+
+                # Gate 2: Aggregated ATP stock feasibility across all lines
+                is_possible, order_date, status_msg = check_order_feasibility(cart)
+                if not is_possible:
+                    print(f"\n[!] ORDER BLOCKED: {status_msg}\nPlease modify quantities or discard the cart.")
+                    continue
+
+                # Gate 3: Confirm push order date when waiting on incoming POs
+                if order_date != datetime.now().strftime('%Y-%m-%d'):
+                    print(
+                        f"\n[!] INVENTORY SHORTAGE: This order exceeds current on-hand stock.\n"
+                        f"The earliest we can fulfill this entire order is: {order_date}"
+                    )
+                    if input("Would you like to reserve this stock and push the order date? (y/n): ").lower() != 'y':
+                        print("Order cancelled by user.")
+                        continue
+
+                submit_order(cart, customer, grand_total, order_date)
+                break
+
+            case '06':
+                if input("Are you sure you'd like to discard this cart? (y/n): ").lower() == 'y':
+                    print("Cart discarded.")
+                    break
+
+            case _:
+                print("Invalid selection.")
+
+
 def start_quote_flow():
     """
-    Initiate the end-to-end interactive quote-to-order workflow.
+    Initiate the interactive multi-line Quote / New Order workflow.
 
-    Prompts for a target hero Product ID and optional Customer Account Number
-    (or 0 for Guest), delegates calculation to `quotes.generate_quote()`, and
-    hands off the resulting quote payload to `handle_quote_actions()`.
+    Prompts for a Customer Account Number (or 0/blank for Guest), initializes
+    an empty multi-line cart, and hands off to `handle_cart_actions()` so the
+    user can combine standalone SKUs and estimated job packages on one invoice.
     """
-    product_id = input("Enter Product ID: ").strip()
-    if not product_id:
-        print("Invalid Product ID.")
-        return
     print("\n ----- Customer Selection -----")
     account_number = input("Enter Customer Account Number or 0 for Guest: ").strip()
-    # Resolve registered customer profile; treat '0' or blank input as a Guest checkout
     if account_number and account_number != "0":
         current_customer = customers.find_customer(account_number)
         if not current_customer:
@@ -386,9 +511,8 @@ def start_quote_flow():
     else:
         current_customer = None
 
-    quote_data = quotes.generate_quote(product_id)
-    if quote_data:
-        handle_quote_actions(quote_data, current_customer)
+    cart = quotes.create_empty_cart()
+    handle_cart_actions(cart, current_customer)
 
 
 def get_invoice_data(invoice_number):

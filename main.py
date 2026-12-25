@@ -28,7 +28,7 @@ def main_menu():
     while True:
         # Render the top-level application navigation options
         print(f"\n ----- Main Menu -----")
-        print("01: Generate A Quote")
+        print("01: Build Quote / New Order")
         print("02: List Hero Products")
         print("03: List All Products")
         print("04: View Order History")
