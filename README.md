@@ -140,6 +140,19 @@ system quantities on open sheets and during floor execution, with an optional vi
 mid-book (`q`) and resuming safely, computes count accuracy % and landed dollar shrinkage/surplus, and warns when
 physical stock drops below active soft allocations.
 
+### Business Analysis & KPI Dashboard
+To surface insights across sales, landed cost, warehouse health, receivables, purchasing, and physical audits,
+`analytics.py` separates a **pure JSON-serializable Service Layer** (zero `print()`/`input()`, ready to mount directly
+behind a future REST/web API) from thin CLI reporting wrappers:
+- **Executive KPI Scorecard:** Cross-domain snapshot covering order totals, revenue, landed COGS, gross profit, margin %,
+order fill rate, average ship lead time, inventory valuation, AR/credit utilization, PO freight ratios, and cycle-count
+accuracy.
+- **Gross Profit Margins & Monthly Trends:** Breakdowns by Category, Brand, SKU, or Customer (excluding `CANCELLED`
+orders) plus chronological `YYYY-MM` revenue and profit rollups with optional date filters.
+- **Inventory Valuation, AR Aging & CSV Export:** Landed asset valuation (`base_cost + avg_freight_cost`), top movers,
+dead stock, backorder exposure, AR credit-risk aging buckets (`CURRENT`, `0-30d`, `31-60d`, `61-90d`, `90+d`,
+`NO PAYMENT`), vendor PO freight summaries, and UTF-8 CSV export to `reports/`.
+
 ## Technical Architecture
 
 ### The Stack
@@ -180,8 +193,8 @@ tables plus their required columns are present via `PRAGMA table_info`, and runs
 application exits safely after warning the user.
 
 ### Automated Testing
-The application employs a comprehensive unit testing suite built with `pytest` (**134 passing tests achieving 90%
-statement coverage** across all **13 core modules**). To protect the integrity of live data, tests route calls from
+The application employs a comprehensive unit testing suite built with `pytest` (**138 passing tests achieving 91%
+statement coverage** across all **14 core modules**). To protect the integrity of live data, tests route calls from
 `database.get_connection()` through an isolated, in-memory SQLite database initialized via a shared `conftest.py`
 fixture (alongside `tmp_path` isolation for database bootstrap and environment integrity tests). This ensures complex
 business logic—including push order date constraints, landed cost calculations, catalog CRUD safeguards, and warehouse
@@ -233,6 +246,7 @@ contain functions and classes related to their concerns, and further modularized
 - `warehouse.py`: Manages physical bin location CRUD, bin directory/search, putaway assignments, capacity synchronization, and bin removal.
 - `fulfillment.py`: Handles open allocation queues, geographically sorted pick tickets, Hard Fulfillment shipping, and order cancellations.
 - `purchasing.py`: Manages vendor purchase orders, reorder-point replenishment reports, brand-grouped auto-PO creation, and PO-backed dock receiving.
+- `analytics.py`: Pure JSON-serializable business intelligence service layer (margins, trends, valuation, AR aging, vendor freight, audit KPIs) paired with a CLI KPI dashboard and CSV export.
 
 This modular approach significantly improves both readability and maintainability.
 
@@ -263,10 +277,10 @@ order cancellations completely reversible.
 
 ## Planned Future Features
 
-### Business Analysis Dashboards
-Now that the application safely locks in Landed Cost alongside point-of-sale pricing, the next logical step is to build
-a suite of data analysis tools. I plan to build automated reporting that visualizes gross profit margins, revenue
-variance, and historical sales trends for the simulated business.
+### Web Application UI
+With the pure Python service layer established across `estimators.py`, `analytics.py`, and the core operational modules,
+a planned next milestone is wrapping the engine in a platform-independent web application (e.g., FastAPI backend + web
+dashboard frontend) for live browser demos and multi-user access.
 
 ### Advanced Inventory Control Tools
 Purchase Order generation, threshold-based replenishment, physical bin capacity tracking, geographically sorted Pick
