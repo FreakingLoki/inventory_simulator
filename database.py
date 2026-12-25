@@ -43,13 +43,13 @@ REQUIRED_TABLES_AND_COLUMNS = {
     ),
     'orders': (
         'invoice_number', 'account_number', 'order_date',
-        'order_status', 'shipped_date',
+        'order_status', 'shipped_date', 'created_by',
     ),
     'order_items': (
         'order_item_id', 'invoice_number', 'product_id',
         'quantity', 'price_at_sale', 'cost_at_sale',
     ),
-    'payments': ('payment_id', 'account_number', 'payment_amount', 'payment_date'),
+    'payments': ('payment_id', 'account_number', 'payment_amount', 'payment_date', 'recorded_by'),
     'warehouse_locations': (
         'location_id', 'building', 'floor', 'room', 'aisle', 'rack',
         'level', 'location_type', 'pallet_capacity', 'barcode',
@@ -59,7 +59,7 @@ REQUIRED_TABLES_AND_COLUMNS = {
     ),
     'purchase_orders': (
         'po_number', 'brand_id', 'order_date', 'expected_delivery_date',
-        'status', 'total_freight_cost', 'received_date',
+        'status', 'total_freight_cost', 'received_date', 'created_by',
     ),
     'po_items': (
         'po_item_id', 'po_number', 'product_id', 'quantity_ordered',
@@ -68,10 +68,11 @@ REQUIRED_TABLES_AND_COLUMNS = {
     'inventory_transactions': (
         'transaction_id', 'product_id', 'transaction_type', 'quantity_delta',
         'quantity_before', 'quantity_after', 'reference_id', 'notes', 'created_at',
+        'performed_by',
     ),
     'cycle_count_books': (
         'book_id', 'book_name', 'strategy', 'scope_filter',
-        'blind_mode', 'status', 'created_at', 'completed_at',
+        'blind_mode', 'status', 'created_at', 'completed_at', 'created_by',
     ),
     'cycle_count_items': (
         'book_item_id', 'book_id', 'product_id', 'bin_barcode',
@@ -79,6 +80,10 @@ REQUIRED_TABLES_AND_COLUMNS = {
     ),
     'requirements': ('category', 'required_accessory', 'quantity_multiplier'),
     'rules': ('category', 'color_matching_type'),
+    'users': (
+        'user_id', 'username', 'full_name', 'role',
+        'password_hash', 'is_active', 'created_at',
+    ),
 }
 
 
@@ -233,6 +238,35 @@ def ensure_schema_updates(connection):
         );
     """)
 
+    # 7. Ensure RBAC users table and operator attribution columns exist
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL UNIQUE,
+            full_name TEXT NOT NULL,
+            role TEXT NOT NULL,
+            password_hash TEXT NOT NULL,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL
+        );
+    """)
+
+    attribution_upgrades = (
+        ('orders', 'created_by'),
+        ('payments', 'recorded_by'),
+        ('purchase_orders', 'created_by'),
+        ('inventory_transactions', 'performed_by'),
+        ('cycle_count_books', 'created_by'),
+    )
+    for table_name, col_name in attribution_upgrades:
+        cursor.execute(f"SELECT name FROM sqlite_master WHERE type='table' AND name=?;", (table_name,))
+        if not cursor.fetchone():
+            continue
+        cursor.execute(f"PRAGMA table_info({table_name});")
+        existing = {row[1] for row in cursor.fetchall()}
+        if col_name not in existing:
+            cursor.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} TEXT DEFAULT 'system';")
+
     connection.commit()
 
 
@@ -295,6 +329,10 @@ def initialize_local_database():
                         )
 
         connection.commit()
+
+        # Seed default bootstrap ADMIN user only when the users table is empty
+        import auth
+        auth.ensure_default_admin(connection)
     except Exception as e:
         print(f"Rules initialization error:\n{e}")
     finally:
@@ -312,7 +350,7 @@ def check_setup():
         3. Confirms required operational rulebook CSVs (`requirements.csv`,
            `category_rules.csv`) exist under `DATA_DIR`.
         4. Verifies `DB_FILE` exists on disk.
-        5. Verifies all 18 required tables (16 core 3NF tables + `requirements`
+        5. Verifies all 19 required tables (17 core 3NF tables + `requirements`
            + `rules`) exist in SQLite.
         6. Inspects `PRAGMA table_info` for each required table to ensure no
            critical columns are missing.

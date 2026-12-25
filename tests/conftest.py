@@ -96,7 +96,8 @@ def mock_db():
             account_number INTEGER,
             order_date TEXT,
             order_status TEXT DEFAULT 'ALLOCATED',
-            shipped_date TEXT
+            shipped_date TEXT,
+            created_by TEXT DEFAULT 'system'
         );
         
         CREATE TABLE order_items (
@@ -112,7 +113,8 @@ def mock_db():
             payment_id INTEGER PRIMARY KEY AUTOINCREMENT,
             account_number INTEGER,
             payment_amount REAL,
-            payment_date TEXT
+            payment_date TEXT,
+            recorded_by TEXT DEFAULT 'system'
         );
         
         CREATE TABLE warehouse_locations (
@@ -146,6 +148,7 @@ def mock_db():
             status TEXT NOT NULL DEFAULT 'OPEN',
             total_freight_cost REAL NOT NULL DEFAULT 0.0,
             received_date TEXT,
+            created_by TEXT DEFAULT 'system',
             FOREIGN KEY (brand_id) REFERENCES brands(brand_id)
         );
 
@@ -171,6 +174,7 @@ def mock_db():
             reference_id TEXT,
             notes TEXT,
             created_at TEXT NOT NULL,
+            performed_by TEXT DEFAULT 'system',
             FOREIGN KEY (product_id) REFERENCES products(product_id)
         );
 
@@ -182,7 +186,8 @@ def mock_db():
             blind_mode INTEGER NOT NULL DEFAULT 1,
             status TEXT NOT NULL DEFAULT 'OPEN',
             created_at TEXT NOT NULL,
-            completed_at TEXT
+            completed_at TEXT,
+            created_by TEXT DEFAULT 'system'
         );
 
         CREATE TABLE cycle_count_items (
@@ -210,6 +215,16 @@ def mock_db():
         CREATE TABLE rules (
             category TEXT PRIMARY KEY,
             color_matching_type TEXT NOT NULL DEFAULT 'Required'
+        );
+
+        CREATE TABLE users (
+            user_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL UNIQUE,
+            full_name TEXT NOT NULL,
+            role TEXT NOT NULL,
+            password_hash TEXT NOT NULL,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL
         );
 
         -- Seed baseline hierarchy and Hero product (#100001) used across unit tests

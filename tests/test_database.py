@@ -38,6 +38,12 @@ def test_ensure_schema_updates_upgrades_legacy_db_idempotently(tmp_path):
             account_number INTEGER NOT NULL,
             order_date TEXT NOT NULL
         );
+        CREATE TABLE payments (
+            payment_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_number INTEGER,
+            payment_amount REAL,
+            payment_date TEXT
+        );
         INSERT INTO orders (invoice_number, account_number, order_date)
         VALUES (1001, 0, '2025-11-20');
     """)
@@ -53,14 +59,23 @@ def test_ensure_schema_updates_upgrades_legacy_db_idempotently(tmp_path):
 
     assert 'units_per_pallet' in prod_cols
     assert {'quantity_allocated', 'reorder_point'}.issubset(inv_cols)
-    assert {'order_status', 'shipped_date'}.issubset(order_cols)
+    assert {'order_status', 'shipped_date', 'created_by'}.issubset(order_cols)
 
     tables = {row[0] for row in cursor.execute("SELECT name FROM sqlite_master WHERE type='table';")}
     assert {
         'purchase_orders', 'po_items',
         'inventory_transactions', 'cycle_count_books', 'cycle_count_items',
-        'requirements', 'rules',
+        'requirements', 'rules', 'users',
     }.issubset(tables)
+
+    pay_cols = {row[1] for row in cursor.execute("PRAGMA table_info(payments);")}
+    po_cols = {row[1] for row in cursor.execute("PRAGMA table_info(purchase_orders);")}
+    txn_cols = {row[1] for row in cursor.execute("PRAGMA table_info(inventory_transactions);")}
+    book_cols = {row[1] for row in cursor.execute("PRAGMA table_info(cycle_count_books);")}
+    assert 'recorded_by' in pay_cols
+    assert 'created_by' in po_cols
+    assert 'performed_by' in txn_cols
+    assert 'created_by' in book_cols
 
     # Verify legacy order was backfilled as SHIPPED with shipped_date = order_date
     cursor.execute("SELECT order_status, shipped_date FROM orders WHERE invoice_number = 1001")
@@ -88,7 +103,7 @@ def test_check_setup_missing_tables(tmp_path, monkeypatch, capsys):
 
 
 def test_check_setup_valid_schema(tmp_path, monkeypatch, capsys):
-    """Verify `check_setup()` returns True when all 18 tables, columns, and integrity checks pass."""
+    """Verify `check_setup()` returns True when all 19 tables, columns, and integrity checks pass."""
     db_path = tmp_path / "valid.db"
     _create_db_from_schema(db_path)
 
@@ -150,6 +165,27 @@ def test_initialize_local_database_preserves_custom_kit_rules(tmp_path, monkeypa
 
     assert custom_req == (0.5,)
     assert custom_rule == ('Ignore',)
+
+
+def test_initialize_local_database_seeds_default_admin_once(tmp_path, monkeypatch):
+    """Verify `initialize_local_database()` seeds `admin`/`admin123` only when `users` is empty."""
+    import auth
+
+    db_path = tmp_path / "admin_seed.db"
+    _create_db_from_schema(db_path)
+
+    monkeypatch.setattr(database, 'DB_FILE', str(db_path))
+    database.initialize_local_database()
+
+    admin = auth.authenticate_user('admin', 'admin123')
+    assert admin is not None
+    assert admin['role'] == 'ADMIN'
+
+    # Change password and re-initialize -> password change must survive restart
+    assert auth.change_password('admin', 'customPass99') is True
+    database.initialize_local_database()
+    assert auth.authenticate_user('admin', 'admin123') is None
+    assert auth.authenticate_user('admin', 'customPass99') is not None
 
 
 def test_get_connection_enables_foreign_keys_and_row_factory(tmp_path, monkeypatch):

@@ -1,0 +1,505 @@
+"""
+Authentication, Role-Based Access Control (RBAC) & User Management Module.
+
+Uses pure Python standard library cryptography (`hashlib.pbkdf2_hmac` with
+per-user random salts and constant-time `hmac.compare_digest`) so no external
+packages are required. Separates the pure User/RBAC Service Layer (safe for
+reuse inside a future FastAPI web backend) from thin CLI prompts/menus.
+"""
+
+import getpass
+import hashlib
+import hmac
+import os
+import sqlite3
+from datetime import datetime
+import database
+
+DEFAULT_ACTOR = 'system'
+DEFAULT_ADMIN_USERNAME = 'admin'
+DEFAULT_ADMIN_PASSWORD = 'admin123'
+PBKDF2_ITERATIONS = 100_000
+
+VALID_ROLES = ('ADMIN', 'SALES', 'SELECTOR', 'INVENTORY_CONTROL', 'FINANCE')
+
+ROLE_PERMISSIONS = {
+    'ADMIN': {'*'},
+    'SALES': {
+        'QUOTE_ORDER', 'CATALOG_VIEW', 'ORDER_HISTORY',
+        'CUSTOMER_VIEW', 'CUSTOMER_MANAGE',
+    },
+    'SELECTOR': {
+        'CATALOG_VIEW', 'FULFILLMENT', 'STOCK_CHECK',
+    },
+    'INVENTORY_CONTROL': {
+        'CATALOG_VIEW', 'INVENTORY_MANAGE', 'WAREHOUSE_MANAGE',
+        'PURCHASING', 'AUDITING', 'STOCK_CHECK',
+    },
+    'FINANCE': {
+        'CATALOG_VIEW', 'ORDER_HISTORY', 'CUSTOMER_VIEW',
+        'FINANCE_MANAGE', 'ANALYTICS', 'PURCHASING_VIEW',
+    },
+}
+
+_CURRENT_USER = None
+
+
+# =============================================================================
+# PASSWORD HASHING & VERIFICATION
+# =============================================================================
+
+def hash_password(password):
+    """
+    Hash a plaintext password using PBKDF2-HMAC-SHA256 with a random 16-byte salt.
+
+    Args:
+        password (str): Plaintext password to hash.
+
+    Returns:
+        str: Encoded hash formatted as `'<salt_hex>:<digest_hex>'`.
+    """
+    if not isinstance(password, str) or not password:
+        raise ValueError("Password must be a non-empty string.")
+    salt = os.urandom(16)
+    digest = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt, PBKDF2_ITERATIONS)
+    return f"{salt.hex()}:{digest.hex()}"
+
+
+def verify_password(password, stored_hash):
+    """
+    Verify a plaintext password against a stored `'<salt_hex>:<digest_hex>'` hash.
+
+    Uses `hmac.compare_digest` for constant-time comparison. Returns False on
+    malformed hashes or mismatched passwords.
+    """
+    if not isinstance(password, str) or not isinstance(stored_hash, str) or ':' not in stored_hash:
+        return False
+    try:
+        salt_hex, digest_hex = stored_hash.split(':', 1)
+        salt = bytes.fromhex(salt_hex)
+        expected_digest = bytes.fromhex(digest_hex)
+    except ValueError:
+        return False
+
+    actual_digest = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt, PBKDF2_ITERATIONS)
+    return hmac.compare_digest(actual_digest, expected_digest)
+
+
+# =============================================================================
+# SESSION CONTEXT & PERMISSION CHECKS
+# =============================================================================
+
+def get_current_user():
+    """Return the currently authenticated user dict, or None if no session is active."""
+    return _CURRENT_USER
+
+
+def get_current_username():
+    """Return the active user's username for attribution, falling back to `'system'`."""
+    if _CURRENT_USER and _CURRENT_USER.get('username'):
+        return _CURRENT_USER['username']
+    return DEFAULT_ACTOR
+
+
+def set_current_user(user):
+    """Set the active authenticated session user dictionary."""
+    global _CURRENT_USER
+    _CURRENT_USER = dict(user) if user else None
+
+
+def clear_current_user():
+    """Clear the active user session (log out)."""
+    global _CURRENT_USER
+    _CURRENT_USER = None
+
+
+def has_permission(permission, user=None):
+    """
+    Evaluate whether a user possesses the requested permission key.
+
+    Fails closed (`False`) when no user is authenticated. Users with role
+    `'ADMIN'` (or wildcard `'*'` permission) are granted unrestricted access.
+
+    Args:
+        permission (str): Permission identifier (e.g., `'ANALYTICS'`, `'USER_MANAGE'`).
+        user (dict | None): Explicit user dict; defaults to active session user.
+
+    Returns:
+        bool: True if authorized, False otherwise.
+    """
+    actor = user if user is not None else _CURRENT_USER
+    if not actor:
+        return False
+    role = str(actor.get('role', '')).upper()
+    perms = ROLE_PERMISSIONS.get(role, set())
+    return role == 'ADMIN' or '*' in perms or permission in perms
+
+
+# =============================================================================
+# PURE USER MANAGEMENT SERVICE LAYER (ZERO CLI I/O, NO PASSWORD HASH LEAKS)
+# =============================================================================
+
+def _sanitize_user_row(row):
+    """Convert a SQLite row into a public user dict omitting `password_hash`."""
+    return {
+        'user_id': int(row['user_id']),
+        'username': row['username'],
+        'full_name': row['full_name'],
+        'role': row['role'],
+        'is_active': int(row['is_active']),
+        'created_at': row['created_at'],
+    }
+
+
+def _count_active_admins(cursor, exclude_username=None):
+    """Count active `ADMIN` accounts, optionally excluding a specific username."""
+    if exclude_username:
+        cursor.execute(
+            "SELECT COUNT(*) FROM users WHERE role = 'ADMIN' AND is_active = 1 AND LOWER(username) != LOWER(?)",
+            (exclude_username,),
+        )
+    else:
+        cursor.execute("SELECT COUNT(*) FROM users WHERE role = 'ADMIN' AND is_active = 1")
+    return int(cursor.fetchone()[0])
+
+
+def ensure_default_admin(connection=None):
+    """
+    Seed the default bootstrap `ADMIN` account when the `users` table is empty.
+
+    Never overwrites or recreates accounts once at least one user exists, so
+    password updates, role changes, or renamed Admin accounts persist safely.
+
+    Args:
+        connection (sqlite3.Connection | None): Optional existing DB connection.
+
+    Returns:
+        bool: True if the default Admin account was seeded, False otherwise.
+    """
+    owns_conn = connection is None
+    conn = connection or database.get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT COUNT(*) FROM users")
+        if cursor.fetchone()[0] > 0:
+            return False
+
+        pw_hash = hash_password(DEFAULT_ADMIN_PASSWORD)
+        created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        cursor.execute("""
+            INSERT INTO users (username, full_name, role, password_hash, is_active, created_at)
+            VALUES (?, ?, 'ADMIN', ?, 1, ?)
+        """, (DEFAULT_ADMIN_USERNAME, 'System Administrator', pw_hash, created_at))
+        conn.commit()
+        return True
+    except sqlite3.Error:
+        if owns_conn:
+            conn.rollback()
+        return False
+    finally:
+        if owns_conn:
+            conn.close()
+
+
+def create_user(username, full_name, role, password):
+    """
+    Validate and create a new WMS user account with a salted PBKDF2 password hash.
+
+    Returns:
+        dict | None: Sanitized user dict (without `password_hash`) or None on error.
+    """
+    uname = (username or '').strip()
+    fname = (full_name or '').strip()
+    role_up = (role or '').strip().upper()
+    if not uname or not fname:
+        return None
+    if role_up not in VALID_ROLES:
+        return None
+    if not isinstance(password, str) or len(password) < 4:
+        return None
+
+    connection = database.get_connection(row_factory=True)
+    try:
+        cursor = connection.cursor()
+        cursor.execute("SELECT 1 FROM users WHERE LOWER(username) = LOWER(?)", (uname,))
+        if cursor.fetchone():
+            return None
+
+        pw_hash = hash_password(password)
+        created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        cursor.execute("""
+            INSERT INTO users (username, full_name, role, password_hash, is_active, created_at)
+            VALUES (?, ?, ?, ?, 1, ?)
+        """, (uname, fname, role_up, pw_hash, created_at))
+        new_id = cursor.lastrowid
+        connection.commit()
+
+        cursor.execute("SELECT * FROM users WHERE user_id = ?", (new_id,))
+        return _sanitize_user_row(cursor.fetchone())
+    except sqlite3.Error:
+        connection.rollback()
+        return None
+    finally:
+        connection.close()
+
+
+def authenticate_user(username, password):
+    """
+    Authenticate an active user by username and password (case-insensitive username).
+
+    Returns:
+        dict | None: Sanitized user dict on success, or None if invalid/inactive.
+    """
+    uname = (username or '').strip()
+    if not uname or not isinstance(password, str):
+        return None
+
+    connection = database.get_connection(row_factory=True)
+    try:
+        cursor = connection.cursor()
+        cursor.execute("SELECT * FROM users WHERE LOWER(username) = LOWER(?)", (uname,))
+        row = cursor.fetchone()
+        if not row or not row['is_active']:
+            return None
+        if not verify_password(password, row['password_hash']):
+            return None
+        return _sanitize_user_row(row)
+    except sqlite3.Error:
+        return None
+    finally:
+        connection.close()
+
+
+def list_users(include_inactive=True):
+    """Return all user accounts (or active only) ordered by `user_id` without hashes."""
+    connection = database.get_connection(row_factory=True)
+    try:
+        cursor = connection.cursor()
+        if include_inactive:
+            cursor.execute("SELECT * FROM users ORDER BY user_id ASC")
+        else:
+            cursor.execute("SELECT * FROM users WHERE is_active = 1 ORDER BY user_id ASC")
+        return [_sanitize_user_row(row) for row in cursor.fetchall()]
+    except sqlite3.Error:
+        return []
+    finally:
+        connection.close()
+
+
+def update_user_role(username, new_role):
+    """
+    Change a user's RBAC role while preventing demotion of the last active `ADMIN`.
+
+    Returns:
+        bool: True if updated, False on validation error, missing user, or safeguard block.
+    """
+    uname = (username or '').strip()
+    role_up = (new_role or '').strip().upper()
+    if not uname or role_up not in VALID_ROLES:
+        return False
+
+    connection = database.get_connection(row_factory=True)
+    try:
+        cursor = connection.cursor()
+        cursor.execute("SELECT * FROM users WHERE LOWER(username) = LOWER(?)", (uname,))
+        row = cursor.fetchone()
+        if not row:
+            return False
+
+        if row['role'] == 'ADMIN' and row['is_active'] == 1 and role_up != 'ADMIN':
+            if _count_active_admins(cursor, exclude_username=row['username']) == 0:
+                return False
+
+        cursor.execute("UPDATE users SET role = ? WHERE user_id = ?", (role_up, row['user_id']))
+        connection.commit()
+
+        # Keep active session role synchronized if user edited their own account
+        if _CURRENT_USER and _CURRENT_USER.get('user_id') == row['user_id']:
+            _CURRENT_USER['role'] = role_up
+        return True
+    except sqlite3.Error:
+        connection.rollback()
+        return False
+    finally:
+        connection.close()
+
+
+def set_user_active(username, is_active):
+    """
+    Activate or deactivate a user account while safeguarding the last active `ADMIN`.
+
+    Returns:
+        bool: True if updated, False on missing user or last-admin safeguard block.
+    """
+    uname = (username or '').strip()
+    flag = 1 if is_active else 0
+    if not uname:
+        return False
+
+    connection = database.get_connection(row_factory=True)
+    try:
+        cursor = connection.cursor()
+        cursor.execute("SELECT * FROM users WHERE LOWER(username) = LOWER(?)", (uname,))
+        row = cursor.fetchone()
+        if not row:
+            return False
+
+        if flag == 0 and row['role'] == 'ADMIN' and row['is_active'] == 1:
+            if _count_active_admins(cursor, exclude_username=row['username']) == 0:
+                return False
+
+        cursor.execute("UPDATE users SET is_active = ? WHERE user_id = ?", (flag, row['user_id']))
+        connection.commit()
+        return True
+    except sqlite3.Error:
+        connection.rollback()
+        return False
+    finally:
+        connection.close()
+
+
+def change_password(username, new_password):
+    """
+    Update a user's password hash (minimum 4 characters).
+
+    Returns:
+        bool: True if updated, False if validation fails or user does not exist.
+    """
+    uname = (username or '').strip()
+    if not uname or not isinstance(new_password, str) or len(new_password) < 4:
+        return False
+
+    connection = database.get_connection(row_factory=True)
+    try:
+        cursor = connection.cursor()
+        cursor.execute("SELECT user_id FROM users WHERE LOWER(username) = LOWER(?)", (uname,))
+        row = cursor.fetchone()
+        if not row:
+            return False
+
+        pw_hash = hash_password(new_password)
+        cursor.execute("UPDATE users SET password_hash = ? WHERE user_id = ?", (pw_hash, row['user_id']))
+        connection.commit()
+        return True
+    except sqlite3.Error:
+        connection.rollback()
+        return False
+    finally:
+        connection.close()
+
+
+# =============================================================================
+# CLI PRESENTATION LAYER
+# =============================================================================
+
+def login_prompt(max_attempts=3):
+    """
+    Interactively authenticate a user via username and masked password prompt.
+
+    Sets the active session user on success. Returns None if cancelled (`'q'` or
+    blank username) or if `max_attempts` consecutive failures occur.
+    """
+    print("\n===== WMS Operator Login =====")
+    print("Default bootstrap Admin: username 'admin' (change password in User Management).")
+    print("Enter 'q' to exit.")
+
+    for attempt in range(1, max_attempts + 1):
+        username = input("\nUsername: ").strip()
+        if not username or username.lower() == 'q':
+            print("Login cancelled.")
+            return None
+
+        password = getpass.getpass("Password: ")
+        user = authenticate_user(username, password)
+        if user:
+            set_current_user(user)
+            print(f"\n[SUCCESS] Welcome, {user['full_name']} ({user['username']}) [{user['role']}].")
+            return user
+
+        remaining = max_attempts - attempt
+        if remaining > 0:
+            print(f"[!] Invalid credentials or inactive account. {remaining} attempt(s) remaining.")
+        else:
+            print("[!] Maximum login attempts reached. Access denied.")
+    return None
+
+
+def display_users():
+    """Render a formatted directory table of all WMS user accounts."""
+    users = list_users(include_inactive=True)
+    print("\n--- WMS User Accounts ---")
+    if not users:
+        print("No user accounts found.")
+        return
+
+    print(f"{'ID':<4} | {'Username':<18} | {'Full Name':<24} | {'Role':<18} | {'Status':<8} | {'Created'}")
+    print("-" * 98)
+    for u in users:
+        status = "ACTIVE" if u['is_active'] else "INACTIVE"
+        print(
+            f"{u['user_id']:<4} | {u['username'][:18]:<18} | {u['full_name'][:24]:<24} | "
+            f"{u['role']:<18} | {status:<8} | {u['created_at']}"
+        )
+
+
+def user_management_menu():
+    """Admin-only interactive submenu for managing users, roles, and passwords."""
+    if not has_permission('USER_MANAGE'):
+        print("[!] Access denied: ADMIN role required to manage users and roles.")
+        return
+
+    while True:
+        print("\n --- User & Role Management (ADMIN) ---")
+        print("01: List All Users")
+        print("02: Create New User")
+        print("03: Update User Role")
+        print("04: Change User Password")
+        print("05: Activate / Deactivate User")
+        print("99: Return to Main Menu")
+
+        choice = input("\nEnter Selection: ").strip()
+        match choice:
+            case '01':
+                display_users()
+            case '02':
+                uname = input("Username: ").strip()
+                fname = input("Full Name: ").strip()
+                print(f"Available Roles: {', '.join(VALID_ROLES)}")
+                role = input("Role: ").strip().upper()
+                pw = getpass.getpass("Initial Password (min 4 chars): ")
+                user = create_user(uname, fname, role, pw)
+                if user:
+                    print(f"[SUCCESS] Created user '{user['username']}' with role '{user['role']}'.")
+                else:
+                    print("[!] Could not create user. Check username uniqueness, role, and password length (>= 4).")
+            case '03':
+                uname = input("Username to update: ").strip()
+                print(f"Available Roles: {', '.join(VALID_ROLES)}")
+                new_role = input("New Role: ").strip().upper()
+                if update_user_role(uname, new_role):
+                    print(f"[SUCCESS] Updated role for '{uname}' to '{new_role}'.")
+                else:
+                    print("[!] Role update failed (invalid user/role or cannot demote last active ADMIN).")
+            case '04':
+                uname = input("Username for password change: ").strip()
+                new_pw = getpass.getpass("New Password (min 4 chars): ")
+                if change_password(uname, new_pw):
+                    print(f"[SUCCESS] Password updated for '{uname}'.")
+                else:
+                    print("[!] Password update failed (user not found or password < 4 chars).")
+            case '05':
+                uname = input("Username to toggle status: ").strip()
+                action = input("Enter 'a' to Activate or 'd' to Deactivate: ").strip().lower()
+                if action not in ('a', 'd'):
+                    print("[!] Invalid choice. Enter 'a' or 'd'.")
+                    continue
+                target_active = (action == 'a')
+                if set_user_active(uname, target_active):
+                    state = "activated" if target_active else "deactivated"
+                    print(f"[SUCCESS] User '{uname}' {state}.")
+                else:
+                    print("[!] Status update failed (user not found or cannot deactivate last active ADMIN).")
+            case '99':
+                break
+            case _:
+                print("Invalid selection.")

@@ -3,7 +3,7 @@
 -- =============================================================================
 -- Decouples static product catalog metadata, fluid warehouse logistics,
 -- customer financial ledgers, immutable historical transactions, and
--- physical warehouse bin mapping into 16 core operational + 2 rulebook tables.
+-- physical warehouse bin mapping into 17 core operational + 2 rulebook tables.
 -- =============================================================================
 
 -- Enforce referential integrity constraints across all foreign keys in SQLite
@@ -84,6 +84,7 @@ CREATE TABLE orders (
     order_date TEXT NOT NULL,        -- ISO-8601 order/target fulfillment date
     order_status TEXT NOT NULL DEFAULT 'ALLOCATED', -- 'ALLOCATED', 'SHIPPED', or 'CANCELLED'
     shipped_date TEXT,               -- ISO-8601 date of Hard Fulfillment (NULL until shipped)
+    created_by TEXT DEFAULT 'system', -- Operator username who entered the order
     FOREIGN KEY (account_number) REFERENCES customers(account_number)
 );
 
@@ -100,7 +101,8 @@ CREATE TABLE payments (
     payment_id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_number INTEGER,
     payment_amount REAL,
-    payment_date TEXT
+    payment_date TEXT,
+    recorded_by TEXT DEFAULT 'system' -- Operator username who recorded the payment
 );
 
 -- -----------------------------------------------------------------------------
@@ -146,6 +148,7 @@ CREATE TABLE purchase_orders (
     status TEXT NOT NULL DEFAULT 'OPEN', -- 'OPEN', 'PARTIAL', 'RECEIVED', or 'CANCELLED'
     total_freight_cost REAL NOT NULL DEFAULT 0.0,
     received_date TEXT,
+    created_by TEXT DEFAULT 'system', -- Operator username who created the PO
     FOREIGN KEY (brand_id) REFERENCES brands(brand_id)
 );
 
@@ -176,6 +179,7 @@ CREATE TABLE inventory_transactions (
     reference_id TEXT,               -- Optional 'PO-5001', 'INV-1001', 'BOOK-1', 'MANUAL', etc.
     notes TEXT,
     created_at TEXT NOT NULL,        -- ISO-8601 timestamp ('YYYY-MM-DD HH:MM:SS')
+    performed_by TEXT DEFAULT 'system', -- Operator username responsible for the stock movement
     FOREIGN KEY (product_id) REFERENCES products(product_id)
 );
 
@@ -187,7 +191,8 @@ CREATE TABLE cycle_count_books (
     blind_mode INTEGER NOT NULL DEFAULT 1, -- 1 = Blind Count (hide system stock), 0 = Visible Count
     status TEXT NOT NULL DEFAULT 'OPEN',   -- 'OPEN', 'COMPLETED', 'CANCELLED'
     created_at TEXT NOT NULL,
-    completed_at TEXT
+    completed_at TEXT,
+    created_by TEXT DEFAULT 'system' -- Operator username who generated the book
 );
 
 CREATE TABLE cycle_count_items (
@@ -221,4 +226,18 @@ CREATE TABLE requirements (
 CREATE TABLE rules (
     category TEXT PRIMARY KEY,
     color_matching_type TEXT NOT NULL DEFAULT 'Required'
+);
+
+-- -----------------------------------------------------------------------------
+-- 9. Users & Role-Based Access Control (RBAC)
+-- Persists salted PBKDF2-HMAC-SHA256 user credentials and assigned WMS roles.
+-- -----------------------------------------------------------------------------
+CREATE TABLE users (
+    user_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL UNIQUE,
+    full_name TEXT NOT NULL,
+    role TEXT NOT NULL,                  -- 'ADMIN', 'SALES', 'SELECTOR', 'INVENTORY_CONTROL', 'FINANCE'
+    password_hash TEXT NOT NULL,         -- Format: '<salt_hex>:<pbkdf2_sha256_hex>'
+    is_active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
 );
