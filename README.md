@@ -153,6 +153,23 @@ orders) plus chronological `YYYY-MM` revenue and profit rollups with optional da
 dead stock, backorder exposure, AR credit-risk aging buckets (`CURRENT`, `0-30d`, `31-60d`, `61-90d`, `90+d`,
 `NO PAYMENT`), vendor PO freight summaries, and UTF-8 CSV export to `reports/`.
 
+### Role-Based Access Control (RBAC) & Operator Attribution
+To protect sensitive financial, purchasing, and inventory controls across multi-role warehouse teams, `auth.py` enforces
+role-scoped access and operator attribution across the entire application:
+- **Salted Password Security (`users` table):** Credentials are stored using stdlib `hashlib.pbkdf2_hmac('sha256', ...)`
+with random 16-byte per-user salts and constant-time `hmac.compare_digest` verification. No password hashes are ever
+returned by service-layer functions.
+- **Five Built-in Roles:** `ADMIN` (unrestricted wildcard access to every module including User & Role Management),
+`SALES` (quoting, catalog, order history, customer directory/onboarding), `SELECTOR` (catalog, fulfillment, pick tickets),
+`INVENTORY_CONTROL` (catalog, logistics, warehouse mapping, purchasing, auditing), and `FINANCE` (analytics, credit limits,
+payments, order history, catalog).
+- **Bootstrap Admin & Safeguards:** First startup seeds a default `ADMIN` account (`admin` / `admin123` — change password
+via **Main Menu → 11: Manage Users & Roles**). Last-active-Admin safeguards prevent accidentally demoting or deactivating
+the final administrator account.
+- **Operator Attribution:** Authenticated usernames are automatically stamped onto `orders.created_by`,
+`payments.recorded_by`, `purchase_orders.created_by`, `inventory_transactions.performed_by`, and
+`cycle_count_books.created_by`. Users can switch accounts anytime via **Main Menu → 90: Switch User / Log Out**.
+
 ## Technical Architecture
 
 ### The Stack
@@ -160,7 +177,7 @@ Python 3.10+ using the standard library (`sqlite3`, `csv`, `abc`, `datetime`) wi
 `pytest` and `pytest-cov` are used for automated unit testing.
 
 ### Data Model
-The project relies on a 3NF relational layout with 16 core tables:
+The project relies on a 3NF relational layout with 17 core operational tables:
 - **Lookup Tables (`brands`, `categories`, `sub_categories`):** Independent structures defining hierarchies so
 categories can exist without products.
 - **`products`:** The core catalog containing static descriptions (`id`, `brand_id`, `sub_category_id`, `name`,
@@ -179,6 +196,8 @@ the relational source of truth for inbound stock and ETAs.
 - **`inventory_transactions`, `cycle_count_books` & `cycle_count_items`:** The immutable stock movement audit ledger and
 persisted multi-SKU Cycle Count Books tracking strategy metadata, blind-mode configuration, counted variances, and
 landed-cost shrinkage snapshots.
+- **`users`:** Salted PBKDF2-HMAC-SHA256 user credentials, active flags, and RBAC roles (`ADMIN`, `SALES`, `SELECTOR`,
+`INVENTORY_CONTROL`, `FINANCE`) linked to operator attribution columns (`created_by`, `recorded_by`, `performed_by`).
 
 The `data/requirements.csv` and `data/category_rules.csv` serve as initial seed rulebooks for the persistent SQLite
 `requirements` and `rules` tables (seeded only when empty so custom Kit/BOM rules survive restarts).
@@ -187,14 +206,14 @@ The `data/requirements.csv` and `data/category_rules.csv` serve as initial seed 
 All runtime modules open SQLite connections through `database.get_connection()`, which anchors the database path to the
 project root and enables `PRAGMA foreign_keys = ON` on every connection. Before launching the menu loop, `check_setup()`
 verifies Python runtime compatibility (`>= 3.10`), reports virtual environment status, confirms required operational
-CSV rulebooks (`data/requirements.csv` and `data/category_rules.csv`) exist, checks that all 18 core 3NF and rulebook
+CSV rulebooks (`data/requirements.csv` and `data/category_rules.csv`) exist, checks that all 19 core 3NF and rulebook
 tables plus their required columns are present via `PRAGMA table_info`, and runs `PRAGMA integrity_check` and
 `PRAGMA foreign_key_check`. If any structural or referential problem is detected, `check_setup()` returns `False` so the
 application exits safely after warning the user.
 
 ### Automated Testing
-The application employs a comprehensive unit testing suite built with `pytest` (**138 passing tests achieving 91%
-statement coverage** across all **14 core modules**). To protect the integrity of live data, tests route calls from
+The application employs a comprehensive unit testing suite built with `pytest` (**145 passing tests achieving 90%
+statement coverage** across all **15 core modules**). To protect the integrity of live data, tests route calls from
 `database.get_connection()` through an isolated, in-memory SQLite database initialized via a shared `conftest.py`
 fixture (alongside `tmp_path` isolation for database bootstrap and environment integrity tests). This ensures complex
 business logic—including push order date constraints, landed cost calculations, catalog CRUD safeguards, and warehouse
@@ -247,6 +266,7 @@ contain functions and classes related to their concerns, and further modularized
 - `fulfillment.py`: Handles open allocation queues, geographically sorted pick tickets, Hard Fulfillment shipping, and order cancellations.
 - `purchasing.py`: Manages vendor purchase orders, reorder-point replenishment reports, brand-grouped auto-PO creation, and PO-backed dock receiving.
 - `analytics.py`: Pure JSON-serializable business intelligence service layer (margins, trends, valuation, AR aging, vendor freight, audit KPIs) paired with a CLI KPI dashboard and CSV export.
+- `auth.py`: Salted PBKDF2-HMAC-SHA256 authentication, 5-role RBAC permission matrix (`ADMIN` full access), user management service/CLI, and session context for operator attribution.
 
 This modular approach significantly improves both readability and maintainability.
 
@@ -286,12 +306,6 @@ dashboard frontend) for live browser demos and multi-user access.
 Purchase Order generation, threshold-based replenishment, physical bin capacity tracking, geographically sorted Pick
 Tickets, and Cycle Count Books are now built. Next on the inventory control roadmap is seasonal space reallocation on
 top of the warehouse mapping layer, allowing staff to shift bin allocations dynamically as seasonal demand changes.
-
-### Role-Based Access Control (RBAC)
-This application is growing into a full Warehouse Management System (WMS), meaning it could theoretically be used by
-a variety of people, from sales personnel to order selectors. Order selectors shouldn't need access to customers'
-financial information, and sales personnel shouldn't be altering cycle counts. I need to implement a simple login system
-(or user-role prompt) so that users only have access to the modules they need.
 
 ## How to Run
 
