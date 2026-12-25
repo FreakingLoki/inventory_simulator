@@ -19,3 +19,6 @@ bump_dates.py
 patch_costs.py
 
 .coverage
+
+# ignore exported analytics reports
+reports/
