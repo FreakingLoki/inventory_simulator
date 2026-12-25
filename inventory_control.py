@@ -9,6 +9,7 @@ and auditing / cycle count books (`auditing.py`).
 import auditing
 import catalog
 import logistics
+import quotes
 
 
 def inventory_management_menu():
@@ -33,6 +34,7 @@ def inventory_management_menu():
         print("10: Quick Stock & Restock ETA Check")
         print("11: Update Product Pricing & Cost")
         print("12: Inventory Auditing & Cycle Count Books")
+        print("13: Manage Kit & Quoting Rules")
         print("99: Return to Main Menu")
 
         choice = input("\nEnter Selection: ")
@@ -61,6 +63,8 @@ def inventory_management_menu():
                 catalog.update_product_pricing()
             case '12':
                 auditing.auditing_menu()
+            case '13':
+                quotes.manage_kit_rules_menu()
             case '99':
                 break
             case _:

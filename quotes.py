@@ -393,3 +393,275 @@ def generate_quote(product_id):
     finally:
         if connection:
             connection.close()
+
+
+# --- Persistent Kit / BOM & Category Matching Rule Services ---
+
+def get_category_kit_rules(category=None):
+    """
+    Retrieve configured accessory BOM ratios and sub-type matching rules from SQLite.
+
+    Args:
+        category (str | None): Optional case-insensitive category filter.
+
+    Returns:
+        tuple[list[dict], dict[str, str]]: `(kit_rules, matching_rules)` where
+            `kit_rules` lists `{category, required_accessory, quantity_multiplier}`
+            dicts and `matching_rules` maps `category -> color_matching_type`.
+    """
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+
+        if category and category.strip():
+            cat = category.strip()
+            cursor.execute("""
+                SELECT category, required_accessory, quantity_multiplier
+                FROM requirements
+                WHERE LOWER(category) = LOWER(?)
+                ORDER BY category ASC, required_accessory ASC
+            """, (cat,))
+            kit_rows = [dict(r) for r in cursor.fetchall()]
+
+            cursor.execute("""
+                SELECT category, color_matching_type
+                FROM rules
+                WHERE LOWER(category) = LOWER(?)
+                ORDER BY category ASC
+            """, (cat,))
+            rule_rows = cursor.fetchall()
+        else:
+            cursor.execute("""
+                SELECT category, required_accessory, quantity_multiplier
+                FROM requirements
+                ORDER BY category ASC, required_accessory ASC
+            """)
+            kit_rows = [dict(r) for r in cursor.fetchall()]
+
+            cursor.execute("""
+                SELECT category, color_matching_type
+                FROM rules
+                ORDER BY category ASC
+            """)
+            rule_rows = cursor.fetchall()
+
+        matching_map = {r['category']: r['color_matching_type'] for r in rule_rows}
+        return kit_rows, matching_map
+    except sqlite3.Error as e:
+        print(f"Database Error:\n{e}")
+        return [], {}
+    finally:
+        if connection:
+            connection.close()
+
+
+def upsert_kit_rule(category, required_accessory, quantity_multiplier):
+    """
+    Create or update an accessory BOM ratio rule in the `requirements` table.
+
+    Uses explicit SELECT/UPDATE/INSERT rather than `ON CONFLICT` so it works
+    identically on both fresh schema databases and legacy pandas-seeded tables
+    that lack a unique index.
+
+    Args:
+        category (str): Product category name.
+        required_accessory (str): Accessory sub-category name.
+        quantity_multiplier (float): Positive units required per main unit.
+
+    Returns:
+        bool: True on success, False if validation fails or a DB error occurs.
+    """
+    cat = (category or '').strip()
+    acc = (required_accessory or '').strip()
+    if not cat or not acc:
+        print("[!] Category and required accessory name cannot be empty.")
+        return False
+
+    try:
+        mult = float(quantity_multiplier)
+    except (TypeError, ValueError):
+        print("[!] Quantity multiplier must be a positive number.")
+        return False
+
+    if mult <= 0:
+        print("[!] Quantity multiplier must be greater than zero.")
+        return False
+
+    connection = None
+    try:
+        connection = database.get_connection()
+        cursor = connection.cursor()
+        cursor.execute("""
+            SELECT rowid FROM requirements
+            WHERE LOWER(category) = LOWER(?) AND LOWER(required_accessory) = LOWER(?)
+        """, (cat, acc))
+        existing = cursor.fetchone()
+        if existing:
+            cursor.execute(
+                "UPDATE requirements SET quantity_multiplier = ? WHERE rowid = ?",
+                (mult, existing[0]),
+            )
+        else:
+            cursor.execute(
+                "INSERT INTO requirements (category, required_accessory, quantity_multiplier) VALUES (?, ?, ?)",
+                (cat, acc, mult),
+            )
+        connection.commit()
+        return True
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        print(f"Database Error:\n{e}")
+        return False
+    finally:
+        if connection:
+            connection.close()
+
+
+def delete_kit_rule(category, required_accessory):
+    """
+    Delete an accessory BOM ratio rule from the `requirements` table.
+
+    Returns:
+        bool: True if a rule was removed, False if not found or on error.
+    """
+    cat = (category or '').strip()
+    acc = (required_accessory or '').strip()
+    if not cat or not acc:
+        return False
+
+    connection = None
+    try:
+        connection = database.get_connection()
+        cursor = connection.cursor()
+        cursor.execute("""
+            DELETE FROM requirements
+            WHERE LOWER(category) = LOWER(?) AND LOWER(required_accessory) = LOWER(?)
+        """, (cat, acc))
+        connection.commit()
+        return cursor.rowcount > 0
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        print(f"Database Error:\n{e}")
+        return False
+    finally:
+        if connection:
+            connection.close()
+
+
+def set_category_matching_rule(category, color_matching_type):
+    """
+    Create or update the sub-type/color matching rule for a product category.
+
+    Args:
+        category (str): Product category name.
+        color_matching_type (str): `'Optional'`, `'Required'`, or `'Ignore'`.
+
+    Returns:
+        bool: True on success, False if validation fails or on DB error.
+    """
+    cat = (category or '').strip()
+    mode = (color_matching_type or '').strip().title()
+    if not cat:
+        print("[!] Category name cannot be empty.")
+        return False
+    if mode not in ('Optional', 'Required', 'Ignore'):
+        print("[!] Matching rule must be 'Optional', 'Required', or 'Ignore'.")
+        return False
+
+    connection = None
+    try:
+        connection = database.get_connection()
+        cursor = connection.cursor()
+        cursor.execute(
+            "UPDATE rules SET color_matching_type = ? WHERE LOWER(category) = LOWER(?)",
+            (mode, cat),
+        )
+        if cursor.rowcount == 0:
+            cursor.execute(
+                "INSERT INTO rules (category, color_matching_type) VALUES (?, ?)",
+                (cat, mode),
+            )
+        connection.commit()
+        return True
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        print(f"Database Error:\n{e}")
+        return False
+    finally:
+        if connection:
+            connection.close()
+
+
+def display_kit_rules(category=None):
+    """Display configured BOM accessory ratios, matching policies, and estimator status."""
+    kit_rules, matching_rules = get_category_kit_rules(category=category)
+    print("\n--- Kit / BOM Accessory Rules ---")
+    if not kit_rules:
+        print("No kit accessory ratio rules configured.")
+    else:
+        print(f"{'Category':<18} | {'Required Accessory':<28} | {'Multiplier':>10}")
+        print("-" * 62)
+        for rule in kit_rules:
+            print(
+                f"{rule['category'][:18]:<18} | {rule['required_accessory'][:28]:<28} | "
+                f"{rule['quantity_multiplier']:>10.2f}"
+            )
+
+    print("\n--- Category Sub-Type Matching & Estimator Registry ---")
+    categories = sorted(
+        set(matching_rules.keys())
+        | {r['category'] for r in kit_rules}
+        | (set() if category else set(estimators.list_registered_estimators()))
+    )
+    if not categories:
+        print("No category rules configured.")
+        return
+
+    print(f"{'Category':<18} | {'Matching Policy':<16} | {'Site Estimator'}")
+    print("-" * 55)
+    for cat in categories:
+        policy = matching_rules.get(cat, 'Required')
+        has_est = "Registered" if estimators.has_estimator(cat) else "None (BOM/Custom)"
+        print(f"{cat[:18]:<18} | {policy:<16} | {has_est}")
+
+
+def manage_kit_rules_menu():
+    """Interactive submenu for viewing and editing persistent SQLite Kit/BOM rules."""
+    while True:
+        print("\n --- Manage Kit & Quoting Rules ---")
+        print("01: View All Kit & Matching Rules")
+        print("02: Add / Update Accessory Kit Rule")
+        print("03: Delete Accessory Kit Rule")
+        print("04: Set Category Sub-Type Matching Rule")
+        print("99: Return to Inventory Management")
+
+        choice = input("\nEnter Selection: ").strip()
+        match choice:
+            case '01':
+                display_kit_rules()
+            case '02':
+                cat = input("Enter Category Name: ").strip()
+                acc = input("Enter Required Accessory Sub-Category: ").strip()
+                mult_raw = input("Enter Quantity Multiplier per main unit: ").strip()
+                if upsert_kit_rule(cat, acc, mult_raw):
+                    print(f"[SUCCESS] Kit rule saved: {cat} -> {acc} (x{float(mult_raw):.2f}).")
+            case '03':
+                cat = input("Enter Category Name: ").strip()
+                acc = input("Enter Accessory Sub-Category to remove: ").strip()
+                if delete_kit_rule(cat, acc):
+                    print(f"[SUCCESS] Removed kit rule: {cat} -> {acc}.")
+                else:
+                    print(f"[!] Kit rule '{cat} -> {acc}' not found.")
+            case '04':
+                cat = input("Enter Category Name: ").strip()
+                policy = input("Enter Matching Policy (Optional / Required / Ignore): ").strip()
+                if set_category_matching_rule(cat, policy):
+                    print(f"[SUCCESS] Matching policy for '{cat}' set to '{policy.title()}'.")
+            case '99':
+                break
+            case _:
+                print("Invalid selection.")

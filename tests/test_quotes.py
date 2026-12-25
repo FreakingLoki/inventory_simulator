@@ -29,7 +29,7 @@ def _seed_siding_accessory(mock_db, prod_id=100002, sub_cat_id=2, sub_cat_name='
         VALUES ({prod_id}, 1, {sub_cat_id}, '{name}', '{sub_type}', 'PC', {price}, 8.0, 1.0, 50);
         INSERT INTO inventory_status (product_id, quantity_on_hand, quantity_allocated, quantity_incoming, expected_restock_date)
         VALUES ({prod_id}, {on_hand}, {allocated}, {incoming}, '{restock_date}');
-        INSERT INTO requirements (category, required_accessory, quantity_multiplier)
+        INSERT OR IGNORE INTO requirements (category, required_accessory, quantity_multiplier)
         VALUES ('Siding', '{sub_cat_name}', 2.0);
     """)
     mock_db.commit()
@@ -262,7 +262,7 @@ def test_generate_quote_optional_color_matching_contrasting_trim(mock_db, capsys
     """Verify `rules` table enables contrasting trim selection when color_matching_type is 'Optional'."""
     cursor = mock_db.cursor()
     cursor.executescript("""
-        CREATE TABLE rules (
+        CREATE TABLE IF NOT EXISTS rules (
             category TEXT,
             color_matching_type TEXT
         );
@@ -298,4 +298,54 @@ def test_generate_quote_optional_color_matching_contrasting_trim(mock_db, capsys
     with patch('builtins.input', side_effect=['1', '', '10']):
         matched = quotes.generate_quote(100001)
     assert matched['accessories'][0]['sub_type'] == 'Snow White'
+
+
+def test_kit_rules_crud_display_and_menu(mock_db, capsys):
+    """Verify persistent SQLite Kit/BOM CRUD helpers, validation guards, display, and menu routing."""
+    # Validation guards
+    assert quotes.upsert_kit_rule('', 'J-Channel', 1.0) is False
+    assert quotes.upsert_kit_rule('Ceiling Tiles', 'Grid Kit', 0) is False
+    assert quotes.upsert_kit_rule('Ceiling Tiles', 'Grid Kit', 'bad') is False
+    assert quotes.set_category_matching_rule('', 'Optional') is False
+    assert quotes.set_category_matching_rule('Ceiling Tiles', 'InvalidPolicy') is False
+
+    # Insert, update (case-insensitive), query, and display
+    assert quotes.upsert_kit_rule('Ceiling Tiles', 'Grid Kit', 0.5) is True
+    assert quotes.upsert_kit_rule('ceiling tiles', 'grid kit', 0.75) is True
+    assert quotes.set_category_matching_rule('Ceiling Tiles', 'ignore') is True
+    assert quotes.set_category_matching_rule('Ceiling Tiles', 'optional') is True
+
+    kits, rules = quotes.get_category_kit_rules('ceiling tiles')
+    assert len(kits) == 1
+    assert kits[0]['quantity_multiplier'] == 0.75
+    assert rules == {'Ceiling Tiles': 'Optional'}
+
+    quotes.display_kit_rules()
+    out = capsys.readouterr().out
+    assert "Ceiling Tiles" in out
+    assert "Grid Kit" in out
+    assert "Registered" in out
+    assert "None (BOM/Custom)" in out
+
+    # Delete existing and missing rules
+    assert quotes.delete_kit_rule('Ceiling Tiles', 'Grid Kit') is True
+    assert quotes.delete_kit_rule('Ceiling Tiles', 'Grid Kit') is False
+
+    # Interactive submenu flows (view, upsert, delete, matching rule, invalid, return)
+    menu_inputs = [
+        '01',
+        '02', 'Decking', 'Hidden Fasteners', '2.5',
+        '04', 'Decking', 'Ignore',
+        '03', 'Decking', 'Hidden Fasteners',
+        '03', 'Decking', 'Missing Item',
+        'bad', '99',
+    ]
+    with patch('builtins.input', side_effect=menu_inputs):
+        quotes.manage_kit_rules_menu()
+    menu_out = capsys.readouterr().out
+    assert "Kit rule saved" in menu_out
+    assert "Matching policy for 'Decking' set to 'Ignore'" in menu_out
+    assert "Removed kit rule" in menu_out
+    assert "not found" in menu_out
+    assert "Invalid selection" in menu_out
 

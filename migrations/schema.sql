@@ -3,7 +3,7 @@
 -- =============================================================================
 -- Decouples static product catalog metadata, fluid warehouse logistics,
 -- customer financial ledgers, immutable historical transactions, and
--- physical warehouse bin mapping into 16 core relational tables.
+-- physical warehouse bin mapping into 16 core operational + 2 rulebook tables.
 -- =============================================================================
 
 -- Enforce referential integrity constraints across all foreign keys in SQLite
@@ -203,4 +203,22 @@ CREATE TABLE cycle_count_items (
     FOREIGN KEY (book_id) REFERENCES cycle_count_books(book_id) ON DELETE CASCADE,
     FOREIGN KEY (product_id) REFERENCES products(product_id),
     UNIQUE(book_id, product_id)
+);
+
+-- -----------------------------------------------------------------------------
+-- 8. Configurable Kit / BOM & Matching Rulebooks
+-- Persisted in SQLite so users can add/edit accessory ratios and matching
+-- policies for any product category without modifying code or CSV files.
+-- Seeded from `data/requirements.csv` and `data/category_rules.csv` when empty.
+-- -----------------------------------------------------------------------------
+CREATE TABLE requirements (
+    category TEXT NOT NULL,
+    required_accessory TEXT NOT NULL,
+    quantity_multiplier REAL NOT NULL,
+    UNIQUE(category, required_accessory)
+);
+
+CREATE TABLE rules (
+    category TEXT PRIMARY KEY,
+    color_matching_type TEXT NOT NULL DEFAULT 'Required'
 );

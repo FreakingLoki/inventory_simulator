@@ -200,6 +200,18 @@ def mock_db():
             UNIQUE(book_id, product_id)
         );
 
+        CREATE TABLE requirements (
+            category TEXT NOT NULL,
+            required_accessory TEXT NOT NULL,
+            quantity_multiplier REAL NOT NULL,
+            UNIQUE(category, required_accessory)
+        );
+
+        CREATE TABLE rules (
+            category TEXT PRIMARY KEY,
+            color_matching_type TEXT NOT NULL DEFAULT 'Required'
+        );
+
         -- Seed baseline hierarchy and Hero product (#100001) used across unit tests
         INSERT INTO brands (brand_id, brand_name) VALUES (1, 'Vertex Premium');
         INSERT INTO categories (category_id, category_name) VALUES (1, 'Siding');

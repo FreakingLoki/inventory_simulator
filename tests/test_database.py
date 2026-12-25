@@ -59,6 +59,7 @@ def test_ensure_schema_updates_upgrades_legacy_db_idempotently(tmp_path):
     assert {
         'purchase_orders', 'po_items',
         'inventory_transactions', 'cycle_count_books', 'cycle_count_items',
+        'requirements', 'rules',
     }.issubset(tables)
 
     # Verify legacy order was backfilled as SHIPPED with shipped_date = order_date
@@ -113,6 +114,42 @@ def test_initialize_local_database_loads_rulebooks(tmp_path, monkeypatch):
 
     assert req_count > 0
     assert rule_count > 0
+
+
+def test_initialize_local_database_preserves_custom_kit_rules(tmp_path, monkeypatch):
+    """Verify re-running `initialize_local_database()` preserves custom user-added Kit/BOM rules."""
+    db_path = tmp_path / "custom_rules.db"
+    _create_db_from_schema(db_path)
+
+    monkeypatch.setattr(database, 'DB_FILE', str(db_path))
+    database.initialize_local_database()
+
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "INSERT INTO requirements (category, required_accessory, quantity_multiplier) VALUES (?, ?, ?);",
+        ('Ceiling Tiles', 'Grid Kit', 0.5),
+    )
+    conn.execute(
+        "INSERT INTO rules (category, color_matching_type) VALUES (?, ?);",
+        ('Ceiling Tiles', 'Ignore'),
+    )
+    conn.commit()
+    conn.close()
+
+    # Re-initialize on startup — custom rules must NOT be wiped out
+    database.initialize_local_database()
+
+    conn = sqlite3.connect(db_path)
+    custom_req = conn.execute(
+        "SELECT quantity_multiplier FROM requirements WHERE category = 'Ceiling Tiles' AND required_accessory = 'Grid Kit';"
+    ).fetchone()
+    custom_rule = conn.execute(
+        "SELECT color_matching_type FROM rules WHERE category = 'Ceiling Tiles';"
+    ).fetchone()
+    conn.close()
+
+    assert custom_req == (0.5,)
+    assert custom_rule == ('Ignore',)
 
 
 def test_get_connection_enables_foreign_keys_and_row_factory(tmp_path, monkeypatch):

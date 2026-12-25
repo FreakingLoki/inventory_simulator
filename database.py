@@ -6,10 +6,10 @@ loads CSV-based quoting rulebooks into SQLite tables for fast querying,
 and validates runtime environment and schema integrity before startup.
 """
 
+import csv
 import os
 import sys
 import sqlite3
-import pandas as pd
 from migrations import migrate
 
 # Resolve project paths relative to this module so lookups work from any working directory
@@ -217,17 +217,34 @@ def ensure_schema_updates(connection):
         );
     """)
 
+    # 6. Ensure configurable Kit/BOM & matching rulebook tables exist persistently
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS requirements (
+            category TEXT NOT NULL,
+            required_accessory TEXT NOT NULL,
+            quantity_multiplier REAL NOT NULL,
+            UNIQUE(category, required_accessory)
+        );
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS rules (
+            category TEXT PRIMARY KEY,
+            color_matching_type TEXT NOT NULL DEFAULT 'Required'
+        );
+    """)
+
     connection.commit()
 
 
 def initialize_local_database():
     """
-    Ensure the local SQLite database and operational rulebook tables exist.
+    Ensure the local SQLite database and persistent rulebook tables exist.
 
     On a first launch (when DB_FILE is missing), runs the migration ETL pipeline
     to create and populate the 3NF schema from legacy CSV files. Afterwards,
-    applies any idempotent schema upgrades and refreshes the `requirements` and
-    `rules` helper tables from their respective CSV rulebooks in `data/`.
+    applies idempotent schema upgrades and seeds `requirements` and `rules`
+    from `data/` CSVs using stdlib `csv` ONLY when each table is empty, so any
+    user-customized Kit/BOM rules persist across restarts.
     """
     # Auto-install and populate the normalized database on first launch
     if not os.path.exists(DB_FILE):
@@ -239,19 +256,45 @@ def initialize_local_database():
     try:
         connection = get_connection()
 
-        # Apply any missing incremental columns to existing local databases
+        # Apply any missing incremental columns and tables to existing local databases
         ensure_schema_updates(connection)
+        cursor = connection.cursor()
 
-        # Load CSV rulebooks from data/ into SQLite tables via pandas for SQL-based quote lookups
-        requirements_csv = os.path.join(DATA_DIR, 'requirements.csv')
-        if os.path.exists(requirements_csv):
-            requirements_df = pd.read_csv(requirements_csv)
-            requirements_df.to_sql('requirements', connection, if_exists='replace', index=False)
+        # Seed CSV rulebooks only when tables are empty to preserve user edits
+        cursor.execute("SELECT COUNT(*) FROM requirements;")
+        if cursor.fetchone()[0] == 0:
+            requirements_csv = os.path.join(DATA_DIR, 'requirements.csv')
+            if os.path.exists(requirements_csv):
+                with open(requirements_csv, mode='r', encoding='utf-8', newline='') as f:
+                    for row in csv.DictReader(f):
+                        cursor.execute(
+                            """INSERT OR IGNORE INTO requirements
+                               (category, required_accessory, quantity_multiplier)
+                               VALUES (?, ?, ?);""",
+                            (
+                                row['category'].strip(),
+                                row['required_accessory'].strip(),
+                                float(row['quantity_multiplier']),
+                            ),
+                        )
 
-        category_rules_csv = os.path.join(DATA_DIR, 'category_rules.csv')
-        if os.path.exists(category_rules_csv):
-            rules_df = pd.read_csv(category_rules_csv)
-            rules_df.to_sql('rules', connection, if_exists='replace', index=False)
+        cursor.execute("SELECT COUNT(*) FROM rules;")
+        if cursor.fetchone()[0] == 0:
+            category_rules_csv = os.path.join(DATA_DIR, 'category_rules.csv')
+            if os.path.exists(category_rules_csv):
+                with open(category_rules_csv, mode='r', encoding='utf-8', newline='') as f:
+                    for row in csv.DictReader(f):
+                        cursor.execute(
+                            """INSERT OR IGNORE INTO rules
+                               (category, color_matching_type)
+                               VALUES (?, ?);""",
+                            (
+                                row['category'].strip(),
+                                row['color_matching_type'].strip(),
+                            ),
+                        )
+
+        connection.commit()
     except Exception as e:
         print(f"Rules initialization error:\n{e}")
     finally:
