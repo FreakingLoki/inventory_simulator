@@ -19,6 +19,7 @@ import math
 import random
 import sqlite3
 from datetime import datetime
+import auth
 import database
 
 
@@ -61,6 +62,7 @@ def log_inventory_transaction(
     quantity_after,
     reference_id=None,
     notes=None,
+    performed_by=None,
 ):
     """
     Append an immutable stock movement record to `inventory_transactions`.
@@ -79,14 +81,16 @@ def log_inventory_transaction(
         quantity_after (int): Physical on-hand count after the change.
         reference_id (str | None): Document tag (`'PO-5001'`, `'INV-1001'`, `'BOOK-1'`, etc.).
         notes (str | None): Human-readable context for the audit entry.
+        performed_by (str | None): Operator username; defaults to active session user.
     """
     created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    actor = performed_by if performed_by else auth.get_current_username()
     cursor.execute("""
         INSERT INTO inventory_transactions (
             product_id, transaction_type, quantity_delta,
-            quantity_before, quantity_after, reference_id, notes, created_at
+            quantity_before, quantity_after, reference_id, notes, created_at, performed_by
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (
         int(product_id),
         str(transaction_type).upper(),
@@ -96,6 +100,7 @@ def log_inventory_transaction(
         reference_id,
         notes,
         created_at,
+        actor,
     ))
 
 
@@ -142,7 +147,8 @@ def get_inventory_transactions(product_id=None, transaction_type=None, limit=50)
                 t.quantity_after,
                 t.reference_id,
                 t.notes,
-                t.created_at
+                t.created_at,
+                COALESCE(t.performed_by, 'system') AS performed_by
             FROM inventory_transactions t
             JOIN products p ON t.product_id = p.product_id
             JOIN brands b ON p.brand_id = b.brand_id
@@ -173,19 +179,20 @@ def display_transaction_ledger(product_id=None, transaction_type=None, limit=50)
 
     print(
         f"{'Txn #':<6} | {'Timestamp':<19} | {'Type':<13} | {'SKU':<7} | "
-        f"{'Product':<24} | {'Delta':>6} | {'Before->After':<13} | {'Ref':<11} | {'Notes'}"
+        f"{'Product':<24} | {'Delta':>6} | {'Before->After':<13} | {'Ref':<11} | {'By':<10} | {'Notes'}"
     )
-    print("-" * 130)
+    print("-" * 142)
     for row in rows:
         prod_label = f"{row['product_name']} ({row['sub_type']})"[:24]
         delta_str = f"{row['quantity_delta']:+d}"
         flow_str = f"{row['quantity_before']}->{row['quantity_after']}"
         ref_str = (row['reference_id'] or "-")[:11]
+        by_str = (row.get('performed_by') or "system")[:10]
         notes_str = row['notes'] or ""
         print(
             f"{row['transaction_id']:<6} | {row['created_at']:<19} | {row['transaction_type']:<13} | "
             f"{row['product_id']:<7} | {prod_label:<24} | {delta_str:>6} | "
-            f"{flow_str:<13} | {ref_str:<11} | {notes_str}"
+            f"{flow_str:<13} | {ref_str:<11} | {by_str:<10} | {notes_str}"
         )
 
 
@@ -197,6 +204,7 @@ def create_cycle_count_book(
     aisle=None,
     abc_class='A',
     blind_mode=True,
+    created_by=None,
 ):
     """
     Generate and persist a multi-SKU Cycle Count Book using the chosen audit strategy.
@@ -359,12 +367,13 @@ def create_cycle_count_book(
             else f"{strat} Audit - {scope_filter} ({today_tag})"
         )
 
+        actor = created_by if created_by else auth.get_current_username()
         cursor.execute("""
             INSERT INTO cycle_count_books (
-                book_name, strategy, scope_filter, blind_mode, status, created_at
+                book_name, strategy, scope_filter, blind_mode, status, created_at, created_by
             )
-            VALUES (?, ?, ?, ?, 'OPEN', ?)
-        """, (resolved_name, strat, scope_filter, 1 if blind_mode else 0, created_at))
+            VALUES (?, ?, ?, ?, 'OPEN', ?, ?)
+        """, (resolved_name, strat, scope_filter, 1 if blind_mode else 0, created_at, actor))
         book_id = cursor.lastrowid
 
         for item in selected:

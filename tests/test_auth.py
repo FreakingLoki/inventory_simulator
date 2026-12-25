@@ -146,3 +146,49 @@ def test_login_prompt_and_admin_menu(mock_db, capsys):
         assert "Invalid selection" in out
     finally:
         auth.clear_current_user()
+
+
+def test_operator_attribution_persists_across_modules(mock_db):
+    """Verify active session username is stamped onto orders, payments, POs, books, and ledger rows."""
+    import auditing
+    import customers
+    import orders
+    import purchasing
+
+    cursor = mock_db.cursor()
+    cursor.execute("""
+        INSERT INTO customers (account_number, customer_name, credit_limit, unpaid_balance)
+        VALUES (1001, 'Delta Lumber', 10000.0, 500.0)
+    """)
+    mock_db.commit()
+
+    auth.set_current_user({'user_id': 7, 'username': 'jesse_admin', 'full_name': 'Jesse', 'role': 'ADMIN'})
+    try:
+        # 1. Order submission
+        orders.submit_order(
+            {'items': [{'id': 100001, 'name': 'Double-4 Siding', 'price': 252.0, 'base_cost': 150.0, 'avg_freight_cost': 15.0, 'quantity': 2}]},
+            {'account_number': 1001, 'unpaid_balance': 500.0},
+            504.0,
+            '2026-12-25',
+        )
+        assert cursor.execute("SELECT created_by FROM orders WHERE invoice_number = 1001").fetchone()[0] == 'jesse_admin'
+
+        # 2. Customer payment recording
+        with patch('builtins.input', side_effect=['1001', '100']):
+            customers.record_payment()
+        assert cursor.execute("SELECT recorded_by FROM payments ORDER BY payment_id DESC LIMIT 1").fetchone()[0] == 'jesse_admin'
+
+        # 3. Purchase order creation
+        po_num = purchasing.create_purchase_order(1, [{'product_id': 100001, 'quantity_ordered': 10}], '2027-01-10')
+        assert cursor.execute("SELECT created_by FROM purchase_orders WHERE po_number = ?", (po_num,)).fetchone()[0] == 'jesse_admin'
+
+        # 4. Cycle count book & inventory transaction
+        book_id = auditing.create_cycle_count_book('RANDOM', count=1)
+        assert cursor.execute("SELECT created_by FROM cycle_count_books WHERE book_id = ?", (book_id,)).fetchone()[0] == 'jesse_admin'
+
+        auditing.log_inventory_transaction(cursor, 100001, 'CYCLE_COUNT', 1, 87, 88, reference_id='MANUAL')
+        mock_db.commit()
+        txns = auditing.get_inventory_transactions(product_id=100001, limit=1)
+        assert txns[0]['performed_by'] == 'jesse_admin'
+    finally:
+        auth.clear_current_user()

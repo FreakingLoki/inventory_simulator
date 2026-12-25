@@ -17,6 +17,7 @@ stock replenishment:
 import sqlite3
 from datetime import datetime, timedelta
 import auditing
+import auth
 import database
 
 
@@ -190,7 +191,7 @@ def display_replenishment_report():
         )
 
 
-def create_purchase_order(brand_id, items, expected_delivery_date, order_date=None):
+def create_purchase_order(brand_id, items, expected_delivery_date, order_date=None, created_by=None):
     """
     Validate inputs and persist a new Purchase Order with line items atomically.
 
@@ -292,10 +293,11 @@ def create_purchase_order(brand_id, items, expected_delivery_date, order_date=No
         cursor.execute("SELECT COALESCE(MAX(po_number), 5000) + 1 FROM purchase_orders")
         po_number = cursor.fetchone()[0]
 
+        actor = created_by if created_by else auth.get_current_username()
         cursor.execute("""
-            INSERT INTO purchase_orders (po_number, brand_id, order_date, expected_delivery_date, status, total_freight_cost)
-            VALUES (?, ?, ?, ?, 'OPEN', 0.0)
-        """, (po_number, int(brand_id), resolved_order_date, expected_delivery_date))
+            INSERT INTO purchase_orders (po_number, brand_id, order_date, expected_delivery_date, status, total_freight_cost, created_by)
+            VALUES (?, ?, ?, ?, 'OPEN', 0.0, ?)
+        """, (po_number, int(brand_id), resolved_order_date, expected_delivery_date, actor))
 
         for pid, qty, unit_cost in resolved_lines:
             cursor.execute("""

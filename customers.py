@@ -8,6 +8,7 @@ interactive Customer Management CLI menu.
 
 import sqlite3
 from datetime import datetime
+import auth
 import database
 
 
@@ -158,10 +159,11 @@ def record_payment():
         cursor = connection.cursor()
 
         # 1. Log the permanent payment transaction record for audit history
+        actor = auth.get_current_username()
         cursor.execute("""
-            INSERT INTO payments (account_number, payment_amount, payment_date) 
-            VALUES (?, ?, ?)
-        """, (account_number, payment_amount, payment_date))
+            INSERT INTO payments (account_number, payment_amount, payment_date, recorded_by) 
+            VALUES (?, ?, ?, ?)
+        """, (account_number, payment_amount, payment_date, actor))
 
         # 2. Update the active customer financial ledger
         cursor.execute("""

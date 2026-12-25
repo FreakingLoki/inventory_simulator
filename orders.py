@@ -12,6 +12,7 @@ and rendering historical sales ledgers and invoices.
 import sqlite3
 import math
 from datetime import datetime
+import auth
 import database
 import quotes
 import customers
@@ -124,7 +125,7 @@ def check_order_feasibility(quote_data):
     return True, datetime.now().strftime('%Y-%m-%d'), "READY NOW"
 
 
-def submit_order(quote_data, customer, grand_total, order_date):
+def submit_order(quote_data, customer, grand_total, order_date, created_by=None):
     """
     Atomically persist an allocated order, soft-reserve stock, and bill the customer.
 
@@ -162,9 +163,10 @@ def submit_order(quote_data, customer, grand_total, order_date):
             """)
 
         # 1. Insert the order header record in ALLOCATED status (awaiting truck loading)
+        actor = created_by if created_by else auth.get_current_username()
         cursor.execute(
-            "INSERT INTO orders (invoice_number, account_number, order_date, order_status) VALUES (?, ?, ?, 'ALLOCATED')",
-            (invoice_nbr, acct_num, order_date)
+            "INSERT INTO orders (invoice_number, account_number, order_date, order_status, created_by) VALUES (?, ?, ?, 'ALLOCATED', ?)",
+            (invoice_nbr, acct_num, order_date, actor)
         )
 
         # 2. Log every normalized line item with locked POS price/landed cost and soft-allocate stock
@@ -536,7 +538,8 @@ def get_invoice_data(invoice_number):
         cursor = connection.cursor()
         sql_query = """
             SELECT o.invoice_number, o.order_date as date, o.order_status, o.shipped_date,
-                   o.account_number, b.brand_name as brand, p.product_name as name, 
+                   o.account_number, COALESCE(o.created_by, 'system') as created_by,
+                   b.brand_name as brand, p.product_name as name, 
                    oi.quantity, p.unit, (oi.quantity * oi.price_at_sale) as line_total,
                    c.customer_name
             FROM orders o
@@ -581,6 +584,8 @@ def display_invoice(invoice_data):
     if shipped_date:
         print(f"{'Shipped: ' + shipped_date:^60}")
     print(f"{'Customer: ' + customer:^60}")
+    if header.get('created_by'):
+        print(f"{'Entered By: ' + str(header['created_by']):^60}")
     print("=" * 60)
 
     # Print each line item and accumulate the invoice grand total
