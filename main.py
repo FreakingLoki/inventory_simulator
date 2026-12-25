@@ -3,10 +3,11 @@ Main Entry Point for the Portfolio: WMS Simulator.
 
 Orchestrates the top-level interactive CLI loop and routes user selections
 to the appropriate domain modules (quoting, catalog, inventory control, orders,
-customers, warehouse facility management, order fulfillment/shipping, and
-purchasing & replenishment).
+customers, warehouse facility management, order fulfillment/shipping,
+purchasing & replenishment, and business analysis & KPI reporting).
 """
 
+import analytics
 import catalog
 import customers
 import database
@@ -37,6 +38,7 @@ def main_menu():
         print("07: Manage Facility Layout")
         print("08: Order Fulfillment & Shipping")
         print("09: Purchasing & Replenishment")
+        print("10: Business Analysis & KPI Dashboard")
         print("99: Exit")
 
         choice = input("\nEnter Selection: ")
@@ -60,6 +62,8 @@ def main_menu():
                 fulfillment.fulfillment_menu()
             case '09':
                 purchasing.purchasing_menu()
+            case '10':
+                analytics.analytics_menu()
             case '99':
                 print("Exiting...")
                 break
