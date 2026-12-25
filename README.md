@@ -44,12 +44,19 @@ separates static product catalog descriptions from active warehouse logistics (i
 and historical transactions. By utilizing standard SQL `JOIN` queries, the application retrieves dynamic layouts rapidly
 without risking data redundancy or update anomalies.
 
-### Precision Quoting
-Users can choose between four methods for calculating quotes:
-- **Standard:** Uses industry-average ratios for quick estimates
-- **Site-Specific:** Prompts the user for actual job-site measurements for highly accurate material lists
-- **Custom:** Allows for manual entry of specific product counts
-- **Skip:** Quickly generates a quote for only the main product without recommending add-ons
+### Precision Quoting & Multi-Line Order Cart
+The quoting and order-entry engine decouples category-specific estimation from core invoice logic so distributors can
+sell standalone SKUs (e.g., spray foam, ceiling tiles, corrugated roofing) and full estimated job packages on the same
+invoice:
+- **Multi-Line Order Cart (`orders.py`, `quotes.py`):** Combine any mix of standalone SKUs and kit/site-estimated
+packages in one cart with automatic duplicate-SKU merging, live line-item editing/removal, and cart-wide
+Available-To-Promise (ATP) stock alerts.
+- **Four Calculation Modes per Package:** Standard (database-driven BOM ratios), Site-Specific (pluggable geometry
+estimators), Custom (manual accessory counts), and Skip (main item only).
+- **Pluggable Estimator Registry (`estimators.py`):** Uses a Strategy + Registry pattern (`BaseEstimator`) separating
+pure estimation math from CLI input collection so new categories can plug in without modifying `quotes.py`.
+- **Persistent Kit / BOM Rule Management:** Accessory ratios (`requirements`) and sub-type matching policies (`rules`)
+are persisted in SQLite (seeded once from `data/` CSVs when empty) and editable inside **Inventory Management → Option 13**.
 
 ### Inventory Seeding and Randomization
 All synthetic dataset generators and warehouse layout utilities live in the `seeding/` package (`seed_inventory.py`,
@@ -136,8 +143,8 @@ physical stock drops below active soft allocations.
 ## Technical Architecture
 
 ### The Stack
-Python 3.x and standard built-in `sqlite3` for pure SQL transaction handling (with legacy support for `pandas`
-initializing basic operational rule sets).
+Python 3.10+ using the standard library (`sqlite3`, `csv`, `abc`, `datetime`) with zero runtime `pandas` dependency.
+`pytest` and `pytest-cov` are used for automated unit testing.
 
 ### Data Model
 The project relies on a 3NF relational layout with 16 core tables:
@@ -160,8 +167,8 @@ the relational source of truth for inbound stock and ETAs.
 persisted multi-SKU Cycle Count Books tracking strategy metadata, blind-mode configuration, counted variances, and
 landed-cost shrinkage snapshots.
 
-The `data/requirements.csv` and `data/category_rules.csv` continue to serve as the local "rulebooks" determining how
-many accessories map to hero products and how color matching is handled per material type.
+The `data/requirements.csv` and `data/category_rules.csv` serve as initial seed rulebooks for the persistent SQLite
+`requirements` and `rules` tables (seeded only when empty so custom Kit/BOM rules survive restarts).
 
 ### Environment Safety
 All runtime modules open SQLite connections through `database.get_connection()`, which anchors the database path to the
@@ -173,8 +180,8 @@ tables plus their required columns are present via `PRAGMA table_info`, and runs
 application exits safely after warning the user.
 
 ### Automated Testing
-The application employs a comprehensive unit testing suite built with `pytest` (**124 passing tests achieving 91%
-statement coverage** across all **12 core modules**). To protect the integrity of live data, tests route calls from
+The application employs a comprehensive unit testing suite built with `pytest` (**134 passing tests achieving 90%
+statement coverage** across all **13 core modules**). To protect the integrity of live data, tests route calls from
 `database.get_connection()` through an isolated, in-memory SQLite database initialized via a shared `conftest.py`
 fixture (alongside `tmp_path` isolation for database bootstrap and environment integrity tests). This ensures complex
 business logic—including push order date constraints, landed cost calculations, catalog CRUD safeguards, and warehouse
@@ -218,10 +225,11 @@ contain functions and classes related to their concerns, and further modularized
 - `customers.py`: Handles customer lookups, account directory, credit checks/limit updates, payment recording, and payment history.
 - `catalog.py`: Handles product and 3NF hierarchy (`brands`, `categories`, `sub_categories`) CRUD, pricing updates, and catalog displays.
 - `logistics.py`: Handles stock/allocation/restock queries, PO receiving, and physical cycle counts.
-- `inventory_control.py`: Interactive Inventory Management menu router dispatching catalog, logistics, and auditing workflows.
+- `inventory_control.py`: Interactive Inventory Management menu router dispatching catalog, logistics, auditing, and Kit/BOM rule management workflows.
 - `auditing.py`: Records immutable `inventory_transactions` audit entries and manages persisted Random/Zone/ABC Cycle Count Books and shrinkage summaries.
-- `orders.py`: Houses quote action handling, quote modification, order submission, and historical invoice/ledger tools.
-- `quotes.py`: Contains all Precision Quoting math and `category_rules` color-matching logic.
+- `orders.py`: Houses the multi-line quote/order cart builder (`handle_cart_actions`), aggregated ATP feasibility checks, order submission, and historical invoice/ledger tools.
+- `quotes.py`: Provides quote package generation, multi-line cart helpers, and persistent SQLite Kit/BOM and matching rule CRUD.
+- `estimators.py`: Pluggable `BaseEstimator` Strategy + Registry housing UI-agnostic site-measurement estimation math for Siding, Roofing, Sheetrock, and Insulation.
 - `warehouse.py`: Manages physical bin location CRUD, bin directory/search, putaway assignments, capacity synchronization, and bin removal.
 - `fulfillment.py`: Handles open allocation queues, geographically sorted pick tickets, Hard Fulfillment shipping, and order cancellations.
 - `purchasing.py`: Manages vendor purchase orders, reorder-point replenishment reports, brand-grouped auto-PO creation, and PO-backed dock receiving.
