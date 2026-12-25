@@ -343,16 +343,24 @@ def customer_management_menu():
     recording, payment history inspection, and credit limit updates.
     """
     while True:
+        user = auth.get_current_user()
+        can_finance = (user is None) or auth.has_permission('FINANCE_MANAGE', user)
+
         print(f"\n--- Customer Management ---")
         print("01: Look Up Customer Account")
         print("02: List All Customers")
         print("03: Add New Customer")
-        print("04: Record a Payment")
-        print("05: View Payment History")
-        print("06: Update Credit Limit")
+        if can_finance:
+            print("04: Record a Payment")
+            print("05: View Payment History")
+            print("06: Update Credit Limit")
         print("99: Return to Main Menu")
 
         choice = input("\nEnter Selection: ")
+
+        if choice in ('04', '05', '06') and not can_finance:
+            print("[!] Access denied: FINANCE or ADMIN role required.")
+            continue
 
         match choice:
             case '01':

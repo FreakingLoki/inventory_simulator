@@ -4,10 +4,12 @@ Main Entry Point for the Portfolio: WMS Simulator.
 Orchestrates the top-level interactive CLI loop and routes user selections
 to the appropriate domain modules (quoting, catalog, inventory control, orders,
 customers, warehouse facility management, order fulfillment/shipping,
-purchasing & replenishment, and business analysis & KPI reporting).
+purchasing & replenishment, business analysis & KPI reporting, and RBAC user
+management).
 """
 
 import analytics
+import auth
 import catalog
 import customers
 import database
@@ -18,30 +20,54 @@ import purchasing
 import warehouse
 
 
+MENU_ITEMS = (
+    ('01', 'Build Quote / New Order', ('QUOTE_ORDER',)),
+    ('02', 'List Hero Products', ('CATALOG_VIEW',)),
+    ('03', 'List All Products', ('CATALOG_VIEW',)),
+    ('04', 'View Order History', ('ORDER_HISTORY',)),
+    ('05', 'Manage Inventory', ('INVENTORY_MANAGE', 'WAREHOUSE_MANAGE', 'AUDITING')),
+    ('06', 'Manage Customers', ('CUSTOMER_VIEW',)),
+    ('07', 'Manage Facility Layout', ('WAREHOUSE_MANAGE',)),
+    ('08', 'Order Fulfillment & Shipping', ('FULFILLMENT',)),
+    ('09', 'Purchasing & Replenishment', ('PURCHASING',)),
+    ('10', 'Business Analysis & KPI Dashboard', ('ANALYTICS',)),
+    ('11', 'Manage Users & Roles', ('USER_MANAGE',)),
+)
+
+
+def _is_option_allowed(required_perms, user):
+    """Return True if `user` holds at least one required permission (ADMIN passes all)."""
+    return any(auth.has_permission(perm, user) for perm in required_perms)
+
+
 def main_menu():
     """
-    Display the primary CLI navigation menu and dispatch user selections.
+    Display the role-scoped CLI navigation menu and dispatch user selections.
 
-    Runs in an infinite loop until the user selects '99' to exit, delegating
-    each menu option to its corresponding domain module to maintain a strict
-    Separation of Concerns.
+    Shows only the options permitted for the authenticated session user (`ADMIN`
+    sees every module including User & Role Management), blocks unauthorized
+    direct entry, and supports switching users (`90`) without restarting.
     """
+    perm_lookup = {code: perms for code, _, perms in MENU_ITEMS}
+
     while True:
-        # Render the top-level application navigation options
+        user = auth.get_current_user()
         print(f"\n ----- Main Menu -----")
-        print("01: Build Quote / New Order")
-        print("02: List Hero Products")
-        print("03: List All Products")
-        print("04: View Order History")
-        print("05: Manage Inventory")
-        print("06: Manage Customers")
-        print("07: Manage Facility Layout")
-        print("08: Order Fulfillment & Shipping")
-        print("09: Purchasing & Replenishment")
-        print("10: Business Analysis & KPI Dashboard")
+        if user:
+            print(f" Logged in as: {user.get('full_name', user['username'])} ({user['username']}) [{user['role']}]")
+
+        for code, label, req_perms in MENU_ITEMS:
+            if _is_option_allowed(req_perms, user):
+                print(f"{code}: {label}")
+        print("90: Switch User / Log Out")
         print("99: Exit")
 
-        choice = input("\nEnter Selection: ")
+        choice = input("\nEnter Selection: ").strip()
+
+        if choice in perm_lookup and not _is_option_allowed(perm_lookup[choice], user):
+            role_label = user['role'] if user else 'UNAUTHENTICATED'
+            print(f"[!] Access denied for role '{role_label}'.")
+            continue
 
         # Route the user's selection to the appropriate domain module
         match choice:
@@ -64,6 +90,13 @@ def main_menu():
                 purchasing.purchasing_menu()
             case '10':
                 analytics.analytics_menu()
+            case '11':
+                auth.user_management_menu()
+            case '90':
+                auth.clear_current_user()
+                if not auth.login_prompt():
+                    print("Exiting...")
+                    break
             case '99':
                 print("Exiting...")
                 break
@@ -72,9 +105,9 @@ def main_menu():
 
 
 if __name__ == "__main__":
-    # Bootstrap the local SQLite database and rulebook tables on startup
+    # Bootstrap the local SQLite database, rulebook tables, and default Admin account
     database.initialize_local_database()
 
-    # Only launch the interactive menu if all required 3NF tables pass integrity checks
-    if database.check_setup():
+    # Only launch the interactive menu if integrity checks and operator login succeed
+    if database.check_setup() and auth.login_prompt():
         main_menu()
