@@ -223,3 +223,25 @@ def test_customer_management_menu_routes_all_options(mock_db, capsys):
     assert "Invalid selection" in out
 
 
+def test_customer_management_menu_blocks_finance_for_sales_role(mock_db, capsys):
+    """Verify a SALES-role operator is denied access to finance options 04, 05, and 06."""
+    import auth
+
+    auth.set_current_user({'user_id': 5, 'username': 'sales_rep', 'full_name': 'Sam Sales', 'role': 'SALES'})
+    try:
+        with patch('builtins.input', side_effect=['04', '05', '06', '99']), \
+             patch('customers.record_payment') as mock_pay, \
+             patch('customers.view_payment_history') as mock_hist, \
+             patch('customers.update_credit_limit') as mock_limit:
+            customers.customer_management_menu()
+
+        mock_pay.assert_not_called()
+        mock_hist.assert_not_called()
+        mock_limit.assert_not_called()
+        out = capsys.readouterr().out
+        assert out.count("Access denied: FINANCE or ADMIN role required.") == 3
+    finally:
+        auth.clear_current_user()
+
+
+

@@ -192,3 +192,55 @@ def test_operator_attribution_persists_across_modules(mock_db):
         assert txns[0]['performed_by'] == 'jesse_admin'
     finally:
         auth.clear_current_user()
+
+
+def test_auth_edge_branches_and_menu_failures(mock_db, capsys):
+    """Verify empty user directory, validation guards, own-role sync, and failing menu branches."""
+    # Empty directory display
+    auth.display_users()
+    assert "No user accounts found" in capsys.readouterr().out
+
+    # Empty/non-string authenticate guards
+    assert auth.authenticate_user('', 'pass') is None
+    assert auth.authenticate_user('admin', 12345) is None
+
+    # Seed admin + second admin so own-role sync can demote logged-in user safely
+    auth.ensure_default_admin()
+    second = auth.create_user('boss2', 'Second Admin', 'ADMIN', 'pass1234')
+    assert second is not None
+
+    # Missing-user / invalid-role guards
+    assert auth.update_user_role('ghost', 'SALES') is False
+    assert auth.update_user_role('admin', 'NOT_A_ROLE') is False
+    assert auth.set_user_active('', True) is False
+    assert auth.set_user_active('ghost', False) is False
+    assert auth.change_password('', 'pass1234') is False
+    assert auth.change_password('ghost', 'pass1234') is False
+
+    # Active-session own-role synchronization
+    auth.set_current_user(second)
+    try:
+        assert auth.update_user_role('boss2', 'FINANCE') is True
+        assert auth.get_current_user()['role'] == 'FINANCE'
+
+        # Restore ADMIN to exercise failing menu branches for options 02-05
+        second['role'] = 'ADMIN'
+        auth.set_current_user(second)
+        fail_inputs = [
+            '02', 'admin', 'Dup', 'SALES',      # Duplicate username -> create fails
+            '03', 'ghost', 'SALES',             # Missing user -> role update fails
+            '04', 'ghost',                      # Missing user -> password change fails
+            '05', 'ghost', 'd',                 # Missing user -> status update fails
+            '99',
+        ]
+        with patch('builtins.input', side_effect=fail_inputs), \
+             patch('getpass.getpass', side_effect=['pw1234', 'pw5678']):
+            auth.user_management_menu()
+        out = capsys.readouterr().out
+        assert "Could not create user" in out
+        assert "Role update failed" in out
+        assert "Password update failed" in out
+        assert "Status update failed" in out
+    finally:
+        auth.clear_current_user()
+

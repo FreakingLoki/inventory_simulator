@@ -394,3 +394,37 @@ def test_cart_helpers_merge_warnings_and_display(mock_db, capsys):
     assert "1,235.50" in out
     assert "STOCK ALERTS" in out
 
+
+def test_quotes_extra_edge_branches(mock_db, capsys):
+    """Verify empty filtered kit rules, non-numeric cart qty, and contrasting-color fallback."""
+    # 1. Empty filtered display_kit_rules()
+    quotes.display_kit_rules(category='NoSuchCategory')
+    out = capsys.readouterr().out
+    assert "No kit accessory ratio rules configured." in out
+    assert "No category rules configured." in out
+
+    # 2. Non-numeric add_line_to_cart() quantity
+    cart = quotes.create_empty_cart()
+    hero = quotes.fetch_product_for_cart(100001)
+    assert quotes.add_line_to_cart(cart, hero, 'abc') is False
+    assert "Quantity must be a positive number." in capsys.readouterr().out
+
+    # 3. Contrasting-color selection fallback when user enters non-numeric choice
+    cursor = mock_db.cursor()
+    cursor.executescript("""
+        CREATE TABLE IF NOT EXISTS rules (
+            category TEXT,
+            color_matching_type TEXT
+        );
+        INSERT INTO rules (category, color_matching_type) VALUES ('Siding', 'Optional');
+    """)
+    mock_db.commit()
+    _seed_siding_accessory(mock_db, prod_id=100002, sub_cat_id=2, sub_cat_name='J-Channel',
+                           name='J-Channel', sub_type='Midnight Blue', on_hand=50, incoming=0)
+
+    with patch('builtins.input', side_effect=['1', 'n', 'bad_choice', '10']):
+        result = quotes.generate_quote(100001)
+    assert result is not None
+    assert "Defaulting to hero color (Snow White)" in capsys.readouterr().out
+
+

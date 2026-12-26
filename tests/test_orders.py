@@ -360,3 +360,103 @@ def test_handle_cart_actions_multi_item_checkout_and_editing(mock_db, capsys):
 
     cursor.execute("SELECT product_id, quantity FROM order_items WHERE invoice_number = 1001 ORDER BY product_id")
     assert cursor.fetchall() == [(100001, 5.0), (200001, 6.0)]
+
+
+def test_handle_cart_actions_guards_gates_and_modify_quote_edges(mock_db, capsys):
+    """Verify empty submit guard, cart action error/gate branches, and `modify_quote()` error paths."""
+    import quotes
+
+    # 1. submit_order() rejects empty cart payload
+    orders.submit_order({'items': []}, None, 0.0, '2030-01-01')
+    assert "Cannot submit an empty order" in capsys.readouterr().out
+
+    # 2. handle_cart_actions() guards: empty edit/remove, missing SKU, bad qty, blank pkg SKU,
+    #    out-of-range/non-numeric/negative edits, edit-to-0 remove, invalid choice, discard 'y'
+    cart = quotes.create_empty_cart()
+    low_credit_customer = {
+        'account_number': 1001, 'customer_name': 'Tight Credit',
+        'credit_limit': 100.0, 'unpaid_balance': 0.0,
+    }
+    guard_inputs = [
+        '03',                         # Empty cart edit guard
+        '04',                         # Empty cart remove guard
+        '01', '999999',               # Missing SKU
+        '01', '100001', 'abc',        # Non-numeric qty
+        '02', '',                     # Blank package SKU
+        '01', '100001', '1',          # Add 1 siding ($252 > $100 credit limit)
+        '03', '99',                   # Edit out-of-range
+        '03', 'abc',                  # Edit non-numeric index
+        '03', '1', '-5',              # Edit negative qty
+        '05',                         # Gate 1: Credit Denied
+        '03', '1', '0',               # Edit qty to 0 -> removes line
+        '01', '100001', '1',          # Re-add 1 siding
+        '04', '99',                   # Remove out-of-range
+        '04', 'abc',                  # Remove non-numeric index
+        'bad_choice',                 # Invalid menu selection
+        '06', 'y',                    # Discard cart
+    ]
+    with patch('builtins.input', side_effect=guard_inputs):
+        orders.handle_cart_actions(cart, low_credit_customer)
+    out = capsys.readouterr().out
+    assert "Cart is empty" in out
+    assert "Product ID '999999' not found" in out
+    assert "Invalid numeric quantity" in out
+    assert "Invalid Product ID" in out
+    assert "Selection out of range" in out
+    assert "Invalid numeric entry" in out
+    assert "Quantity cannot be negative" in out
+    assert "Credit Denied" in out
+    assert "Removed Double-4 Siding from cart" in out
+    assert "Invalid selection" in out
+    assert "Cart discarded" in out
+
+    # 3. handle_cart_actions() Gate 2 (stock blocked) and Gate 3 (push-date declined then accepted)
+    siding = quotes.fetch_product_for_cart(100001)  # 87 on-hand, 62 incoming -> 149 max ATP
+    gate_cart = quotes.create_empty_cart()
+    quotes.add_line_to_cart(gate_cart, siding, 200)  # Exceeds 149 ATP -> blocked
+
+    gate_inputs = [
+        '05',                         # Gate 2: ORDER BLOCKED
+        '03', '1', '100',             # Reduce to 100 -> exceeds 87 on-hand, fits ATP (149)
+        '05', 'n',                    # Gate 3: push-date declined
+        '05', 'y',                    # Gate 3: push-date accepted -> submits
+    ]
+    with patch('builtins.input', side_effect=gate_inputs):
+        orders.handle_cart_actions(gate_cart, None)
+    gate_out = capsys.readouterr().out
+    assert "ORDER BLOCKED" in gate_out
+    assert "Order cancelled by user" in gate_out
+    assert "Invoice #1001 successfully logged" in gate_out
+
+    # 4. modify_quote() ValueError, out-of-range, and negative quantity branches
+    quote_data = {
+        'hero': {
+            'id': 100001, 'name': 'Double-4 Siding', 'unit': 'Square', 'price': 252.0,
+            'inventory': 87, 'allocated': 0, 'incoming': 62, 'restock_date': '2030-04-28',
+        },
+        'quantity': 10.0,
+        'accessories': [
+            {
+                'id': 100002, 'name': 'J-Channel', 'price': 17.5,
+                'inventory': 50, 'allocated': 0, 'incoming': 0, 'restock_date': None,
+                'quantity_multiplier': 1.0,
+            },
+        ],
+        'warnings': [],
+    }
+    mod_inputs = [
+        '01', 'abc',                  # Hero qty ValueError
+        '02', '99',                   # Edit acc out of range
+        '02', '1', '-2',              # Edit acc negative qty
+        '02', 'abc',                  # Edit acc ValueError
+        '03', '99',                   # Remove acc out of range
+        '03', 'abc',                  # Remove acc ValueError
+        '04',                         # Done
+    ]
+    with patch('builtins.input', side_effect=mod_inputs):
+        orders.modify_quote(quote_data)
+    mod_out = capsys.readouterr().out
+    assert "Invalid numeric entry" in mod_out
+    assert "Selection out of range" in mod_out
+    assert "Quantity cannot be negative" in mod_out
+

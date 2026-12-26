@@ -373,3 +373,46 @@ def test_purchasing_menu_routes_all_options(capsys):
     out = capsys.readouterr().out
     assert "Cancellation aborted" in out
     assert "Invalid selection" in out
+
+
+def test_purchasing_extra_edge_paths(mock_db, capsys):
+    """Verify empty PO display, non-numeric unit cost, and interactive PO edge inputs."""
+    _seed_extra_skus(mock_db)
+
+    # Empty active PO table
+    purchasing.display_purchase_orders('ACTIVE')
+    assert "No active (open / partial) purchase orders found." in capsys.readouterr().out
+
+    # Non-numeric unit_cost in create_purchase_order
+    assert purchasing.create_purchase_order(
+        1, [{'product_id': 100001, 'quantity_ordered': 5, 'unit_cost': 'bad'}], '2030-06-01'
+    ) is None
+    assert "Invalid unit cost" in capsys.readouterr().out
+
+    # Interactive PO: invalid qty ('abc'), negative cost ('-5'), non-numeric cost ('abc'),
+    # default cost (blank Enter), then discard ('n')
+    inputs = [
+        '1',            # Brand Vertex Premium
+        '',             # Default ETA
+        '100002',       # Valid SKU
+        'abc',          # Non-numeric qty
+        '100002',
+        '10',
+        '-5',           # Negative cost
+        '100002',
+        '10',
+        'abc',          # Non-numeric cost
+        '100002',
+        '10',
+        '',             # Default base_cost ($10.00)
+        'done',
+        'n',            # Discard PO
+    ]
+    with patch('builtins.input', side_effect=inputs):
+        assert purchasing.generate_po_interactive() is None
+    out = capsys.readouterr().out
+    assert "Quantity must be a whole number." in out
+    assert "Unit cost cannot be negative." in out
+    assert "Invalid unit cost." in out
+    assert "Purchase Order discarded." in out
+

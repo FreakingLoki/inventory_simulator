@@ -377,3 +377,58 @@ def test_automatic_ledger_hooks_across_wms_modules(mock_db):
     assert len(txns_ship) == 1
     assert (txns_ship[0]['quantity_delta'], txns_ship[0]['quantity_before'], txns_ship[0]['quantity_after']) == (-12, 52, 40)
     assert txns_ship[0]['reference_id'] == 'INV-2001'
+
+
+def test_auditing_extra_edge_paths(mock_db, capsys):
+    """Verify empty summary, empty ABC Class C pool, non-digit rack sorting, Zone interactive, and bad book ID."""
+    # 1. Empty audit summary (no books, no counts, no transactions)
+    auditing.display_audit_summary()
+    summary_out = capsys.readouterr().out
+    assert "No transactions recorded yet." in summary_out
+    assert "Total SKUs Audited: 0" in summary_out
+
+    # 2. Non-numeric book ID returns (None, [])
+    assert auditing.get_book_details('not-an-id') == (None, [])
+
+    # 3. Empty ABC Class 'C' pool when catalog has only 1 SKU (#100001 -> all in Class A)
+    assert auditing.create_cycle_count_book('ABC', count=5, abc_class='C') is None
+    assert "No SKUs qualified for ABC Class 'C'" in capsys.readouterr().out
+
+    # 4. Alphanumeric rack sorting (_geo_sort_key non-digit branch) & interactive Zone (02)
+    cursor = mock_db.cursor()
+    cursor.executescript("""
+        INSERT INTO warehouse_locations (
+            location_id, building, floor, room, aisle, rack, level,
+            location_type, pallet_capacity, barcode
+        )
+        VALUES (10, 'MAIN', 'FL1', 'DRY', 'Z', 'R2A', 'L1', 'Pick', 2, 'MAIN-FL1-DRY-Z-R2A-L1');
+        INSERT INTO product_locations (product_id, location_id, is_primary_pick, max_unit_capacity)
+        VALUES (100001, 10, 1, 40);
+    """)
+    mock_db.commit()
+
+    assert auditing._geo_sort_key({
+        'bin_barcode': 'MAIN-FL1-DRY-Z-R2A-L1',
+        'building': 'MAIN', 'floor': 'FL1', 'room': 'DRY', 'aisle': 'Z',
+        'rack': 'R2A', 'level': 'L1', 'product_id': 100001,
+    })[5] == (1, 'R2A')
+
+    # Interactive Zone (02) creation
+    with patch('builtins.input', side_effect=['02', 'MAIN', 'Z', 'y', 'Zone Z Sheet']):
+        zone_book = auditing.generate_book_interactive()
+    assert zone_book is not None
+    header, lines = auditing.get_book_details(zone_book)
+    assert header['strategy'] == 'ZONE'
+    assert [l['product_id'] for l in lines] == [100001]
+
+    # Interactive invalid numeric count branches for RANDOM (01) and ABC (03)
+    with patch('builtins.input', side_effect=['01', 'abc']):
+        assert auditing.generate_book_interactive() is None
+    with patch('builtins.input', side_effect=['03', 'A', '-3']):
+        assert auditing.generate_book_interactive() is None
+    with patch('builtins.input', side_effect=['03', 'A', 'abc']):
+        assert auditing.generate_book_interactive() is None
+    err_out = capsys.readouterr().out
+    assert "Invalid count. Must be a whole number." in err_out
+    assert "Count must be a positive number." in err_out
+

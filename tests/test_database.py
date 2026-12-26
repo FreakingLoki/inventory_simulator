@@ -267,3 +267,59 @@ def test_check_setup_detects_foreign_key_violation(tmp_path, monkeypatch, capsys
 
     assert database.check_setup() is False
     assert "Integrity violations detected" in capsys.readouterr().out
+
+
+def test_check_setup_python_version_global_env_and_corrupt_integrity(tmp_path, monkeypatch, capsys):
+    """Verify `check_setup()` checks Python version, reports global env, and catches corrupt integrity."""
+    import sys
+
+    # 1. Python version < MIN_PYTHON_VERSION
+    monkeypatch.setattr(sys, 'version_info', (3, 9, 0, 'final', 0))
+    assert database.check_setup() is False
+    assert "Requires Python 3.10+" in capsys.readouterr().out
+
+    # Restore real Python version and force global Python environment detection
+    monkeypatch.undo()
+    db_path = tmp_path / "integrity_fail.db"
+    _create_db_from_schema(db_path)
+    monkeypatch.setattr(database, 'DB_FILE', str(db_path))
+    database.initialize_local_database()
+
+    monkeypatch.setattr(sys, 'prefix', sys.base_prefix)
+
+    # Proxy cursor/connection simulating non-'ok' PRAGMA integrity_check result
+    real_conn = sqlite3.connect(db_path)
+
+    class _IntegrityProxyCursor:
+        def __init__(self, inner):
+            self._inner = inner
+            self._last_sql = ""
+
+        def execute(self, sql, *args, **kwargs):
+            self._last_sql = sql
+            return self._inner.execute(sql, *args, **kwargs)
+
+        def fetchall(self):
+            if "integrity_check" in self._last_sql.lower():
+                return [('row 1 missing from index idx_fake',)]
+            return self._inner.fetchall()
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    class _IntegrityProxyConn:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def cursor(self):
+            return _IntegrityProxyCursor(self._inner.cursor())
+
+        def close(self):
+            self._inner.close()
+
+    monkeypatch.setattr(database, 'get_connection', lambda row_factory=False: _IntegrityProxyConn(real_conn))
+    assert database.check_setup() is False
+    out = capsys.readouterr().out
+    assert "Running in Global Python" in out
+    assert "Database Integrity: Failed" in out
+
