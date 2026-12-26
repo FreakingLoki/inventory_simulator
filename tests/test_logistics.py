@@ -185,3 +185,27 @@ def test_receive_po_updates_open_purchase_orders_fifo(mock_db):
     assert h2['status'] == 'PARTIAL'
     assert h2['total_freight_cost'] == 75.0
     assert l2[0]['quantity_received'] == 15
+
+
+def test_logistics_db_errors(monkeypatch, failing_db_factory, capsys):
+    """Verify `sqlite3.Error` handling and connection cleanup across `logistics.py`."""
+    import database
+
+    def _run_with_failing(fn, inputs=()):
+        conn = failing_db_factory()
+        monkeypatch.setattr(database, 'get_connection', lambda row_factory=False: conn)
+        with patch('builtins.input', side_effect=list(inputs)):
+            res = fn()
+        assert conn.closed is True
+        return res
+
+    assert _run_with_failing(lambda: logistics.get_stock_level(100001)) is None
+    assert _run_with_failing(lambda: logistics.get_allocation_level(100001)) is None
+    assert _run_with_failing(lambda: logistics.get_restock_info(100001)) is None
+    _run_with_failing(logistics.receive_po, ['100001'])
+    _run_with_failing(logistics.cycle_count, ['100001'])
+
+    out = capsys.readouterr().out
+    assert "Error:" in out
+    assert "Database Error:" in out
+

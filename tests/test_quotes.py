@@ -428,3 +428,39 @@ def test_quotes_extra_edge_branches(mock_db, capsys):
     assert "Defaulting to hero color (Snow White)" in capsys.readouterr().out
 
 
+def test_quotes_db_error_rollbacks(monkeypatch, failing_db_factory, capsys):
+    """Verify `sqlite3.Error` triggers rollback and safe defaults across `quotes.py`."""
+    import database
+
+    def _run_with_failing(fn):
+        conn = failing_db_factory()
+        monkeypatch.setattr(database, 'get_connection', lambda row_factory=False: conn)
+        res = fn()
+        assert conn.closed is True
+        return res, conn
+
+    res, _ = _run_with_failing(lambda: quotes.generate_quote(100001))
+    assert res is None
+
+    res, _ = _run_with_failing(lambda: quotes.get_category_kit_rules())
+    assert res == ([], {})
+
+    res, c_up = _run_with_failing(lambda: quotes.upsert_kit_rule('Siding', 'J-Channel', 1.5))
+    assert res is False
+    assert c_up.rollback_calls == 1
+
+    res, c_del = _run_with_failing(lambda: quotes.delete_kit_rule('Siding', 'J-Channel'))
+    assert res is False
+    assert c_del.rollback_calls == 1
+
+    res, c_set = _run_with_failing(lambda: quotes.set_category_matching_rule('Siding', 'Optional'))
+    assert res is False
+    assert c_set.rollback_calls == 1
+
+    res, _ = _run_with_failing(lambda: quotes.fetch_product_for_cart(100001))
+    assert res is None
+
+    assert "Database Error" in capsys.readouterr().out
+
+
+

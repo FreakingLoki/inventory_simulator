@@ -250,3 +250,72 @@ def mock_db():
 
     # 5. Teardown: close the master connection, erasing the in-memory database completely
     master_conn.close()
+
+
+class _FailingCursor:
+    """Stub SQLite cursor that raises `sqlite3.Error` on every query execution."""
+
+    def __init__(self, error_message="simulated db error"):
+        self._error_message = error_message
+
+    def execute(self, *args, **kwargs):
+        raise sqlite3.Error(self._error_message)
+
+    def executescript(self, *args, **kwargs):
+        raise sqlite3.Error(self._error_message)
+
+    def fetchone(self):
+        return None
+
+    def fetchall(self):
+        return []
+
+
+class _FailingConnection:
+    """Stub SQLite connection tracking `rollback()` and `close()` calls on DB failures."""
+
+    def __init__(self, error_message="simulated db error"):
+        self._error_message = error_message
+        self.rollback_calls = 0
+        self.commit_calls = 0
+        self.closed = False
+
+    def cursor(self):
+        return _FailingCursor(self._error_message)
+
+    def execute(self, *args, **kwargs):
+        raise sqlite3.Error(self._error_message)
+
+    def rollback(self):
+        self.rollback_calls += 1
+
+    def commit(self):
+        self.commit_calls += 1
+
+    def close(self):
+        self.closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type is not None:
+            self.rollback()
+        self.close()
+        return False
+
+
+@pytest.fixture
+def failing_db_factory():
+    """
+    Provide a factory creating stub connections whose queries raise `sqlite3.Error`.
+
+    Each returned connection records `rollback_calls` and `closed` so tests can
+    verify transactional rollbacks and connection cleanup without modifying
+    production code or touching real database files.
+    """
+    def _factory(error_message="simulated db error"):
+        return _FailingConnection(error_message)
+
+    return _factory
+

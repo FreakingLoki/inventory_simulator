@@ -244,4 +244,40 @@ def test_customer_management_menu_blocks_finance_for_sales_role(mock_db, capsys)
         auth.clear_current_user()
 
 
+def test_customers_db_error_rollbacks(monkeypatch, failing_db_factory, capsys):
+    """Verify `sqlite3.Error` triggers rollback and cleanup across `customers.py`."""
+    import database
+
+    fake_cust = {
+        'account_number': 1001, 'customer_name': 'Delta Lumber',
+        'credit_limit': 5000.0, 'unpaid_balance': 500.0,
+    }
+
+    def _run_with_failing(fn, inputs=()):
+        conn = failing_db_factory()
+        monkeypatch.setattr(database, 'get_connection', lambda row_factory=False: conn)
+        with patch('builtins.input', side_effect=list(inputs)):
+            res = fn()
+        assert conn.closed is True
+        return res, conn
+
+    res, _ = _run_with_failing(lambda: customers.find_customer(1001))
+    assert res is None
+
+    _run_with_failing(customers.add_customer, ['Delta Lumber', '5000'])
+    _run_with_failing(customers.list_customers)
+
+    with patch('customers.find_customer', return_value=fake_cust):
+        _, c_pay = _run_with_failing(customers.record_payment, ['1001', '100'])
+        assert c_pay.rollback_calls == 1
+        _run_with_failing(customers.view_payment_history, ['1001'])
+        _, c_lim = _run_with_failing(customers.update_credit_limit, ['1001', '8000'])
+        assert c_lim.rollback_calls == 1
+
+    out = capsys.readouterr().out
+    assert "Transaction rolled back" in out
+    assert "Database Error" in out
+
+
+
 

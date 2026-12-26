@@ -432,3 +432,43 @@ def test_auditing_extra_edge_paths(mock_db, capsys):
     assert "Invalid count. Must be a whole number." in err_out
     assert "Count must be a positive number." in err_out
 
+
+def test_auditing_db_error_rollbacks(monkeypatch, failing_db_factory, capsys):
+    """Verify `sqlite3.Error` triggers rollback and safe defaults across `auditing.py`."""
+    import database
+
+    def _run_with_failing(fn):
+        conn = failing_db_factory()
+        monkeypatch.setattr(database, 'get_connection', lambda row_factory=False: conn)
+        res = fn()
+        assert conn.closed is True
+        return res, conn
+
+    res, _ = _run_with_failing(lambda: auditing.get_inventory_transactions())
+    assert res == []
+
+    res, c_create = _run_with_failing(lambda: auditing.create_cycle_count_book('RANDOM', count=3))
+    assert res is None
+    assert c_create.rollback_calls == 1
+
+    res, _ = _run_with_failing(lambda: auditing.get_cycle_count_books('OPEN'))
+    assert res == []
+
+    res, _ = _run_with_failing(lambda: auditing.get_book_details(1))
+    assert res == (None, [])
+
+    res, c_exec = _run_with_failing(lambda: auditing.execute_cycle_count_book(1))
+    assert res is False
+    assert c_exec.rollback_calls == 1
+
+    res, c_cancel = _run_with_failing(lambda: auditing.cancel_cycle_count_book(1))
+    assert res is False
+    assert c_cancel.rollback_calls == 1
+
+    _run_with_failing(lambda: auditing.display_audit_summary())
+
+    out = capsys.readouterr().out
+    assert "Book creation cancelled." in out
+    assert "Cycle count rolled back." in out
+
+

@@ -549,3 +549,41 @@ def test_update_product_pricing_success_and_validation(mock_db, capsys):
     cursor = mock_db.cursor()
     cursor.execute("SELECT unit_price, base_cost FROM products WHERE product_id = 100001")
     assert cursor.fetchone() == (265.0, 150.0)
+
+
+def test_catalog_db_error_rollbacks(monkeypatch, failing_db_factory, capsys):
+    """Verify `sqlite3.Error` triggers rollback and cleanup across `catalog.py`."""
+    import database
+
+    def _run_with_failing(fn, inputs=()):
+        conn = failing_db_factory()
+        monkeypatch.setattr(database, 'get_connection', lambda row_factory=False: conn)
+        with patch('builtins.input', side_effect=list(inputs)):
+            res = fn()
+        assert conn.closed is True
+        return res, conn
+
+    _run_with_failing(catalog.display_inventory_list)
+    _, c_add = _run_with_failing(catalog.add_product, ['Vertex Premium'])
+    assert c_add.rollback_calls == 1
+    res, _ = _run_with_failing(catalog.add_brand, ['BrandX'])
+    assert res is None
+    res, _ = _run_with_failing(catalog.add_category, ['CatX'])
+    assert res is None
+    res, _ = _run_with_failing(lambda: catalog.add_sub_category(1), ['SubX'])
+    assert res is None
+    _run_with_failing(catalog.view_product, ['100001'])
+    _, c_upd = _run_with_failing(catalog.update_product, ['100001'])
+    assert c_upd.rollback_calls == 1
+    _, c_price = _run_with_failing(catalog.update_product_pricing, ['100001'])
+    assert c_price.rollback_calls == 1
+    _, c_del = _run_with_failing(catalog.delete_product, ['100001'])
+    assert c_del.rollback_calls == 1
+    _run_with_failing(catalog.remove_brand, ['BrandX'])
+    _run_with_failing(catalog.remove_category, ['CatX'])
+    _run_with_failing(catalog.remove_sub_category, ['CatX', 'SubX'])
+
+    out = capsys.readouterr().out
+    assert "Transaction rolled back" in out
+    assert "Database Error:" in out
+

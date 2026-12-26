@@ -416,3 +416,49 @@ def test_purchasing_extra_edge_paths(mock_db, capsys):
     assert "Invalid unit cost." in out
     assert "Purchase Order discarded." in out
 
+
+def test_purchasing_db_error_rollbacks(monkeypatch, failing_db_factory, capsys):
+    """Verify `sqlite3.Error` triggers rollback and safe defaults across `purchasing.py`."""
+    import database
+
+    def _run_with_failing(fn):
+        conn = failing_db_factory()
+        monkeypatch.setattr(database, 'get_connection', lambda row_factory=False: conn)
+        res = fn()
+        assert conn.closed is True
+        return res, conn
+
+    res, _ = _run_with_failing(lambda: purchasing.get_low_stock_products())
+    assert res == []
+
+    res, c_create = _run_with_failing(
+        lambda: purchasing.create_purchase_order(1, [{'product_id': 100001, 'quantity_ordered': 5}], '2030-06-01')
+    )
+    assert res is None
+    assert c_create.rollback_calls == 1
+
+    res, _ = _run_with_failing(lambda: purchasing.generate_po_interactive())
+    assert res is None
+
+    res, _ = _run_with_failing(lambda: purchasing.get_purchase_orders('ACTIVE'))
+    assert res == []
+
+    res, _ = _run_with_failing(lambda: purchasing.get_po_details(5001))
+    assert res == (None, [])
+
+    res, c_rec = _run_with_failing(lambda: purchasing.receive_purchase_order(5001))
+    assert res is False
+    assert c_rec.rollback_calls == 1
+
+    res, c_can = _run_with_failing(lambda: purchasing.cancel_purchase_order(5001))
+    assert res is False
+    assert c_can.rollback_calls == 1
+
+    with patch('builtins.input', side_effect=['100001']):
+        _, _ = _run_with_failing(lambda: purchasing.update_reorder_point())
+
+    out = capsys.readouterr().out
+    assert "Purchase Order cancelled." in out
+    assert "Receiving rolled back." in out
+
+

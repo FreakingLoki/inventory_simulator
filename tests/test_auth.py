@@ -244,3 +244,42 @@ def test_auth_edge_branches_and_menu_failures(mock_db, capsys):
     finally:
         auth.clear_current_user()
 
+
+def test_auth_db_error_rollbacks(monkeypatch, failing_db_factory):
+    """Verify `sqlite3.Error` triggers rollback and safe failure returns across `auth.py`."""
+    import database
+
+    def _run_with_failing(fn):
+        conn = failing_db_factory()
+        monkeypatch.setattr(database, 'get_connection', lambda row_factory=False: conn)
+        res = fn()
+        assert conn.closed is True
+        return res, conn
+
+    res, c_seed = _run_with_failing(lambda: auth.ensure_default_admin())
+    assert res is False
+    assert c_seed.rollback_calls == 1
+
+    res, c_create = _run_with_failing(lambda: auth.create_user('bob', 'Bob Builder', 'SALES', 'pw1234'))
+    assert res is None
+    assert c_create.rollback_calls == 1
+
+    res, _ = _run_with_failing(lambda: auth.authenticate_user('bob', 'pw1234'))
+    assert res is None
+
+    res, _ = _run_with_failing(lambda: auth.list_users())
+    assert res == []
+
+    res, c_role = _run_with_failing(lambda: auth.update_user_role('bob', 'FINANCE'))
+    assert res is False
+    assert c_role.rollback_calls == 1
+
+    res, c_act = _run_with_failing(lambda: auth.set_user_active('bob', False))
+    assert res is False
+    assert c_act.rollback_calls == 1
+
+    res, c_pw = _run_with_failing(lambda: auth.change_password('bob', 'newpw1234'))
+    assert res is False
+    assert c_pw.rollback_calls == 1
+
+

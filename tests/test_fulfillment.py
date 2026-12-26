@@ -244,3 +244,35 @@ def test_fulfillment_menu_routes_all_options(capsys):
     assert "Cancellation aborted" in out
     assert "Invalid selection" in out
 
+
+def test_fulfillment_db_error_rollbacks(monkeypatch, failing_db_factory, capsys):
+    """Verify `sqlite3.Error` handling and transactional rollbacks across `fulfillment.py`."""
+    import database
+
+    c_open = failing_db_factory()
+    monkeypatch.setattr(database, 'get_connection', lambda row_factory=False: c_open)
+    assert fulfillment.get_open_orders() == []
+    assert c_open.closed is True
+
+    c_pick = failing_db_factory()
+    monkeypatch.setattr(database, 'get_connection', lambda row_factory=False: c_pick)
+    assert fulfillment.get_pick_ticket_data(1001) == (None, None)
+    assert c_pick.closed is True
+
+    c_ship = failing_db_factory()
+    monkeypatch.setattr(database, 'get_connection', lambda row_factory=False: c_ship)
+    assert fulfillment.fulfill_order(1001) is False
+    assert c_ship.rollback_calls == 1
+    assert c_ship.closed is True
+
+    c_cancel = failing_db_factory()
+    monkeypatch.setattr(database, 'get_connection', lambda row_factory=False: c_cancel)
+    assert fulfillment.cancel_order(1001) is False
+    assert c_cancel.rollback_calls == 1
+    assert c_cancel.closed is True
+
+    out = capsys.readouterr().out
+    assert "Fulfillment failed! Changes rolled back." in out
+    assert "Cancellation failed! Changes rolled back." in out
+
+

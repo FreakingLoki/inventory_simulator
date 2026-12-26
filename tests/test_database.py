@@ -323,3 +323,25 @@ def test_check_setup_python_version_global_env_and_corrupt_integrity(tmp_path, m
     assert "Running in Global Python" in out
     assert "Database Integrity: Failed" in out
 
+
+def test_database_error_catches_in_check_setup_and_init(tmp_path, monkeypatch, failing_db_factory, capsys):
+    """Verify `check_setup()` and `initialize_local_database()` catch and report SQLite errors cleanly."""
+    db_path = tmp_path / "err.db"
+    _create_db_from_schema(db_path)
+    monkeypatch.setattr(database, 'DB_FILE', str(db_path))
+
+    conn_check = failing_db_factory("boom check")
+    monkeypatch.setattr(database, 'get_connection', lambda row_factory=False: conn_check)
+    assert database.check_setup() is False
+    assert conn_check.closed is True
+
+    conn_init = failing_db_factory("boom init")
+    monkeypatch.setattr(database, 'get_connection', lambda row_factory=False: conn_init)
+    database.initialize_local_database()
+    assert conn_init.closed is True
+
+    out = capsys.readouterr().out
+    assert "Database verification error" in out
+    assert "Rules initialization error" in out
+
+

@@ -460,3 +460,34 @@ def test_handle_cart_actions_guards_gates_and_modify_quote_edges(mock_db, capsys
     assert "Selection out of range" in mod_out
     assert "Quantity cannot be negative" in mod_out
 
+
+def test_orders_db_error_rollback_and_fallbacks(monkeypatch, failing_db_factory, capsys):
+    """Verify `sqlite3.Error` triggers rollback/cleanup in `submit_order()` and safe returns on reads."""
+    import database
+
+    submit_conn = failing_db_factory()
+    monkeypatch.setattr(database, 'get_connection', lambda row_factory=False: submit_conn)
+    with patch('orders.get_next_invoice_number', return_value=1001):
+        orders.submit_order(
+            {'items': [{'id': 100001, 'name': 'Siding', 'price': 252.0, 'quantity': 1}]},
+            None, 252.0, '2030-01-01',
+        )
+    assert submit_conn.rollback_calls == 1
+    assert submit_conn.closed is True
+
+    inv_conn = failing_db_factory()
+    monkeypatch.setattr(database, 'get_connection', lambda row_factory=False: inv_conn)
+    assert orders.get_invoice_data(1001) is None
+    assert inv_conn.closed is True
+
+    sum_conn = failing_db_factory()
+    monkeypatch.setattr(database, 'get_connection', lambda row_factory=False: sum_conn)
+    assert orders.get_recent_orders_summary() is None
+    assert sum_conn.closed is True
+
+    out = capsys.readouterr().out
+    assert "Changes rolled back" in out
+    assert "Error fetching invoice data" in out
+    assert "Database Error" in out
+
+

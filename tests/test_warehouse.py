@@ -333,3 +333,30 @@ def test_facility_management_menu_routes_all_options(capsys):
     assert "Invalid selection" in capsys.readouterr().out
 
 
+def test_warehouse_db_error_rollbacks(monkeypatch, failing_db_factory, capsys):
+    """Verify `sqlite3.Error` triggers rollback and cleanup across `warehouse.py`."""
+    import database
+
+    def _run_with_failing(fn, inputs=()):
+        conn = failing_db_factory()
+        monkeypatch.setattr(database, 'get_connection', lambda row_factory=False: conn)
+        with patch('builtins.input', side_effect=list(inputs)):
+            fn()
+        assert conn.closed is True
+        return conn
+
+    _run_with_failing(warehouse.add_location, ['MAIN', 'FL1', 'DRY', 'A', '1', 'L1', 'Pick', '2'])
+    _run_with_failing(warehouse.view_location, ['MAIN-FL1-DRY-A-1-L1'])
+    c_upd = _run_with_failing(warehouse.update_location, ['MAIN-FL1-DRY-A-1-L1'])
+    assert c_upd.rollback_calls == 1
+    _run_with_failing(warehouse.delete_location, ['MAIN-FL1-DRY-A-1-L1'])
+    c_assign = _run_with_failing(lambda: warehouse.assign_product_to_bin(100001))
+    assert c_assign.rollback_calls == 1
+    c_rem = _run_with_failing(warehouse.remove_product_from_bin, ['100001', 'MAIN-FL1-DRY-A-1-L1'])
+    assert c_rem.rollback_calls == 1
+    _run_with_failing(warehouse.list_locations, ['01'])
+
+    assert "Database Error:" in capsys.readouterr().out
+
+
+

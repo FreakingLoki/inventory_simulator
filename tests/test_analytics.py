@@ -260,3 +260,45 @@ def test_csv_export_and_cli_displays(mock_db, tmp_path, capsys):
     m9.assert_called_once()
     m10.assert_called_once()
     assert "Invalid selection" in capsys.readouterr().out
+
+
+def test_analytics_db_errors_empty_export_and_bad_aging_date(mock_db, monkeypatch, failing_db_factory, tmp_path, capsys):
+    """Verify invalid `last_payment_date` aging fallback, empty export, and DB error handlers in `analytics.py`."""
+    import database
+
+    # Invalid last_payment_date falls back safely to 'NO PAYMENT'
+    cursor = mock_db.cursor()
+    cursor.execute("""
+        INSERT INTO customers (account_number, customer_name, credit_limit, unpaid_balance, last_payment_date)
+        VALUES (1009, 'Bad Date Co', 5000.0, 500.0, 'not-a-date')
+    """)
+    mock_db.commit()
+    ar = analytics.get_ar_credit_report(as_of_date='2026-12-25')
+    assert ar['accounts'][0]['aging_bucket'] == 'NO PAYMENT'
+
+    # Interactive export when no rows exist
+    with patch('builtins.input', side_effect=['01']):
+        assert analytics.export_report_interactive(output_dir=str(tmp_path)) is None
+    assert "No rows available to export." in capsys.readouterr().out
+
+    # Database error handling across all display & interactive export wrappers
+    def _run_with_failing(fn, inputs=()):
+        conn = failing_db_factory()
+        monkeypatch.setattr(database, 'get_connection', lambda row_factory=False: conn)
+        with patch('builtins.input', side_effect=list(inputs)):
+            res = fn()
+        assert conn.closed is True
+        return res
+
+    _run_with_failing(analytics.display_executive_dashboard)
+    _run_with_failing(lambda: analytics.display_margin_report('category'))
+    _run_with_failing(analytics.display_monthly_trend)
+    _run_with_failing(analytics.display_inventory_valuation_report)
+    _run_with_failing(analytics.display_ar_credit_report)
+    _run_with_failing(analytics.display_purchasing_audit_report)
+    assert _run_with_failing(lambda: analytics.export_report_interactive(output_dir=str(tmp_path)), ['01']) is None
+
+    out = capsys.readouterr().out
+    assert out.count("[!] Analytics Error:") == 6
+    assert "[!] Export Error:" in out
+
