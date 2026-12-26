@@ -212,8 +212,9 @@ tables plus their required columns are present via `PRAGMA table_info`, and runs
 application exits safely after warning the user.
 
 ### Automated Testing
-The application employs a comprehensive unit testing suite built with `pytest` (**145 passing tests achieving 90%
-statement coverage** across all **15 core modules**). To protect the integrity of live data, tests route calls from
+The application employs a comprehensive unit testing suite built with `pytest` (**164 passing tests achieving 99%
+statement coverage** across all **15 core modules**, with `.coveragerc` excluding the standard `if __name__ == "__main__":`
+CLI guard). To protect the integrity of live data, tests route calls from
 `database.get_connection()` through an isolated, in-memory SQLite database initialized via a shared `conftest.py`
 fixture (alongside `tmp_path` isolation for database bootstrap and environment integrity tests). This ensures complex
 business logic—including push order date constraints, landed cost calculations, catalog CRUD safeguards, and warehouse
