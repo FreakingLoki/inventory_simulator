@@ -22,3 +22,6 @@ patch_costs.py
 
 # ignore exported analytics reports
 reports/
+
+# ignore local credentials notes
+admin_credentials.txt
