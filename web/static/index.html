@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WMS Simulator — Operations & Analytics Console</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- LOGIN VIEW -->
+  <div id="login-view" class="login-screen">
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="brand-mark">WMS</div>
+        <div>
+          <h1>Inventory Simulator</h1>
+          <p class="muted">Warehouse Operations &amp; Analytics Console</p>
+        </div>
+      </div>
+      <form id="login-form" autocomplete="off">
+        <div class="form-group">
+          <label for="login-username">Username</label>
+          <input id="login-username" type="text" placeholder="admin" required autofocus />
+        </div>
+        <div class="form-group">
+          <label for="login-password">Password</label>
+          <input id="login-password" type="password" placeholder="••••••••" required />
+        </div>
+        <div id="login-error" class="alert alert-danger hidden"></div>
+        <button type="submit" class="btn btn-primary btn-block">Sign In</button>
+      </form>
+      <div class="login-hint">
+        Default bootstrap Admin account credentials are saved locally in <code>admin_credentials.txt</code> (gitignored).
+      </div>
+    </div>
+  </div>
+
+  <!-- AUTHENTICATED SHELL -->
+  <div id="app-shell" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-mark sm">WMS</div>
+        <div>
+          <div class="sidebar-title">WMS Console</div>
+          <div class="sidebar-sub">v2.0 Web Edition</div>
+        </div>
+      </div>
+      <nav id="sidebar-nav" class="sidebar-nav"></nav>
+      <div class="sidebar-footer">
+        <div class="user-card">
+          <div class="user-avatar" id="user-avatar">A</div>
+          <div class="user-meta">
+            <div class="user-name" id="user-fullname">Admin</div>
+            <span class="badge badge-indigo" id="user-role-badge">ADMIN</span>
+          </div>
+        </div>
+        <div class="sidebar-actions">
+          <a href="/docs" target="_blank" class="btn btn-ghost btn-sm">API Docs</a>
+          <button id="logout-btn" class="btn btn-ghost btn-sm">Sign Out</button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main-area">
+      <header class="topbar">
+        <div>
+          <h2 id="view-title">Dashboard</h2>
+          <p class="muted sm" id="view-subtitle">Executive KPI overview and operational metrics</p>
+        </div>
+        <div class="topbar-actions" id="topbar-actions"></div>
+      </header>
+      <section id="view-content" class="view-content"></section>
+    </main>
+  </div>
+
+  <!-- REUSABLE MODAL -->
+  <div id="modal-overlay" class="modal-overlay hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-title">Modal</h3>
+        <button id="modal-close" class="btn-icon" aria-label="Close">&times;</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- TOAST NOTIFICATION -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

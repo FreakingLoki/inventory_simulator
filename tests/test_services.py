@@ -210,3 +210,105 @@ def test_quotes_orders_logistics_purchasing_and_auditing_services(mock_db):
     json.dumps(summary)
     assert summary['completed_books'] == 1
     assert summary['total_counted'] == 2
+
+
+def test_logistics_fifo_receive_and_service_validation_guards(mock_db):
+    """Verify `receive_sku_stock()` FIFO PO receipt and input guards across new services."""
+    # FIFO PO-backed SKU receiving
+    po_num = purchasing.create_purchase_order(
+        1, [{'product_id': 100001, 'quantity_ordered': 30, 'unit_cost': 150.0}], '2030-07-01'
+    )
+    res = logistics.receive_sku_stock(100001, 20, freight_bill=100.0, performed_by='fifo_bot')
+    assert res['ok'] is True and po_num in res['touched_pos']
+    assert purchasing.get_po_details(po_num)[0]['status'] == 'PARTIAL'
+    assert logistics.receive_sku_stock(100001, 0)['ok'] is False
+    assert logistics.receive_sku_stock(100001, 5, freight_bill=-1)['ok'] is False
+    assert logistics.receive_sku_stock(999999, 5)['ok'] is False
+    assert logistics.receive_sku_stock('bad', 5)['ok'] is False
+
+    # Stock summary & cycle count guards
+    assert logistics.get_stock_summary('bad') is None
+    assert logistics.get_stock_summary(999999) is None
+    assert logistics.adjust_stock_cycle_count('bad', 5)['ok'] is False
+    assert logistics.adjust_stock_cycle_count(100001, True)['ok'] is False
+    assert logistics.adjust_stock_cycle_count(999999, 5)['ok'] is False
+
+    # Catalog & Customer & Warehouse validation guards
+    assert catalog.update_product_details('bad')['ok'] is False
+    assert catalog.update_product_details(999999)['ok'] is False
+    assert catalog.update_product_details(100001, units_per_pallet=-2)['ok'] is False
+    assert catalog.set_product_pricing('bad', 10)['ok'] is False
+    assert catalog.set_product_pricing(999999, 10)['ok'] is False
+    assert catalog.delete_product_by_id('bad')['ok'] is False
+    assert catalog.delete_product_by_id(999999)['ok'] is False
+    assert catalog.delete_brand_by_id(999999)['ok'] is False
+    assert catalog.delete_category_by_id(999999)['ok'] is False
+    assert catalog.delete_sub_category_by_id(999999)['ok'] is False
+    assert customers.apply_customer_payment(999999, 10)['ok'] is False
+    assert customers.get_customer_payments('bad') == []
+    assert customers.set_customer_credit_limit(999999, 100)['ok'] is False
+    assert warehouse.get_location_detail('') is None
+    assert warehouse.get_location_detail('MISSING') is None
+    assert warehouse.update_location_specs('MISSING')['ok'] is False
+    assert warehouse.delete_location_by_barcode('MISSING')['ok'] is False
+    assert warehouse.assign_product_to_location(999999, 'X')['ok'] is False
+    assert warehouse.unassign_product_from_location(999999, 'X')['ok'] is False
+
+    # Purchasing & Auditing guards
+    assert purchasing.set_reorder_point(999999, 10)['ok'] is False
+    assert purchasing.auto_create_replenishment_pos(lead_days=-1)['ok'] is False
+    assert purchasing.receive_po_lines(po_num, [], freight_bill=0)['ok'] is False
+    assert purchasing.receive_po_lines(999999, [{'product_id': 100001, 'quantity': 5}])['ok'] is False
+    assert purchasing.receive_po_lines(po_num, [{'product_id': 100001, 'quantity': -1}])['ok'] is False
+    assert auditing.record_book_counts('bad', [])['ok'] is False
+    assert auditing.record_book_counts(999999, [{'product_id': 100001, 'counted_qty': 1}])['ok'] is False
+
+
+def test_phase1_services_handle_db_errors(monkeypatch, failing_db_factory):
+    """Verify new Phase 1 service functions catch `sqlite3.Error`, roll back, and close connections."""
+    import database
+
+    def _fail(fn):
+        conn = failing_db_factory()
+        monkeypatch.setattr(database, 'get_connection', lambda row_factory=False: conn)
+        res = fn()
+        assert conn.closed is True
+        return res, conn
+
+    assert _fail(catalog.list_products)[0] == []
+    assert _fail(lambda: catalog.get_product_detail(100001))[0] is None
+    assert _fail(catalog.list_hierarchy)[0] == {'brands': [], 'categories': [], 'sub_categories': []}
+    assert _fail(lambda: catalog.create_brand('X'))[1].rollback_calls == 1
+    assert _fail(lambda: catalog.create_category('X'))[1].rollback_calls == 1
+    assert _fail(lambda: catalog.create_sub_category(1, 'X'))[1].rollback_calls == 1
+    assert _fail(lambda: catalog.create_product(1, 1, 'N', 'S', 'PC', 10))[1].rollback_calls == 1
+    assert _fail(lambda: catalog.update_product_details(100001, 'N'))[1].rollback_calls == 1
+    assert _fail(lambda: catalog.set_product_pricing(100001, 10))[1].rollback_calls == 1
+    assert _fail(lambda: catalog.delete_product_by_id(100001))[1].rollback_calls == 1
+    assert _fail(lambda: catalog.delete_brand_by_id(1))[1].rollback_calls == 1
+    assert _fail(lambda: catalog.delete_category_by_id(1))[1].rollback_calls == 1
+    assert _fail(lambda: catalog.delete_sub_category_by_id(1))[1].rollback_calls == 1
+
+    assert _fail(customers.get_all_customers)[0] == []
+    assert _fail(lambda: customers.create_customer('X', 100))[1].rollback_calls == 1
+    assert _fail(lambda: customers.apply_customer_payment(1001, 50))[1].rollback_calls == 1
+    assert _fail(lambda: customers.get_customer_payments(1001))[0] == []
+    assert _fail(lambda: customers.set_customer_credit_limit(1001, 500))[1].rollback_calls == 1
+
+    assert _fail(warehouse.get_locations)[0] == []
+    assert _fail(lambda: warehouse.get_location_detail('A-1'))[0] is None
+    assert _fail(lambda: warehouse.create_location('M', '1', 'D', 'A', '1', 'L1', 'Pick', 2))[1].rollback_calls == 1
+    assert _fail(lambda: warehouse.update_location_specs('A-1', room='COLD'))[1].rollback_calls == 1
+    assert _fail(lambda: warehouse.delete_location_by_barcode('A-1'))[1].rollback_calls == 1
+    assert _fail(lambda: warehouse.assign_product_to_location(100001, 'A-1'))[1].rollback_calls == 1
+    assert _fail(lambda: warehouse.unassign_product_from_location(100001, 'A-1'))[1].rollback_calls == 1
+
+    assert _fail(lambda: logistics.adjust_stock_cycle_count(100001, 5))[1].rollback_calls == 1
+    assert _fail(lambda: logistics.receive_sku_stock(100001, 5))[1].rollback_calls == 1
+    assert _fail(lambda: quotes.get_contrasting_colors(100001))[0]['found'] is False
+    assert _fail(lambda: quotes.build_quote_package(100001, mode=4, hero_qty=1))[0]['ok'] is False
+    assert _fail(lambda: purchasing.set_reorder_point(100001, 10))[1].rollback_calls == 1
+    assert _fail(lambda: purchasing.receive_po_lines(5001, [{'product_id': 100001, 'quantity': 1}]))[1].rollback_calls == 1
+    assert _fail(auditing.get_audit_summary_data)[0]['total_counted'] == 0
+    assert _fail(lambda: auditing.record_book_counts(1, [{'product_id': 100001, 'counted_qty': 1}]))[1].rollback_calls == 1
+

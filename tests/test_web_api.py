@@ -1,0 +1,221 @@
+"""
+Integration Tests for the FastAPI REST API & SPA Frontend (`web/`).
+
+Exercises token authentication, RBAC role guards (`401`/`403`/`200`),
+server-side blind count masking, CSV streaming exports, SPA delivery, and
+end-to-end API workflows across all 10 WMS domains using `TestClient` against
+the isolated in-memory `mock_db`.
+"""
+
+import time
+from fastapi.testclient import TestClient
+import auth
+from web.app import app
+from web import auth_tokens
+
+
+def _auth_headers(client, username, password):
+    resp = client.post('/api/auth/login', json={'username': username, 'password': password})
+    assert resp.status_code == 200, resp.text
+    token = resp.json()['access_token']
+    return {'Authorization': f'Bearer {token}'}, resp.json()
+
+
+def test_health_spa_and_token_auth_guards(mock_db):
+    """Verify public health/SPA endpoints and strict 401 token validation."""
+    auth.ensure_default_admin()
+    client = TestClient(app)
+
+    # Public endpoints
+    health = client.get('/api/health')
+    assert health.status_code == 200
+    assert health.json()['status'] == 'ok'
+
+    spa = client.get('/')
+    assert spa.status_code == 200
+    assert 'WMS Simulator' in spa.text
+
+    # Unauthenticated & malformed tokens rejected with 401
+    assert client.get('/api/auth/me').status_code == 401
+    assert client.get('/api/auth/me', headers={'Authorization': 'Bearer badtoken'}).status_code == 401
+    assert client.get('/api/auth/me', headers={'Authorization': 'Bearer a.b'}).status_code == 401
+
+    # Expired token rejected
+    admin = auth.authenticate_user('admin', auth.DEFAULT_ADMIN_PASSWORD)
+    expired = auth_tokens.create_access_token(admin, ttl_seconds=-10)
+    assert client.get('/api/auth/me', headers={'Authorization': f'Bearer {expired}'}).status_code == 401
+
+    # Bad login returns 401
+    assert client.post('/api/auth/login', json={'username': 'admin', 'password': 'wrong'}).status_code == 401
+
+    # Valid login + /api/auth/me
+    headers, login_data = _auth_headers(client, 'admin', auth.DEFAULT_ADMIN_PASSWORD)
+    assert login_data['user']['role'] == 'ADMIN'
+    assert 'password_hash' not in login_data['user']
+    me = client.get('/api/auth/me', headers=headers)
+    assert me.status_code == 200
+    assert me.json()['user']['username'] == 'admin'
+
+
+def test_rbac_role_scoping_and_deactivated_token_invalidation(mock_db):
+    """Verify SALES role stays scoped (403 on restricted APIs) and disabling invalidates live tokens."""
+    auth.ensure_default_admin()
+    client = TestClient(app)
+    admin_hdr, _ = _auth_headers(client, 'admin', auth.DEFAULT_ADMIN_PASSWORD)
+
+    # Admin creates a SALES account
+    r = client.post('/api/users', headers=admin_hdr, json={
+        'username': 'sales1', 'full_name': 'Sam Sales', 'role': 'SALES', 'password': 'password1'
+    })
+    assert r.status_code == 201
+    sales_hdr, _ = _auth_headers(client, 'sales1', 'password1')
+
+    # SALES can view catalog and create customers, but is blocked from analytics, purchasing, and user admin
+    assert client.get('/api/catalog/products', headers=sales_hdr).status_code == 200
+    assert client.get('/api/analytics/executive', headers=sales_hdr).status_code == 403
+    assert client.get('/api/purchasing/pos', headers=sales_hdr).status_code == 403
+    assert client.get('/api/users', headers=sales_hdr).status_code == 403
+    assert client.post('/api/catalog/brands', headers=sales_hdr, json={'brand_name': 'No'}).status_code == 403
+
+    # Deactivating sales1 immediately invalidates their existing bearer token
+    assert client.patch('/api/users/sales1/active', headers=admin_hdr, json={'is_active': False}).status_code == 200
+    assert client.get('/api/auth/me', headers=sales_hdr).status_code == 401
+
+    # Last active ADMIN cannot be demoted or disabled
+    assert client.patch('/api/users/admin/role', headers=admin_hdr, json={'role': 'SALES'}).status_code == 400
+    assert client.patch('/api/users/admin/active', headers=admin_hdr, json={'is_active': False}).status_code == 400
+
+
+def test_end_to_end_api_workflows_and_blind_audit_masking(mock_db):
+    """Exercise full REST CRUD across catalog, quotes, orders, fulfillment, customers, purchasing, warehouse, auditing, and analytics."""
+    auth.ensure_default_admin()
+    client = TestClient(app)
+    hdr, _ = _auth_headers(client, 'admin', auth.DEFAULT_ADMIN_PASSWORD)
+
+    # 1. Catalog, Hierarchy & Kit Rules
+    hier = client.get('/api/catalog/hierarchy', headers=hdr).json()
+    assert len(hier['brands']) == 1
+    b_id = client.post('/api/catalog/brands', headers=hdr, json={'brand_name': 'Apex API'}).json()['id']
+    c_id = client.post('/api/catalog/categories', headers=hdr, json={'category_name': 'Roofing'}).json()['id']
+    sc_id = client.post('/api/catalog/sub-categories', headers=hdr, json={'category_id': c_id, 'sub_category_name': 'Hero'}).json()['id']
+
+    new_prod = client.post('/api/catalog/products', headers=hdr, json={
+        'brand_id': b_id, 'sub_category_id': sc_id, 'product_name': 'API Shingle',
+        'sub_type': 'Slate', 'unit': 'Bundle', 'unit_price': 45.0, 'base_cost': 25.0,
+        'qty_on_hand': 10, 'units_per_pallet': 20,
+    })
+    assert new_prod.status_code == 201
+    pid = new_prod.json()['product_id']
+    assert client.get(f'/api/catalog/products/{pid}', headers=hdr).status_code == 200
+    assert client.put(f'/api/catalog/products/{pid}', headers=hdr, json={'product_name': 'API Shingle Pro'}).status_code == 200
+    assert client.patch(f'/api/catalog/products/{pid}/pricing', headers=hdr, json={'unit_price': 50.0, 'base_cost': 28.0}).status_code == 200
+
+    assert client.post('/api/catalog/kit-rules', headers=hdr, json={
+        'category': 'Roofing', 'required_accessory': 'Ridge Cap', 'quantity_multiplier': 0.25
+    }).status_code == 200
+    assert client.put('/api/catalog/matching-rules', headers=hdr, json={
+        'category': 'Roofing', 'color_matching_type': 'Required'
+    }).status_code == 200
+    assert len(client.get('/api/catalog/kit-rules?category=Roofing', headers=hdr).json()['kit_rules']) == 1
+    assert client.request('DELETE', '/api/catalog/kit-rules', headers=hdr, json={
+        'category': 'Roofing', 'required_accessory': 'Ridge Cap'
+    }).status_code == 200
+
+    # 2. Warehouse Bins & Putaway
+    bin_resp = client.post('/api/warehouse/locations', headers=hdr, json={
+        'building': 'MAIN', 'floor': 'FL1', 'room': 'DRY', 'aisle': 'A', 'rack': '1', 'level': 'L1',
+        'location_type': 'Pick', 'pallet_capacity': 2,
+    })
+    assert bin_resp.status_code == 201
+    barcode = bin_resp.json()['barcode']
+    assert client.put(f'/api/warehouse/locations/{barcode}', headers=hdr, json={'pallet_capacity': 3}).status_code == 200
+    assert client.post('/api/warehouse/putaway', headers=hdr, json={
+        'product_id': pid, 'barcode': barcode, 'is_primary_pick': True
+    }).status_code == 200
+    assert client.get(f'/api/warehouse/locations/{barcode}', headers=hdr).json()['assigned_products'][0]['max_unit_capacity'] == 60
+    assert len(client.get('/api/warehouse/locations?filter_mode=occupied', headers=hdr).json()) == 1
+
+    # 3. Customers & Quotes / Orders (including 409 push-date gate)
+    cust = client.post('/api/customers', headers=hdr, json={'customer_name': 'API Builders', 'credit_limit': 50000.0})
+    assert cust.status_code == 201
+    acct = cust.json()['customer']['account_number']
+
+    assert client.get('/api/quotes/estimators', headers=hdr).status_code == 200
+    assert client.get('/api/quotes/products/100001/colors', headers=hdr).status_code == 200
+    pkg = client.post('/api/quotes/package', headers=hdr, json={'product_id': 100001, 'mode': 4, 'hero_qty': 5})
+    assert pkg.status_code == 200 and pkg.json()['total'] == 1260.0
+
+    feas = client.post('/api/quotes/feasibility', headers=hdr, json={'items': [{'product_id': 100001, 'quantity': 100}]})
+    assert feas.status_code == 200 and feas.json()['status'] == 'DELAY REQUIRED'
+
+    blocked = client.post('/api/orders', headers=hdr, json={
+        'items': [{'product_id': 100001, 'quantity': 100}], 'account_number': acct, 'allow_push_date': False
+    })
+    assert blocked.status_code == 409
+
+    placed = client.post('/api/orders', headers=hdr, json={
+        'items': [{'product_id': pid, 'quantity': 4}], 'account_number': acct
+    })
+    assert placed.status_code == 201
+    inv_num = placed.json()['invoice_number']
+    assert client.get(f'/api/orders/{inv_num}', headers=hdr).json()['header']['created_by'] == 'admin'
+
+    # 4. Fulfillment (pick ticket, ship) + Cancel flow
+    assert len(client.get('/api/fulfillment/open', headers=hdr).json()) == 1
+    pt = client.get(f'/api/fulfillment/{inv_num}/pick-ticket', headers=hdr)
+    assert pt.status_code == 200 and pt.json()['lines'][0]['barcode'] == barcode
+    assert client.post(f'/api/fulfillment/{inv_num}/ship', headers=hdr).status_code == 200
+
+    # Payment & Credit limit
+    assert client.post(f'/api/customers/{acct}/payments', headers=hdr, json={'payment_amount': 50.0}).status_code == 200
+    assert len(client.get(f'/api/customers/{acct}/payments', headers=hdr).json()) == 1
+    assert client.patch(f'/api/customers/{acct}/credit-limit', headers=hdr, json={'credit_limit': 60000.0}).status_code == 200
+
+    # 5. Purchasing & Logistics
+    assert client.patch(f'/api/purchasing/reorder-point/{pid}', headers=hdr, json={'reorder_point': 30}).status_code == 200
+    assert len(client.get('/api/purchasing/low-stock', headers=hdr).json()) == 1
+    auto_po = client.post('/api/purchasing/auto-replenish', headers=hdr, json={'lead_days': 10})
+    assert auto_po.status_code == 201
+    po_num = auto_po.json()['po_numbers'][0]
+    assert client.get(f'/api/purchasing/pos/{po_num}', headers=hdr).status_code == 200
+    assert client.post(f'/api/purchasing/pos/{po_num}/receive', headers=hdr, json={
+        'lines': [{'product_id': pid, 'quantity': 5}], 'freight_bill': 25.0
+    }).status_code == 200
+    assert client.get(f'/api/logistics/stock/{pid}', headers=hdr).json()['quantity_on_hand'] == 11
+    assert client.post(f'/api/logistics/cycle-count/{pid}', headers=hdr, json={'new_stock': 12}).status_code == 200
+
+    # 6. Auditing & Blind Count HTTP Masking (MUST NOT leak live_on_hand/expected_qty!)
+    bk = client.post('/api/auditing/books', headers=hdr, json={'strategy': 'ZONE', 'building': 'MAIN', 'aisle': 'A', 'blind_mode': True})
+    assert bk.status_code == 201
+    book_id = bk.json()['book_id']
+    blind_view = client.get(f'/api/auditing/books/{book_id}', headers=hdr).json()
+    assert blind_view['lines'][0]['live_on_hand'] is None
+    assert blind_view['lines'][0]['expected_qty'] is None
+
+    submitted = client.post(f'/api/auditing/books/{book_id}/counts', headers=hdr, json={
+        'counts': [{'product_id': pid, 'counted_qty': 12}]
+    })
+    assert submitted.status_code == 200 and submitted.json()['status'] == 'COMPLETED'
+    assert client.get('/api/auditing/summary', headers=hdr).json()['completed_books'] == 1
+    assert len(client.get('/api/auditing/transactions', headers=hdr).json()) >= 1
+
+    # 7. Analytics & CSV streaming export
+    assert client.get('/api/analytics/executive', headers=hdr).json()['total_revenue'] == 200.0
+    assert len(client.get('/api/analytics/margins/category', headers=hdr).json()) == 1
+    assert len(client.get('/api/analytics/monthly-trend', headers=hdr).json()) == 1
+    assert client.get('/api/analytics/valuation', headers=hdr).status_code == 200
+    assert client.get('/api/analytics/ar', headers=hdr).status_code == 200
+    assert client.get('/api/analytics/purchasing-audit', headers=hdr).status_code == 200
+    csv_resp = client.get('/api/analytics/export/margin_category', headers=hdr)
+    assert csv_resp.status_code == 200
+    assert 'text/csv' in csv_resp.headers['content-type']
+    assert 'Roofing' in csv_resp.text
+    assert client.get('/api/analytics/export/unknown', headers=hdr).status_code == 404
+
+    # 8. Cleanup putaway & verify user password reset works
+    assert client.request('DELETE', '/api/warehouse/putaway', headers=hdr, json={
+        'product_id': pid, 'barcode': barcode
+    }).status_code == 200
+    assert client.delete(f'/api/warehouse/locations/{barcode}', headers=hdr).status_code == 200
+    assert client.patch('/api/users/admin/password', headers=hdr, json={'new_password': 'newPassword99'}).status_code == 200
+    assert auth.authenticate_user('admin', 'newPassword99') is not None
