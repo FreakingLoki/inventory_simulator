@@ -291,7 +291,8 @@ contain functions and classes related to their concerns, and further modularized
 - `fulfillment.py`: Handles open allocation queues, geographically sorted pick tickets, Hard Fulfillment shipping, and order cancellations.
 - `purchasing.py`: Manages vendor purchase orders, reorder-point replenishment reports, brand-grouped auto-PO creation, and PO-backed dock receiving.
 - `analytics.py`: Pure JSON-serializable business intelligence service layer (margins, trends, valuation, AR aging, vendor freight, audit KPIs) paired with a CLI KPI dashboard and CSV export.
-- `auth.py`: Salted PBKDF2-HMAC-SHA256 authentication, 5-role RBAC permission matrix (`ADMIN` full access), user management service/CLI, and session context for operator attribution.
+- `auth.py`: Salted PBKDF2-HMAC-SHA256 authentication, 9-role RBAC permission matrix (`ADMIN` + Department Managers & Staff), self-service and manager-scoped team password controls, and session context for operator attribution.
+- `web/` (`web/app.py`, `web/auth_tokens.py`, `web/schemas.py`, `web/static/`) & `run_web.py`: FastAPI REST API, stateless HMAC-SHA256 bearer-token RBAC, server-side blind count masking, CSV streaming exports, and a self-contained single-page web application with zero external build step.
 
 This modular approach significantly improves both readability and maintainability.
 
@@ -320,6 +321,31 @@ in `orders.py` and `quotes.py`) and **Hard Fulfillment** (verifying physical sto
 and deducting `quantity_on_hand` only at truck loading in `fulfillment.py`) keeps physical floor counts accurate and makes
 order cancellations completely reversible.
 
+### Decoupling Legacy CLI Modules into a Shared Web & Terminal Service Layer
+As the application moved toward a browser interface, modules such as `catalog.py`, `customers.py`, `warehouse.py`,
+`logistics.py`, `quotes.py`, and `orders.py` still mixed `input()` prompts and `print()` output directly inside SQL
+transactions. Duplicating queries inside FastAPI routes would have created immediate drift between the CLI and web app.
+Instead, I extracted pure, JSON-serializable service functions with explicit actor parameters (`created_by`, `performed_by`,
+`recorded_by`) across every core module while leaving existing CLI menus as thin wrappers—preserving 100% backward
+compatibility across all 173 automated tests.
+
+### Server-Side RBAC, Token Revocation & Blind Count Masking Over HTTP
+Moving an internal WMS to a REST API introduces risks that do not exist in a single-user terminal session. Deactivated
+employees should not retain access until a token expires, managers should never reset passwords outside their own
+department, and warehouse counters must not inspect browser DevTools to peek at expected quantities during blind cycle
+counts. I addressed these with HMAC-SHA256 bearer tokens (`web/auth_tokens.py`) re-validated against the live `users`
+table on every request, department-scoped permission guards (`PRICING_MANAGE`, `SALES_KPI`, `FINANCE_KPI`,
+`AUDITING_KPI`, `WAREHOUSE_KPI`, `TEAM_PASSWORD_RESET`), and server-side scrubbing of `live_on_hand` and `expected_qty`
+to `null` on uncounted `OPEN` blind audit books.
+
+### Horizon-Aware Warehouse Capacity Projection Without Double-Counting
+Projecting warehouse utilization after incoming Purchase Orders required reconciling relational `po_items` rows
+(which carry explicit `expected_delivery_date` values) alongside legacy scalar `inventory_status.quantity_incoming`
+records without double-counting stock arriving on the same SKU. By identifying PO-tracked SKUs first and scoping open
+PO remainders to **Next Day**, **Next Week**, **Next Month**, or **All Incoming** cutoffs, managers get accurate
+post-receiving bin and pallet utilization—explicitly allowing projections past 100% to surface overflow risks before
+trucks arrive at the dock.
+
 ## Planned Future Features
 
 ### Visual Accessibility & Theme Settings
@@ -338,13 +364,19 @@ reallocation).
 A dedicated Customer Service tab managing delivery/billing addresses, contact names, phone/fax numbers, email addresses,
 and **tokenized** payment methods on file (credit card / ACH payment processor tokens — never raw card or account numbers).
 
-### Multi-Supplier Purchasing (`product_vendors`)
-Mapping catalog SKUs to multiple vendor suppliers and supporting non-inventory expense POs alongside vendor-switching workflows.
+### Multi-Supplier & Non-Inventory Purchasing
+Adding a `product_vendors` junction table so a single catalog SKU can have multiple approved suppliers (making vendor
+switching and cost comparisons seamless), plus a dedicated **Non-Inventory / Expense PO flow** for office and warehouse
+supplies (pallets, shrink wrap, labels, consumables) that require approval and AP tracking without entering sellable
+stock.
 
 ### Enterprise Data Security, Encryption, IT Backups & Password Lifecycle
-Migrating from a local SQLite file to a server-backed database (e.g., PostgreSQL with TLS in transit, disk/at-rest
-encryption or SQLCipher, and envelope encryption for PII), IT-managed automated encrypted backup & restore pipelines,
-and realistic employee password expiry/reset cycles backed by IT/Manager-editable employee email and phone profiles.
+Zero-cost, portfolio-ready production security architecture keeping local SQLite as the quick-start default while
+supporting enterprise hardening: an optional local **Docker Compose** stack pairing the FastAPI app with **PostgreSQL**
+and **TLS** (eliminating direct office-PC access to a raw database file), application-layer **AES-256-GCM envelope
+encryption** for sensitive PII fields via environment-managed keys, IT-managed automated encrypted backup & restore
+pipelines, and realistic employee password expiry / reset cycles backed by IT/Manager-editable employee email and phone
+profiles.
 
 ### Commercial & Portfolio Polish
 Soft-delete (`is_active`) archiving for products and customers, automated GitHub Actions CI, and configurable company
@@ -352,7 +384,9 @@ profiles, tax rules, and discount tiers.
 
 ## How to Run
 
-To run this project locally, follow these steps:
+**Prerequisite:** Python 3.10+
+
+### Installation
 
 1. **Clone the Repository**
    ```bash
@@ -360,41 +394,61 @@ To run this project locally, follow these steps:
    cd inventory_simulator
    ```
 
-2. **Set Up a Virtual Environment**
+2. **Create and Activate a Virtual Environment**
    ```bash
-   python -m venv venv
+   python -m venv .venv
    ```
-   On Windows:
-   ```bash
-   venv\Scripts\activate
-   ```
-   On macOS/Linux:
-   ```bash
-   source venv/bin/activate
-   ```
+   - **Windows (PowerShell):**
+     ```powershell
+     .\.venv\Scripts\Activate.ps1
+     ```
+   - **Windows (Command Prompt):**
+     ```bat
+     .\.venv\Scripts\activate.bat
+     ```
+   - **macOS / Linux:**
+     ```bash
+     source .venv/bin/activate
+     ```
 
 3. **Install Dependencies**
    ```bash
    pip install -r requirements.txt
    ```
 
-4. **Run the Web Application (Recommended)**
-   ```bash
-   python run_web.py
-   ```
-   Then open `http://127.0.0.1:8000` (Swagger API docs at `http://127.0.0.1:8000/docs`).
+### Launching the Web Application (Recommended)
 
-5. **Run the Terminal CLI (Optional)**
-   ```bash
-   python main.py
-   ```
+- **From any terminal (inside the project folder):**
+  ```powershell
+  # Using the active virtual environment
+  python run_web.py
 
-6. **Generate or Rebuild Fictional Simulation Data (Optional)**
-   ```bash
-   python seeding/create_fictional_data.py
-   ```
+  # Or directly on Windows without activating .venv first
+  .\.venv\Scripts\python.exe run_web.py
+  ```
+- **Windows One-Click Launcher:** Double-click `launch_web.bat` in the project folder (automatically starts the server
+  and opens your browser).
+- **URLs:**
+  - Web Console: `http://127.0.0.1:8000`
+  - Interactive Swagger API Docs: `http://127.0.0.1:8000/docs`
+- **Default Bootstrap Admin Login:** `admin` / `admin123` (change your password under **Users & Roles** after signing in).
 
-7. **Run the Test Suite**
-   ```bash
-   pytest tests/
-   ```
+### Optional Commands
+
+- **Populate Multi-Period Demo Activity** (adds 8 demo manager/staff logins with password `demo1234`, customers, orders,
+  POs, and audit books spanning prior year through today):
+  ```bash
+  python seeding/seed_demo_activity.py
+  ```
+- **Run the Terminal CLI:**
+  ```bash
+  python main.py
+  ```
+- **Generate or Rebuild Fictional Base Data:**
+  ```bash
+  python seeding/create_fictional_data.py
+  ```
+- **Run the Automated Test Suite:**
+  ```bash
+  pytest tests/
+  ```
