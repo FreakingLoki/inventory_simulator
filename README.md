@@ -159,10 +159,13 @@ role-scoped access and operator attribution across the entire application:
 - **Salted Password Security (`users` table):** Credentials are stored using stdlib `hashlib.pbkdf2_hmac('sha256', ...)`
 with random 16-byte per-user salts and constant-time `hmac.compare_digest` verification. No password hashes are ever
 returned by service-layer functions.
-- **Five Built-in Roles:** `ADMIN` (unrestricted wildcard access to every module including User & Role Management),
-`SALES` (quoting, catalog, order history, customer directory/onboarding), `SELECTOR` (catalog, fulfillment, pick tickets),
-`INVENTORY_CONTROL` (catalog, logistics, warehouse mapping, purchasing, auditing), and `FINANCE` (analytics, credit limits,
-payments, order history, catalog).
+- **Nine Built-in Roles (Department Managers + Staff):**
+  - `ADMIN`: Unrestricted wildcard access to every module, KPI, pricing control, and User & Role Management.
+  - `SALES` / `SALES_MANAGER`: Quotes, orders, customers; managers unlock **pricing updates**, **Sales KPIs**, and **password resets for `SALES` staff**.
+  - `SELECTOR` / `FULFILLMENT_MANAGER`: Fulfillment & pick tickets; managers unlock **Warehouse Capacity KPIs** and **password resets for `SELECTOR` staff**.
+  - `INVENTORY_CONTROL` / `INVENTORY_MANAGER`: Catalog, logistics, bins, purchasing, auditing; managers unlock **pricing updates**, **Auditing & Warehouse KPIs**, and **password resets for `INVENTORY_CONTROL` staff**.
+  - `FINANCE` / `FINANCE_MANAGER`: AR payments, credit limits, order history; managers unlock **pricing updates**, **Executive Dashboard / AR / Sales KPIs**, and **password resets for `FINANCE` staff**.
+- **Self-Service & Team Password Controls:** Every user can change their own password in **My Account** (verifying current password); managers can reset passwords only for staff in their own department.
 - **Bootstrap Admin & Safeguards:** First startup seeds a default `ADMIN` account (`admin` / `admin123` — change password
 via **Main Menu → 11: Manage Users & Roles** or the Web UI **Users & Roles** tab). Last-active-Admin safeguards prevent
 accidentally demoting or deactivating the final administrator account.
@@ -179,11 +182,16 @@ functions reused identically by both the CLI and REST API.
 - **Stateless Bearer-Token Auth & RBAC (`web/auth_tokens.py`):** HMAC-SHA256 signed tokens validated against the live
 `users` table on every request so deactivated accounts and role changes take effect immediately. Server-side blind
 count masking prevents uncounted `OPEN` blind audit books from leaking `live_on_hand` / `expected_qty` over HTTP.
-- **10 Interactive Web Views:** Executive KPI Dashboard (inline SVG charts & CSV downloads), Multi-Line Quote & Cart
-Builder (with dynamic site-specific estimators), Order History & printable Invoices, Fulfillment & Pick Tickets,
-Catalog & Kit/BOM Rules, Purchasing & Dock Receiving, Warehouse Bins & Putaway, Auditing & Cycle Count Books,
-Customers & AR Utilization, and Admin User & Role Management.
-- **Interactive API Docs:** Automatically generated Swagger UI at `/docs` once launched with `python run_web.py`.
+- **10 Interactive Web Views:** Executive KPI Dashboard (period tabs: `All / Daily / Weekly / Monthly / Quarterly / FY / YoY`,
+inline SVG charts & CSV downloads), Multi-Line Quote & Cart Builder (type-to-search SKU/customer comboboxes, dynamic
+UOM selector flagging disallowed units, all 4 modes including Mode 3 Custom Accessories & dynamic Mode 2 site estimators),
+Order History (invoice/customer search & Sales Manager KPIs), Fulfillment & Pick Tickets, Catalog & Kit/BOM Rules (with
+manager-gated pricing and plain-English BOM guide), Purchasing (Manual & Auto POs, ROP updates & Dock Receiving),
+Warehouse Bins (live search, Putaway & Post-Receiving PO Capacity Projection with `>100%` overflow alerts), Auditing
+(Manager-gated period KPIs, Blind Cycle Count Books & stock ledger), Customers & AR (search/risk filters, Payment History
+& Finance Manager KPIs), and Users & Roles / Team & Account (self-service password changes & manager team resets).
+- **Interactive API Docs & Desktop Launcher:** Auto-generated Swagger UI at `/docs` once launched with `python run_web.py`
+or by double-clicking `launch_web.bat` (or the Desktop shortcut).
 
 ## Technical Architecture
 
@@ -228,8 +236,8 @@ tables plus their required columns are present via `PRAGMA table_info`, and runs
 application exits safely after warning the user.
 
 ### Automated Testing
-The application employs a comprehensive unit and API integration testing suite built with `pytest` (**172 passing tests
-achieving 97% statement coverage** across all **15 core modules + `web/`**, with `.coveragerc` excluding the standard
+The application employs a comprehensive unit and API integration testing suite built with `pytest` (**173 passing tests
+achieving 96% statement coverage** across all **15 core modules + `web/`**, with `.coveragerc` excluding the standard
 `if __name__ == "__main__":` CLI guard). To protect the integrity of live data, tests route calls from
 `database.get_connection()` through an isolated, in-memory SQLite database initialized via a shared `conftest.py`
 fixture (alongside `tmp_path` isolation for database bootstrap and environment integrity tests). This ensures complex

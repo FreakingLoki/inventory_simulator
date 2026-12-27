@@ -1,6 +1,16 @@
-/* WMS Simulator v2.0 — Self-Contained Vanilla JS SPA */
+/* WMS Simulator v2.1 — Self-Contained Vanilla JS SPA */
 (() => {
   'use strict';
+
+  const PERIODS = [
+    ['all', 'All Time'],
+    ['daily', 'Daily'],
+    ['weekly', 'Weekly'],
+    ['monthly', 'Monthly'],
+    ['quarterly', 'Quarterly'],
+    ['fiscal_year', 'FY'],
+    ['yoy', 'YoY'],
+  ];
 
   const state = {
     token: localStorage.getItem('wms_token') || null,
@@ -12,19 +22,23 @@
     purchasingTab: 'low-stock',
     warehouseFilter: 'all',
     auditTab: 'books',
+    dashboardPeriod: 'all',
+    ordersPeriod: 'all',
+    auditPeriod: 'all',
+    customersPeriod: 'all',
   };
 
   const NAV_DEFS = [
-    { id: 'dashboard', label: 'Dashboard', subtitle: 'Executive KPI overview & financial trends', perms: ['ANALYTICS'] },
-    { id: 'quotes', label: 'Quote & Cart', subtitle: 'Multi-line quoting, estimators & ATP order checkout', perms: ['QUOTE_ORDER'] },
-    { id: 'orders', label: 'Order History', subtitle: 'Sales ledger & point-of-sale invoice lookup', perms: ['ORDER_HISTORY'] },
+    { id: 'dashboard', label: 'Dashboard', subtitle: 'Executive KPI overview & financial trends', perms: ['FINANCE_KPI'] },
+    { id: 'quotes', label: 'Quote & Cart', subtitle: 'Type-to-search quoting, UOM rules, estimators & checkout', perms: ['QUOTE_ORDER'] },
+    { id: 'orders', label: 'Order History', subtitle: 'Sales ledger, invoice lookup & department KPIs', perms: ['ORDER_HISTORY'] },
     { id: 'fulfillment', label: 'Fulfillment', subtitle: 'Open allocations, pick tickets & shipping', perms: ['FULFILLMENT'] },
-    { id: 'catalog', label: 'Catalog & Kits', subtitle: 'Products, pricing, cycle counts & BOM rules', perms: ['CATALOG_VIEW'] },
-    { id: 'purchasing', label: 'Purchasing', subtitle: 'Replenishment alerts, vendor POs & dock receiving', perms: ['PURCHASING', 'PURCHASING_VIEW'] },
-    { id: 'warehouse', label: 'Warehouse Bins', subtitle: 'Facility locations, search & putaway slotting', perms: ['WAREHOUSE_MANAGE', 'CATALOG_VIEW'] },
+    { id: 'catalog', label: 'Catalog & Kits', subtitle: 'Products, manager-gated pricing, counts & BOM rules', perms: ['CATALOG_VIEW'] },
+    { id: 'purchasing', label: 'Purchasing', subtitle: 'Replenishment alerts, manual/auto POs & dock receiving', perms: ['PURCHASING', 'PURCHASING_VIEW'] },
+    { id: 'warehouse', label: 'Warehouse Bins', subtitle: 'Capacity projection, bin search & putaway slotting', perms: ['WAREHOUSE_MANAGE', 'CATALOG_VIEW'] },
     { id: 'auditing', label: 'Auditing', subtitle: 'Cycle count books, blind counts & stock ledger', perms: ['AUDITING'] },
-    { id: 'customers', label: 'Customers & AR', subtitle: 'Accounts, credit limits & payment ledger', perms: ['CUSTOMER_VIEW'] },
-    { id: 'users', label: 'Users & Roles', subtitle: 'Admin operator accounts & RBAC governance', perms: ['USER_MANAGE'] },
+    { id: 'customers', label: 'Customers & AR', subtitle: 'Searchable accounts, credit limits & payment ledger', perms: ['CUSTOMER_VIEW'] },
+    { id: 'users', label: 'Users & Roles', subtitle: 'Account security, team password resets & RBAC', perms: ['*ANY*'] },
   ];
 
   // --- Helpers ---
@@ -35,16 +49,24 @@
 
   function hasPerm(perm) {
     if (!state.user) return false;
+    if (perm === '*ANY*') return true;
     return state.user.role === 'ADMIN' || state.permissions.includes('*') || state.permissions.includes(perm);
   }
   function hasAnyPerm(perms) { return perms.some(hasPerm); }
+
+  function navLabel(def) {
+    if (def.id !== 'users') return def.label;
+    if (hasPerm('USER_MANAGE')) return 'Users & Roles';
+    if (hasPerm('TEAM_PASSWORD_RESET')) return 'Team & Account';
+    return 'My Account';
+  }
 
   function toast(msg, type = 'success') {
     const el = document.createElement('div');
     el.className = `toast toast-${type}`;
     el.textContent = msg;
     $('#toast-container').appendChild(el);
-    setTimeout(() => el.remove(), 3800);
+    setTimeout(() => el.remove(), 4000);
   }
 
   function openModal(title, html) {
@@ -100,8 +122,105 @@
       CANCELLED: 'badge-slate', INACTIVE: 'badge-slate',
       BACKORDERED: 'badge-rose', 'OUT OF STOCK': 'badge-rose', HIGH: 'badge-rose', '90+d': 'badge-rose',
       '61-90d': 'badge-amber', '31-60d': 'badge-amber', '0-30d': 'badge-indigo', 'NO PAYMENT': 'badge-amber',
+      REQUIRED: 'badge-indigo', OPTIONAL: 'badge-emerald', IGNORE: 'badge-slate',
     };
     return `<span class="badge ${map[up] || 'badge-slate'}">${esc(s)}</span>`;
+  }
+
+  function yoyChip(deltaPct, unit = '%') {
+    if (deltaPct === null || deltaPct === undefined) return '';
+    const cls = deltaPct >= 0 ? 'yoy-up' : 'yoy-down';
+    const sign = deltaPct > 0 ? '+' : '';
+    return `<span class="yoy-chip ${cls}">${sign}${deltaPct}${unit} YoY</span>`;
+  }
+
+  function renderPeriodBar(activePeriod, dataAttr, dateRange) {
+    const rangeText = (dateRange && dateRange.start_date)
+      ? `<span class="sm muted" style="margin-left:auto;">${esc(dateRange.start_date)} to ${esc(dateRange.end_date)}</span>`
+      : '<span class="sm muted" style="margin-left:auto;">All recorded history</span>';
+    return `<div class="period-bar">
+      ${PERIODS.map(([k, lbl]) => `<button type="button" class="period-btn ${activePeriod === k ? 'active' : ''}" ${dataAttr}="${k}">${lbl}</button>`).join('')}
+      ${rangeText}
+    </div>`;
+  }
+
+  /**
+   * Reusable Type-to-Search Combobox.
+   * Users type an ID or description; dropdown narrows live until 1 or 0 remain.
+   */
+  function createSearchSelect({ container, items, placeholder, initialValue = '', onSelect }) {
+    let selected = items.find((i) => String(i.value) === String(initialValue)) || null;
+    container.innerHTML = `
+      <div class="combo-wrap">
+        <input type="text" class="combo-input" placeholder="${esc(placeholder)}" value="${esc(selected ? selected.label : '')}" autocomplete="off" />
+        <div class="combo-dropdown hidden"></div>
+      </div>`;
+    const input = $('.combo-input', container);
+    const dd = $('.combo-dropdown', container);
+
+    function filterMatches(q) {
+      const ql = (q || '').trim().toLowerCase();
+      if (!ql) return items.slice(0, 40);
+      return items.filter((i) => i.searchText.includes(ql)).slice(0, 40);
+    }
+
+    function paint(matches) {
+      if (!matches.length) {
+        dd.innerHTML = '<div class="combo-empty">No matching items found.</div>';
+      } else {
+        dd.innerHTML = matches.map((m) => `
+          <div class="combo-item" data-val="${esc(m.value)}">
+            <span>${esc(m.label)}</span>
+            ${m.meta ? `<span class="muted sm">${esc(m.meta)}</span>` : ''}
+          </div>`).join('');
+        dd.querySelectorAll('.combo-item').forEach((el) => {
+          el.onmousedown = (e) => {
+            e.preventDefault();
+            const pick = items.find((x) => String(x.value) === el.dataset.val);
+            if (pick) {
+              selected = pick;
+              input.value = pick.label;
+              dd.classList.add('hidden');
+              if (onSelect) onSelect(pick.value, pick);
+            }
+          };
+        });
+      }
+      dd.classList.remove('hidden');
+    }
+
+    input.onfocus = () => paint(filterMatches(input.value === (selected?.label || '') ? '' : input.value));
+    input.oninput = () => {
+      const matches = filterMatches(input.value);
+      paint(matches);
+      if (input.value.trim() === '') {
+        selected = null;
+        if (onSelect) onSelect('', null);
+      }
+    };
+    input.onkeydown = (e) => {
+      if (e.key === 'Enter') {
+        const matches = filterMatches(input.value);
+        if (matches.length >= 1) {
+          e.preventDefault();
+          selected = matches[0];
+          input.value = selected.label;
+          dd.classList.add('hidden');
+          if (onSelect) onSelect(selected.value, selected);
+        }
+      } else if (e.key === 'Escape') {
+        dd.classList.add('hidden');
+      }
+    };
+    input.onblur = () => setTimeout(() => dd.classList.add('hidden'), 150);
+
+    return {
+      getValue: () => (selected ? selected.value : ''),
+      setValue: (val) => {
+        selected = items.find((i) => String(i.value) === String(val)) || null;
+        input.value = selected ? selected.label : '';
+      },
+    };
   }
 
   // --- Auth & Navigation ---
@@ -117,13 +236,13 @@
     const allowed = NAV_DEFS.filter((n) => hasAnyPerm(n.perms));
     $('#sidebar-nav').innerHTML = allowed.map((n) => `
       <button class="nav-item ${state.activeView === n.id ? 'active' : ''}" data-view="${n.id}">
-        <span class="nav-dot"></span><span>${esc(n.label)}</span>
+        <span class="nav-dot"></span><span>${esc(navLabel(n))}</span>
       </button>`).join('');
     $('#sidebar-nav').querySelectorAll('.nav-item').forEach((btn) => {
       btn.onclick = () => navigate(btn.dataset.view);
     });
     if (!state.activeView || !allowed.some((n) => n.id === state.activeView)) {
-      state.activeView = allowed[0]?.id || 'catalog';
+      state.activeView = allowed[0]?.id || 'users';
     }
   }
 
@@ -142,7 +261,7 @@
   async function navigate(viewId) {
     state.activeView = viewId;
     const def = NAV_DEFS.find((n) => n.id === viewId) || { label: viewId, subtitle: '' };
-    $('#view-title').textContent = def.label;
+    $('#view-title').textContent = navLabel(def);
     $('#view-subtitle').textContent = def.subtitle;
     $('#topbar-actions').innerHTML = '';
     $('#view-content').innerHTML = '<div class="muted">Loading...</div>';
@@ -196,19 +315,20 @@
     const plotW = w - padL - padR, plotH = h - padT - padB;
     const maxVal = Math.max(100, ...rows.map((r) => Math.max(r.revenue, r.gross_profit)));
     const groupW = plotW / rows.length;
-    const barW = Math.max(8, Math.min(26, groupW * 0.34));
+    const barW = Math.max(4, Math.min(22, groupW * 0.36));
+    const skipLabel = Math.max(1, Math.ceil(rows.length / 10));
     const bars = rows.map((r, i) => {
       const x = padL + i * groupW + groupW / 2;
       const revH = (r.revenue / maxVal) * plotH;
       const profH = Math.max(0, (r.gross_profit / maxVal) * plotH);
       return `
-        <rect x="${x - barW - 2}" y="${padT + plotH - revH}" width="${barW}" height="${revH}" rx="3" fill="#2563eb">
+        <rect x="${x - barW - 1}" y="${padT + plotH - revH}" width="${barW}" height="${revH}" rx="2" fill="#2563eb">
           <title>${esc(r.month)} Revenue: ${money(r.revenue)}</title>
         </rect>
-        <rect x="${x + 2}" y="${padT + plotH - profH}" width="${barW}" height="${profH}" rx="3" fill="#059669">
+        <rect x="${x + 1}" y="${padT + plotH - profH}" width="${barW}" height="${profH}" rx="2" fill="#059669">
           <title>${esc(r.month)} Profit: ${money(r.gross_profit)}</title>
         </rect>
-        <text x="${x}" y="${h - 12}" text-anchor="middle" font-size="10" fill="#64748b">${esc(r.month)}</text>`;
+        ${i % skipLabel === 0 ? `<text x="${x}" y="${h - 12}" text-anchor="middle" font-size="9.5" fill="#64748b">${esc(r.month.slice(2))}</text>` : ''}`;
     }).join('');
     return `
       <svg class="svg-chart" viewBox="0 0 ${w} ${h}">
@@ -232,24 +352,26 @@
     $('#exp-cat').onclick = () => downloadCsv('margin_category', 'margin_by_category.csv');
 
     const [kpis, trend, catMargins, inv] = await Promise.all([
-      api('/api/analytics/executive'),
+      api(`/api/analytics/executive?period=${state.dashboardPeriod}`),
       api('/api/analytics/monthly-trend'),
       api('/api/analytics/margins/category'),
       api('/api/analytics/valuation?top_n=5'),
     ]);
+    const yoy = kpis.yoy_comparison || null;
     const maxCatRev = Math.max(1, ...catMargins.map((c) => c.revenue));
 
     $('#view-content').innerHTML = `
+      ${renderPeriodBar(state.dashboardPeriod, 'data-dper', kpis.date_range)}
       <div class="kpi-grid">
         <div class="kpi-card">
           <div class="kpi-label">Total Revenue</div>
           <div class="kpi-value">${money(kpis.total_revenue)}</div>
-          <div class="kpi-sub">${kpis.total_orders} orders &middot; AOV ${money(kpis.average_order_value)}</div>
+          <div class="kpi-sub">${kpis.total_orders} orders ${yoy ? yoyChip(yoy.revenue_delta_pct) : `&middot; AOV ${money(kpis.average_order_value)}`}</div>
         </div>
         <div class="kpi-card">
           <div class="kpi-label">Gross Profit</div>
           <div class="kpi-value">${money(kpis.gross_profit)}</div>
-          <div class="kpi-sub">${kpis.gross_margin_pct.toFixed(1)}% margin on landed COGS</div>
+          <div class="kpi-sub">${kpis.gross_margin_pct.toFixed(1)}% margin ${yoy ? yoyChip(yoy.profit_delta_pct) : 'on landed COGS'}</div>
         </div>
         <div class="kpi-card">
           <div class="kpi-label">Inventory Asset Value</div>
@@ -306,30 +428,34 @@
           <div class="table-wrap"><table>
             <thead><tr><th>Type</th><th>SKU</th><th>Product</th><th class="text-right">Detail</th></tr></thead>
             <tbody>
-              ${inv.backorder_exposure.map((b) => `<tr><td>${statusBadge('BACKORDERED')}</td><td>#${b.product_id}</td><td>${esc(b.product_name)}</td><td class="text-right">Deficit ${b.deficit} (ETA ${esc(b.restock_date || 'TBD')})</td></tr>`).join('')}
+              ${inv.backorder_exposure.slice(0, 5).map((b) => `<tr><td>${statusBadge('BACKORDERED')}</td><td>#${b.product_id}</td><td>${esc(b.product_name)}</td><td class="text-right">Deficit ${b.deficit} (ETA ${esc(b.restock_date || 'TBD')})</td></tr>`).join('')}
               ${inv.dead_stock.slice(0, 5).map((d) => `<tr><td><span class="badge badge-slate">DEAD STOCK</span></td><td>#${d.product_id}</td><td>${esc(d.product_name)}</td><td class="text-right">${d.on_hand} on hand (${money(d.landed_value)})</td></tr>`).join('')}
               ${!inv.backorder_exposure.length && !inv.dead_stock.length ? '<tr><td colspan="4" class="muted">No alerts.</td></tr>' : ''}
             </tbody>
           </table></div>
         </div>
       </div>`;
+
+    $('#view-content').querySelectorAll('[data-dper]').forEach((b) => {
+      b.onclick = () => { state.dashboardPeriod = b.dataset.dper; renderDashboard(); };
+    });
   }
 
   // --- 2. QUOTE & CART BUILDER ---
   const ESTIMATOR_FIELDS = {
     siding: [
-      ['windows', 'Windows', 'number'], ['doors', 'Doors', 'number'],
-      ['foundation_ft', 'Foundation Linear Ft', 'number'], ['gable_width', 'Gable Base Width (ft)', 'number'],
-      ['outside_corners', 'Outside Corners', 'number'], ['inside_corners', 'Inside Corners', 'number'],
-      ['total_wall_sqft', 'Total Wall Sq Ft', 'number'],
+      ['windows', 'Windows'], ['doors', 'Doors'],
+      ['foundation_ft', 'Foundation Linear Ft'], ['gable_width', 'Gable Base Width (ft)'],
+      ['outside_corners', 'Outside Corners'], ['inside_corners', 'Inside Corners'],
+      ['total_wall_sqft', 'Total Wall Sq Ft'],
     ],
     roofing: [
-      ['ridges_ft', 'Ridges (ft)', 'number'], ['eaves_ft', 'Eaves (ft)', 'number'],
-      ['rakes_ft', 'Rakes (ft)', 'number'], ['valleys_ft', 'Valleys (ft)', 'number'],
-      ['total_sqft', 'Roof Deck Sq Ft', 'number'],
+      ['ridges_ft', 'Ridges (ft)'], ['eaves_ft', 'Eaves (ft)'],
+      ['rakes_ft', 'Rakes (ft)'], ['valleys_ft', 'Valleys (ft)'],
+      ['total_sqft', 'Roof Deck Sq Ft'],
     ],
-    sheetrock: [['total_sqft', 'Total Sq Ft', 'number']],
-    insulation: [['total_sqft', 'Total Sq Ft', 'number']],
+    sheetrock: [['total_sqft', 'Total Sq Ft']],
+    insulation: [['total_sqft', 'Total Sq Ft']],
   };
 
   async function renderQuotes() {
@@ -338,40 +464,68 @@
       api('/api/customers'),
     ]);
     const heroes = products.filter((p) => p.sub_category_name === 'Hero');
+    const prodItems = products.map((p) => ({
+      value: String(p.product_id),
+      label: `#${p.product_id} — ${p.product_name} (${p.sub_type})`,
+      meta: `${money(p.unit_price)}/${p.unit}`,
+      searchText: `${p.product_id} ${p.product_name} ${p.sub_type} ${p.brand_name} ${p.category_name}`.toLowerCase(),
+      raw: p,
+    }));
+    const heroItems = (heroes.length ? heroes : products).map((p) => ({
+      value: String(p.product_id),
+      label: `#${p.product_id} — ${p.brand_name} ${p.product_name} (${p.sub_type})`,
+      meta: p.category_name,
+      searchText: `${p.product_id} ${p.product_name} ${p.sub_type} ${p.brand_name} ${p.category_name}`.toLowerCase(),
+      raw: p,
+    }));
+    const custItems = [
+      { value: '', label: 'Guest Checkout (Account #0)', meta: 'No credit check', searchText: '0 guest checkout walk-in' },
+      ...custList.map((c) => ({
+        value: String(c.account_number),
+        label: `#${c.account_number} — ${c.customer_name}`,
+        meta: `Avail ${money(c.available_credit)}`,
+        searchText: `${c.account_number} ${c.customer_name}`.toLowerCase(),
+      })),
+    ];
+
+    let selectedSoloUom = null;
+    let selectedSoloProduct = products[0] || null;
+    let selectedPkgProduct = (heroes.length ? heroes : products)[0] || null;
 
     $('#view-content').innerHTML = `
       <div class="grid-cart">
         <div>
           <div class="card">
             <h3 class="card-title mb-1">Add Standalone SKU</h3>
-            <div class="form-row">
-              <div class="form-group">
-                <label>Product</label>
-                <select id="q-solo-sku">${products.map((p) => `<option value="${p.product_id}">#${p.product_id} ${esc(p.product_name)} (${esc(p.sub_type)}) — ${money(p.unit_price)}</option>`).join('')}</select>
+            <div class="form-group">
+              <label>Product # or Description</label>
+              <div id="q-solo-combo"></div>
+            </div>
+            <div class="form-group">
+              <label id="q-solo-qty-label">Quantity (${esc(selectedSoloProduct?.unit || 'Unit')})</label>
+              <div class="form-row">
+                <input id="q-solo-qty" type="number" min="0.01" step="any" value="1" style="max-width:160px;" />
               </div>
-              <div class="form-group" style="max-width:130px;">
-                <label>Quantity</label>
-                <input id="q-solo-qty" type="number" min="1" step="any" value="1" />
-              </div>
+              <div id="q-solo-uom-strip" class="uom-strip"></div>
+              <div id="q-solo-uom-note" class="sm muted mt-1"></div>
             </div>
             <button id="q-add-solo" class="btn btn-outline">Add Line to Cart</button>
           </div>
 
           <div class="card">
-            <h3 class="card-title mb-1">Add Estimated Job Package (Kit / Site Estimator)</h3>
-            <div class="form-row">
-              <div class="form-group">
-                <label>Main / Hero Product</label>
-                <select id="q-pkg-sku">${(heroes.length ? heroes : products).map((p) => `<option value="${p.product_id}" data-cat="${esc(p.category_name)}">#${p.product_id} ${esc(p.brand_name)} ${esc(p.product_name)} (${esc(p.sub_type)})</option>`).join('')}</select>
-              </div>
-              <div class="form-group" style="max-width:180px;">
-                <label>Mode</label>
-                <select id="q-pkg-mode">
-                  <option value="1">1 — Standard BOM Kit</option>
-                  <option value="2">2 — Site-Specific Estimator</option>
-                  <option value="4">4 — Main Item Only</option>
-                </select>
-              </div>
+            <h3 class="card-title mb-1">Add Estimated Job Package (Kit / Estimator)</h3>
+            <div class="form-group">
+              <label>Main / Hero Product # or Description</label>
+              <div id="q-pkg-combo"></div>
+            </div>
+            <div class="form-group">
+              <label>Calculation Mode</label>
+              <select id="q-pkg-mode">
+                <option value="1">1 — Standard BOM Kit (auto-adds accessories by ratio)</option>
+                <option value="2">2 — Site-Specific Estimator (job measurements)</option>
+                <option value="3">3 — Custom Accessories (enter exact add-on counts)</option>
+                <option value="4">4 — Main Item Only (no accessories)</option>
+              </select>
             </div>
             <div id="q-pkg-extra"></div>
             <button id="q-add-pkg" class="btn btn-primary mt-1">Build &amp; Add Package</button>
@@ -384,11 +538,8 @@
             <button id="q-clear-cart" class="btn btn-outline btn-sm">Clear</button>
           </div>
           <div class="form-group">
-            <label>Customer Account</label>
-            <select id="q-customer">
-              <option value="">Guest Checkout (Account #0)</option>
-              ${custList.map((c) => `<option value="${c.account_number}">#${c.account_number} ${esc(c.customer_name)} (Avail Credit: ${money(c.available_credit)})</option>`).join('')}
-            </select>
+            <label>Customer Account # or Name</label>
+            <div id="q-cust-combo"></div>
           </div>
           <div id="q-cart-warnings"></div>
           <div class="table-wrap" id="q-cart-table"></div>
@@ -399,11 +550,71 @@
         </div>
       </div>`;
 
+    function renderSoloUom() {
+      const strip = $('#q-solo-uom-strip');
+      const note = $('#q-solo-uom-note');
+      if (!selectedSoloProduct) {
+        strip.innerHTML = ''; note.textContent = ''; return;
+      }
+      const options = selectedSoloProduct.uom_options || [{ unit: selectedSoloProduct.unit, allowed: true, conversion_to_base: 1.0, reason: '' }];
+      if (!selectedSoloUom || !options.some((o) => o.unit === selectedSoloUom.unit && o.allowed)) {
+        selectedSoloUom = options.find((o) => o.allowed) || options[0];
+      }
+      $('#q-solo-qty-label').textContent = `Quantity (${selectedSoloUom.unit})`;
+      strip.innerHTML = options.map((o) => `
+        <button type="button" class="uom-pill ${o.allowed ? (selectedSoloUom.unit === o.unit ? 'active' : '') : 'disabled'}"
+                data-uom="${esc(o.unit)}" ${o.allowed ? '' : 'disabled'} title="${esc(o.reason || (o.allowed ? 'Allowed selling unit' : 'Not permitted'))}">
+          ${esc(o.unit)}${o.allowed ? '' : ' &times;'}
+        </button>`).join('');
+      const qtyVal = Number($('#q-solo-qty').value || 0);
+      const baseQty = qtyVal * Number(selectedSoloUom.conversion_to_base || 1);
+      const disallowedMsgs = options.filter((o) => !o.allowed).map((o) => `${o.unit}: ${o.reason}`).join(' | ');
+      note.innerHTML = (selectedSoloUom.conversion_to_base !== 1
+        ? `Converts to <strong>${baseQty}</strong> base unit(s) of ${esc(selectedSoloProduct.unit)}. `
+        : '') + (disallowedMsgs ? `<span style="color:#94a3b8;">Unavailable — ${esc(disallowedMsgs)}</span>` : '');
+
+      strip.querySelectorAll('.uom-pill:not(.disabled)').forEach((btn) => {
+        btn.onclick = () => {
+          selectedSoloUom = options.find((o) => o.unit === btn.dataset.uom);
+          renderSoloUom();
+        };
+      });
+    }
+
+    const soloCombo = createSearchSelect({
+      container: $('#q-solo-combo'),
+      items: prodItems,
+      placeholder: 'Type SKU # or product description (e.g. "ceiling tile")...',
+      initialValue: selectedSoloProduct ? String(selectedSoloProduct.product_id) : '',
+      onSelect: (val, pick) => {
+        selectedSoloProduct = pick ? pick.raw : null;
+        selectedSoloUom = null;
+        renderSoloUom();
+      },
+    });
+    const pkgCombo = createSearchSelect({
+      container: $('#q-pkg-combo'),
+      items: heroItems,
+      placeholder: 'Type Hero SKU # or name...',
+      initialValue: selectedPkgProduct ? String(selectedPkgProduct.product_id) : '',
+      onSelect: (val, pick) => {
+        selectedPkgProduct = pick ? pick.raw : null;
+        refreshPkgExtra();
+      },
+    });
+    const custCombo = createSearchSelect({
+      container: $('#q-cust-combo'),
+      items: custItems,
+      placeholder: 'Type account # or customer name (blank for Guest)...',
+      initialValue: '',
+    });
+
+    $('#q-solo-qty').oninput = renderSoloUom;
+
     async function refreshPkgExtra() {
-      const sel = $('#q-pkg-sku');
-      const pid = sel.value;
+      const pid = pkgCombo.getValue();
       const mode = $('#q-pkg-mode').value;
-      const optCat = (sel.selectedOptions[0]?.dataset.cat || '').toLowerCase();
+      const optCat = (selectedPkgProduct?.category_name || '').toLowerCase();
       let colorHtml = '';
       if (mode !== '4' && pid) {
         try {
@@ -418,13 +629,22 @@
       if (mode === '2') {
         const fields = ESTIMATOR_FIELDS[optCat];
         if (!fields) {
-          $('#q-pkg-extra').innerHTML = `<div class="alert alert-warning">No site estimator registered for category '${esc(optCat)}'. Use Mode 1 or 4.</div>`;
+          $('#q-pkg-extra').innerHTML = `<div class="alert alert-warning">No site estimator registered for category '${esc(optCat)}'. Use Mode 1, 3, or 4.</div>`;
         } else {
           $('#q-pkg-extra').innerHTML = `${colorHtml}<div class="form-row">${fields.map(([k, lbl]) => `
             <div class="form-group"><label>${esc(lbl)}</label><input type="number" min="0" step="any" data-spec="${k}" value="0" /></div>`).join('')}</div>`;
         }
+      } else if (mode === '3') {
+        const accs = pid ? await api(`/api/quotes/products/${pid}/accessories`) : [];
+        $('#q-pkg-extra').innerHTML = `${colorHtml}
+          <div class="form-group" style="max-width:180px;"><label>Main Item Qty (${esc(selectedPkgProduct?.unit || 'Unit')})</label><input id="q-pkg-qty" type="number" min="1" step="any" value="10" /></div>
+          <div class="sm muted mb-1">Enter exact quantities for any compatible accessories below:</div>
+          ${accs.length ? `<div class="table-wrap"><table><thead><tr><th>Accessory</th><th class="text-right">Avail</th><th class="text-right">Qty</th></tr></thead>
+            <tbody>${accs.map((a) => `<tr><td>#${a.product_id} ${esc(a.product_name)} <span class="sm muted">(${esc(a.sub_type)})</span></td><td class="text-right">${a.available}</td>
+            <td class="text-right" style="width:90px;"><input type="number" min="0" step="1" value="0" data-customacc="${a.product_id}" /></td></tr>`).join('')}</tbody></table></div>`
+            : '<div class="muted sm">No compatible accessories found for this SKU.</div>'}`;
       } else {
-        $('#q-pkg-extra').innerHTML = `${colorHtml}<div class="form-group" style="max-width:160px;"><label>Main Item Quantity</label><input id="q-pkg-qty" type="number" min="1" step="any" value="10" /></div>`;
+        $('#q-pkg-extra').innerHTML = `${colorHtml}<div class="form-group" style="max-width:180px;"><label>Main Item Qty (${esc(selectedPkgProduct?.unit || 'Unit')})</label><input id="q-pkg-qty" type="number" min="1" step="any" value="10" /></div>`;
       }
     }
 
@@ -492,27 +712,40 @@
       } catch {}
     }
 
-    $('#q-pkg-sku').onchange = refreshPkgExtra;
     $('#q-pkg-mode').onchange = refreshPkgExtra;
     $('#q-clear-cart').onclick = () => { state.cart = []; renderCart(); };
     $('#q-add-solo').onclick = () => {
-      const pid = Number($('#q-solo-sku').value);
-      const qty = Number($('#q-solo-qty').value);
+      const pid = Number(soloCombo.getValue());
+      const rawQty = Number($('#q-solo-qty').value);
       const prod = products.find((p) => p.product_id === pid);
-      if (!prod || qty <= 0) return toast('Enter a valid positive quantity.', 'error');
-      addLineToLocalCart({ id: prod.product_id, name: prod.product_name, sub_type: prod.sub_type, unit: prod.unit, price: prod.unit_price, quantity: qty, package_label: 'Standalone' });
+      if (!prod || rawQty <= 0) return toast('Select a product and enter a positive quantity.', 'error');
+      const conv = selectedSoloUom ? Number(selectedSoloUom.conversion_to_base || 1) : 1;
+      const baseQty = rawQty * conv;
+      addLineToLocalCart({
+        id: prod.product_id, name: prod.product_name, sub_type: prod.sub_type,
+        unit: prod.unit, price: prod.unit_price, quantity: baseQty, package_label: 'Standalone',
+      });
       renderCart();
-      toast(`Added ${prod.product_name} to cart.`);
+      toast(`Added ${baseQty} ${prod.unit}(s) of ${prod.product_name} to cart.`);
     };
     $('#q-add-pkg').onclick = async () => {
-      const pid = Number($('#q-pkg-sku').value);
+      const pid = Number(pkgCombo.getValue());
       const mode = Number($('#q-pkg-mode').value);
       const color = $('#q-pkg-color')?.value || null;
+      if (!pid) return toast('Select a main / hero product first.', 'error');
       const body = { product_id: pid, mode, accessory_sub_type: color };
-      if (mode === '2') {
+      if (mode === 2) {
         const specs = {};
         $('#q-pkg-extra').querySelectorAll('[data-spec]').forEach((el) => { specs[el.dataset.spec] = Number(el.value || 0); });
         body.site_specs = specs;
+      } else if (mode === 3) {
+        body.hero_qty = Number($('#q-pkg-qty').value || 0);
+        const customCounts = {};
+        $('#q-pkg-extra').querySelectorAll('[data-customacc]').forEach((el) => {
+          const v = Number(el.value || 0);
+          if (v > 0) customCounts[el.dataset.customacc] = v;
+        });
+        body.custom_counts = customCounts;
       } else {
         body.hero_qty = Number($('#q-pkg-qty').value || 0);
       }
@@ -525,7 +758,7 @@
     };
 
     async function doCheckout(allowPush) {
-      const acctVal = $('#q-customer').value;
+      const acctVal = custCombo.getValue();
       const res = await api('/api/orders', {
         method: 'POST',
         body: JSON.stringify({
@@ -555,6 +788,7 @@
       }
     };
 
+    renderSoloUom();
     await refreshPkgExtra();
     await renderCart();
   }
@@ -582,25 +816,67 @@
 
   // --- 3. ORDER HISTORY ---
   async function renderOrders() {
-    const rows = await api('/api/orders');
-    $('#view-content').innerHTML = `
+    const canKpi = hasPerm('SALES_KPI');
+    const [rows, kpis] = await Promise.all([
+      api('/api/orders'),
+      canKpi ? api(`/api/orders/kpis?period=${state.ordersPeriod}`) : Promise.resolve(null),
+    ]);
+    const kpiHtml = kpis ? `
+      ${renderPeriodBar(state.ordersPeriod, 'data-oper', kpis.date_range)}
+      <div class="kpi-grid">
+        <div class="kpi-card"><div class="kpi-label">Orders</div><div class="kpi-value">${num(kpis.total_orders)}</div><div class="kpi-sub">${kpis.shipped_orders} shipped &middot; ${kpis.allocated_orders} allocated ${kpis.yoy_comparison ? yoyChip(kpis.yoy_comparison.orders_delta_pct) : ''}</div></div>
+        <div class="kpi-card"><div class="kpi-label">Sales Revenue</div><div class="kpi-value">${money(kpis.total_revenue)}</div><div class="kpi-sub">${kpis.yoy_comparison ? yoyChip(kpis.yoy_comparison.revenue_delta_pct) : `AOV ${money(kpis.average_order_value)}`}</div></div>
+        <div class="kpi-card"><div class="kpi-label">Avg Order Value</div><div class="kpi-value">${money(kpis.average_order_value)}</div><div class="kpi-sub">Excluding cancelled orders</div></div>
+      </div>` : '';
+
+    $('#view-content').innerHTML = `${kpiHtml}
       <div class="card">
-        <div class="card-header"><h3 class="card-title">Sales Ledger (${rows.length})</h3></div>
-        <div class="table-wrap"><table>
+        <div class="filter-bar">
+          <input id="ord-inv-search" type="search" placeholder="Search Invoice #..." />
+          <input id="ord-cust-search" type="search" placeholder="Filter by Customer..." />
+          <select id="ord-status-filter">
+            <option value="ALL">All Statuses</option>
+            <option value="ALLOCATED">ALLOCATED</option>
+            <option value="SHIPPED">SHIPPED</option>
+            <option value="CANCELLED">CANCELLED</option>
+          </select>
+          <span id="ord-count" class="muted sm"></span>
+        </div>
+        <div class="table-wrap"><table id="ord-table">
           <thead><tr><th>INV #</th><th>Date</th><th>Status</th><th>Customer</th><th class="text-right">Total</th><th></th></tr></thead>
-          <tbody>${rows.length ? rows.map((r) => `
-            <tr>
-              <td><strong>#${r.invoice_number}</strong></td>
-              <td>${esc(r.date)}</td>
-              <td>${statusBadge(r.status)}</td>
-              <td>${esc(r.customer)}</td>
-              <td class="text-right">${money(r.order_total)}</td>
-              <td class="text-right"><button class="btn btn-outline btn-sm" data-inv="${r.invoice_number}">View</button></td>
-            </tr>`).join('') : '<tr><td colspan="6" class="muted">No orders recorded yet.</td></tr>'}</tbody>
+          <tbody></tbody>
         </table></div>
       </div>`;
-    $('#view-content').querySelectorAll('[data-inv]').forEach((b) => {
-      b.onclick = () => showInvoiceModal(b.dataset.inv);
+
+    const paintOrders = () => {
+      const invQ = $('#ord-inv-search').value.trim().toLowerCase();
+      const custQ = $('#ord-cust-search').value.trim().toLowerCase();
+      const st = $('#ord-status-filter').value;
+      const filtered = rows.filter((r) =>
+        (!invQ || String(r.invoice_number).toLowerCase().includes(invQ)) &&
+        (!custQ || String(r.customer || '').toLowerCase().includes(custQ)) &&
+        (st === 'ALL' || r.status === st)
+      );
+      $('#ord-count').textContent = `${filtered.length} of ${rows.length} order(s)`;
+      $('#ord-table tbody').innerHTML = filtered.length ? filtered.map((r) => `
+        <tr>
+          <td><strong>#${r.invoice_number}</strong></td>
+          <td>${esc(r.date)}</td>
+          <td>${statusBadge(r.status)}</td>
+          <td>${esc(r.customer)}</td>
+          <td class="text-right">${money(r.order_total)}</td>
+          <td class="text-right"><button class="btn btn-outline btn-sm" data-inv="${r.invoice_number}">View</button></td>
+        </tr>`).join('') : '<tr><td colspan="6" class="muted">No matching orders found.</td></tr>';
+      $('#ord-table').querySelectorAll('[data-inv]').forEach((b) => {
+        b.onclick = () => showInvoiceModal(b.dataset.inv);
+      });
+    };
+    paintOrders();
+    $('#ord-inv-search').oninput = paintOrders;
+    $('#ord-cust-search').oninput = paintOrders;
+    $('#ord-status-filter').onchange = paintOrders;
+    $('#view-content').querySelectorAll('[data-oper]').forEach((b) => {
+      b.onclick = () => { state.ordersPeriod = b.dataset.oper; renderOrders(); };
     });
   }
 
@@ -665,6 +941,7 @@
   // --- 5. CATALOG & KITS ---
   async function renderCatalog() {
     const canEdit = hasPerm('INVENTORY_MANAGE');
+    const canPrice = hasPerm('PRICING_MANAGE');
     $('#topbar-actions').innerHTML = canEdit ? `<button class="btn btn-primary btn-sm" id="cat-add-btn">+ New Product</button>` : '';
 
     const tabsHtml = `
@@ -676,6 +953,14 @@
     if (state.catalogTab === 'kits') {
       const data = await api('/api/catalog/kit-rules');
       $('#view-content').innerHTML = `${tabsHtml}
+        <div class="explainer-box">
+          <strong>What is a BOM (Bill of Materials)?</strong> A BOM is the automatic "recipe" of required accessories bundled with a main ("Hero") product when quoting in <strong>Mode 1 — Standard BOM Kit</strong>.<br/>
+          <strong>Example:</strong> If <code>Siding → J-Channel</code> has a multiplier of <code>0.50</code>, quoting <strong>10 Squares</strong> of Siding automatically adds <strong>5 pieces</strong> of J-Channel (rounded up to whole units).<br/>
+          <strong>Color / Sub-Type Matching Policies:</strong>
+          <strong>Required</strong> = accessories must match the main item's color/spec (or be Universal);
+          <strong>Optional</strong> = shows a contrasting color dropdown in Quote &amp; Cart (e.g., white siding with black trim);
+          <strong>Ignore</strong> = color/spec doesn't apply (e.g., insulation or ceiling tiles).
+        </div>
         <div class="grid-2">
           <div class="card">
             <div class="card-header"><h3 class="card-title">Accessory BOM Ratios</h3></div>
@@ -685,6 +970,14 @@
                 <tr><td>${esc(r.category)}</td><td>${esc(r.required_accessory)}</td><td class="text-right">${Number(r.quantity_multiplier).toFixed(2)}</td>
                 ${canEdit ? `<td><button class="btn btn-outline btn-sm" data-delkit="${esc(r.category)}||${esc(r.required_accessory)}">Delete</button></td>` : ''}</tr>`).join('') || '<tr><td colspan="4" class="muted">No rules configured.</td></tr>'}</tbody>
             </table></div>
+            ${canEdit ? `
+              <hr style="border:none;border-top:1px solid var(--border);margin:16px 0;" />
+              <form id="kit-form" class="form-row">
+                <input name="category" placeholder="Category" required />
+                <input name="required_accessory" placeholder="Accessory" required />
+                <input name="quantity_multiplier" type="number" step="0.01" min="0.01" placeholder="Mult" required />
+                <button class="btn btn-primary btn-sm" type="submit">Save Ratio</button>
+              </form>` : ''}
           </div>
           <div class="card">
             <h3 class="card-title mb-1">Matching Policies &amp; Estimators</h3>
@@ -695,11 +988,14 @@
             </table>
             ${canEdit ? `
               <hr style="border:none;border-top:1px solid var(--border);margin:16px 0;" />
-              <form id="kit-form" class="form-row">
+              <form id="match-form" class="form-row">
                 <input name="category" placeholder="Category" required />
-                <input name="required_accessory" placeholder="Accessory" required />
-                <input name="quantity_multiplier" type="number" step="0.01" min="0.01" placeholder="Mult" required />
-                <button class="btn btn-primary btn-sm" type="submit">Save Rule</button>
+                <select name="color_matching_type">
+                  <option value="Required">Required</option>
+                  <option value="Optional">Optional</option>
+                  <option value="Ignore">Ignore</option>
+                </select>
+                <button class="btn btn-outline btn-sm" type="submit">Update Policy</button>
               </form>` : ''}
           </div>
         </div>`;
@@ -709,7 +1005,15 @@
           const fd = new FormData(e.target);
           try {
             await api('/api/catalog/kit-rules', { method: 'POST', body: JSON.stringify({ category: fd.get('category'), required_accessory: fd.get('required_accessory'), quantity_multiplier: Number(fd.get('quantity_multiplier')) }) });
-            toast('Kit rule saved.'); renderCatalog();
+            toast('BOM ratio saved.'); renderCatalog();
+          } catch (err) { toast(err.message, 'error'); }
+        };
+        $('#match-form').onsubmit = async (e) => {
+          e.preventDefault();
+          const fd = new FormData(e.target);
+          try {
+            await api('/api/catalog/matching-rules', { method: 'PUT', body: JSON.stringify({ category: fd.get('category'), color_matching_type: fd.get('color_matching_type') }) });
+            toast('Matching policy updated.'); renderCatalog();
           } catch (err) { toast(err.message, 'error'); }
         };
         $('#view-content').querySelectorAll('[data-delkit]').forEach((b) => {
@@ -726,10 +1030,10 @@
         <div class="card">
           <div class="flex-between mb-2">
             <input id="cat-search" type="search" placeholder="Search SKU, name, brand, category..." style="max-width:320px;" />
-            <span class="muted sm">${products.length} SKU(s)</span>
+            <span class="muted sm">${products.length} SKU(s) &middot; ${canPrice ? 'Pricing unlocked (Manager/Admin)' : 'Pricing read-only'}</span>
           </div>
           <div class="table-wrap"><table id="cat-table">
-            <thead><tr><th>SKU</th><th>Category</th><th>Brand</th><th>Product</th><th class="text-right">Price</th><th class="text-right">Landed Cost</th><th class="text-right">OnHand / Avail / Incom</th>${canEdit ? '<th>Actions</th>' : ''}</tr></thead>
+            <thead><tr><th>SKU</th><th>Category</th><th>Brand</th><th>Product</th><th class="text-right">Price</th><th class="text-right">Landed Cost</th><th class="text-right">OnHand / Avail / Incom</th>${(canEdit || canPrice) ? '<th>Actions</th>' : ''}</tr></thead>
             <tbody></tbody>
           </table></div>
         </div>`;
@@ -737,7 +1041,7 @@
       const paint = (q = '') => {
         const ql = q.toLowerCase();
         const filtered = products.filter((p) => !ql || `${p.product_id} ${p.product_name} ${p.sub_type} ${p.brand_name} ${p.category_name}`.toLowerCase().includes(ql));
-        $('#cat-table tbody').innerHTML = filtered.map((p) => `
+        $('#cat-table tbody').innerHTML = filtered.slice(0, 150).map((p) => `
           <tr>
             <td><strong>#${p.product_id}</strong></td>
             <td>${esc(p.category_name)}</td>
@@ -746,62 +1050,87 @@
             <td class="text-right">${money(p.unit_price)}</td>
             <td class="text-right">${money(p.landed_cost)}</td>
             <td class="text-right">${p.quantity_on_hand} / <strong>${p.available}</strong> / ${p.quantity_incoming}</td>
-            ${canEdit ? `<td class="flex">
-              <button class="btn btn-outline btn-sm" data-price="${p.product_id}">Price</button>
+            ${(canEdit || canPrice) ? `<td class="flex">
+              ${canPrice ? `<button class="btn btn-outline btn-sm" data-price="${p.product_id}">Price</button>` : ''}
+              ${canEdit ? `<button class="btn btn-outline btn-sm" data-editp="${p.product_id}">Edit</button>
               <button class="btn btn-outline btn-sm" data-cc="${p.product_id}">Count</button>
-              <button class="btn btn-danger btn-sm" data-del="${p.product_id}">&times;</button>
+              <button class="btn btn-danger btn-sm" data-del="${p.product_id}">&times;</button>` : ''}
             </td>` : ''}
           </tr>`).join('');
-        if (canEdit) {
-          $('#cat-table').querySelectorAll('[data-price]').forEach((b) => {
-            const p = products.find((x) => x.product_id == b.dataset.price);
-            b.onclick = () => {
-              openModal(`Pricing — #${p.product_id} ${p.product_name}`, `
-                <form id="price-form">
-                  <div class="form-row">
-                    <div class="form-group"><label>Unit Price ($)</label><input name="unit_price" type="number" step="0.01" min="0" value="${p.unit_price}" required /></div>
-                    <div class="form-group"><label>Base Cost ($)</label><input name="base_cost" type="number" step="0.01" min="0" value="${p.base_cost}" required /></div>
-                  </div>
-                  <button class="btn btn-primary" type="submit">Update Pricing</button>
-                </form>`);
-              $('#price-form').onsubmit = async (e) => {
-                e.preventDefault();
-                const fd = new FormData(e.target);
-                try {
-                  await api(`/api/catalog/products/${p.product_id}/pricing`, { method: 'PATCH', body: JSON.stringify({ unit_price: Number(fd.get('unit_price')), base_cost: Number(fd.get('base_cost')) }) });
-                  closeModal(); toast('Pricing updated.'); renderCatalog();
-                } catch (err) { toast(err.message, 'error'); }
-              };
+        $('#cat-table').querySelectorAll('[data-price]').forEach((b) => {
+          const p = products.find((x) => x.product_id == b.dataset.price);
+          b.onclick = () => {
+            openModal(`Pricing — #${p.product_id} ${p.product_name}`, `
+              <form id="price-form">
+                <div class="form-row">
+                  <div class="form-group"><label>Unit Price ($)</label><input name="unit_price" type="number" step="0.01" min="0" value="${p.unit_price}" required /></div>
+                  <div class="form-group"><label>Base Cost ($)</label><input name="base_cost" type="number" step="0.01" min="0" value="${p.base_cost}" required /></div>
+                </div>
+                <button class="btn btn-primary" type="submit">Update Pricing</button>
+              </form>`);
+            $('#price-form').onsubmit = async (e) => {
+              e.preventDefault();
+              const fd = new FormData(e.target);
+              try {
+                await api(`/api/catalog/products/${p.product_id}/pricing`, { method: 'PATCH', body: JSON.stringify({ unit_price: Number(fd.get('unit_price')), base_cost: Number(fd.get('base_cost')) }) });
+                closeModal(); toast('Pricing updated.'); renderCatalog();
+              } catch (err) { toast(err.message, 'error'); }
             };
-          });
-          $('#cat-table').querySelectorAll('[data-cc]').forEach((b) => {
-            const p = products.find((x) => x.product_id == b.dataset.cc);
-            b.onclick = () => {
-              openModal(`Cycle Count — #${p.product_id}`, `
-                <div class="sm muted mb-1">System On-Hand: ${p.quantity_on_hand} | Allocated: ${p.quantity_allocated}</div>
-                <form id="cc-form">
-                  <div class="form-group"><label>Physical Count</label><input name="new_stock" type="number" min="0" value="${p.quantity_on_hand}" required /></div>
-                  <div class="form-group"><label>Notes</label><input name="notes" placeholder="Reason / note" /></div>
-                  <button class="btn btn-primary" type="submit">Save Count</button>
-                </form>`);
-              $('#cc-form').onsubmit = async (e) => {
-                e.preventDefault();
-                const fd = new FormData(e.target);
-                try {
-                  const res = await api(`/api/logistics/cycle-count/${p.product_id}`, { method: 'POST', body: JSON.stringify({ new_stock: Number(fd.get('new_stock')), notes: fd.get('notes') }) });
-                  closeModal(); toast(res.message, res.below_allocated_warning ? 'info' : 'success'); renderCatalog();
-                } catch (err) { toast(err.message, 'error'); }
-              };
+          };
+        });
+        $('#cat-table').querySelectorAll('[data-editp]').forEach((b) => {
+          const p = products.find((x) => x.product_id == b.dataset.editp);
+          b.onclick = () => {
+            openModal(`Edit Product — #${p.product_id}`, `
+              <form id="editp-form">
+                <div class="form-row">
+                  <div class="form-group"><label>Name</label><input name="product_name" value="${esc(p.product_name)}" required /></div>
+                  <div class="form-group"><label>Sub-Type</label><input name="sub_type" value="${esc(p.sub_type)}" required /></div>
+                </div>
+                <div class="form-row">
+                  <div class="form-group"><label>Base Unit</label><input name="unit" value="${esc(p.unit)}" required /></div>
+                  <div class="form-group"><label>Allowed Units (CSV, optional)</label><input name="allowed_units" value="${esc(p.allowed_units || '')}" placeholder="e.g. Carton" /></div>
+                  <div class="form-group"><label>Units / Pallet</label><input name="units_per_pallet" type="number" min="0" value="${p.units_per_pallet || 0}" /></div>
+                </div>
+                <button class="btn btn-primary" type="submit">Save Changes</button>
+              </form>`);
+            $('#editp-form').onsubmit = async (e) => {
+              e.preventDefault();
+              const fd = new FormData(e.target);
+              try {
+                await api(`/api/catalog/products/${p.product_id}`, { method: 'PUT', body: JSON.stringify({ product_name: fd.get('product_name'), sub_type: fd.get('sub_type'), unit: fd.get('unit'), allowed_units: fd.get('allowed_units'), units_per_pallet: Number(fd.get('units_per_pallet')) }) });
+                closeModal(); toast('Product updated.'); renderCatalog();
+              } catch (err) { toast(err.message, 'error'); }
             };
-          });
-          $('#cat-table').querySelectorAll('[data-del]').forEach((b) => {
-            b.onclick = async () => {
-              if (!confirm(`Delete Product #${b.dataset.del}?`)) return;
-              try { await api(`/api/catalog/products/${b.dataset.del}`, { method: 'DELETE' }); toast('Product deleted.'); renderCatalog(); }
-              catch (err) { toast(err.message, 'error'); }
+          };
+        });
+        $('#cat-table').querySelectorAll('[data-cc]').forEach((b) => {
+          const p = products.find((x) => x.product_id == b.dataset.cc);
+          b.onclick = () => {
+            openModal(`Cycle Count — #${p.product_id}`, `
+              <div class="sm muted mb-1">System On-Hand: ${p.quantity_on_hand} | Allocated: ${p.quantity_allocated}</div>
+              <form id="cc-form">
+                <div class="form-group"><label>Physical Count</label><input name="new_stock" type="number" min="0" value="${p.quantity_on_hand}" required /></div>
+                <div class="form-group"><label>Notes</label><input name="notes" placeholder="Reason / note" /></div>
+                <button class="btn btn-primary" type="submit">Save Count</button>
+              </form>`);
+            $('#cc-form').onsubmit = async (e) => {
+              e.preventDefault();
+              const fd = new FormData(e.target);
+              try {
+                const res = await api(`/api/logistics/cycle-count/${p.product_id}`, { method: 'POST', body: JSON.stringify({ new_stock: Number(fd.get('new_stock')), notes: fd.get('notes') }) });
+                closeModal(); toast(res.message, res.below_allocated_warning ? 'info' : 'success'); renderCatalog();
+              } catch (err) { toast(err.message, 'error'); }
             };
-          });
-        }
+          };
+        });
+        $('#cat-table').querySelectorAll('[data-del]').forEach((b) => {
+          b.onclick = async () => {
+            if (!confirm(`Delete Product #${b.dataset.del}?`)) return;
+            try { await api(`/api/catalog/products/${b.dataset.del}`, { method: 'DELETE' }); toast('Product deleted.'); renderCatalog(); }
+            catch (err) { toast(err.message, 'error'); }
+          };
+        });
       };
       paint();
       $('#cat-search').oninput = (e) => paint(e.target.value);
@@ -820,6 +1149,7 @@
                 <div class="form-group"><label>Unit</label><input name="unit" value="PC" required /></div>
               </div>
               <div class="form-row">
+                <div class="form-group"><label>Allowed Units (optional CSV)</label><input name="allowed_units" placeholder="e.g. Carton" /></div>
                 <div class="form-group"><label>Price ($)</label><input name="unit_price" type="number" step="0.01" min="0" required /></div>
                 <div class="form-group"><label>Base Cost ($)</label><input name="base_cost" type="number" step="0.01" min="0" value="0" /></div>
                 <div class="form-group"><label>On Hand</label><input name="qty_on_hand" type="number" min="0" value="0" /></div>
@@ -830,8 +1160,9 @@
           $('#add-prod-form').onsubmit = async (e) => {
             e.preventDefault();
             const fd = new FormData(e.target);
+            const payload = Object.fromEntries([...fd.entries()].map(([k, v]) => [k, ['product_name','sub_type','unit','allowed_units'].includes(k) ? (v || null) : Number(v)]));
             try {
-              const res = await api('/api/catalog/products', { method: 'POST', body: JSON.stringify(Object.fromEntries([...fd.entries()].map(([k, v]) => [k, ['product_name','sub_type','unit'].includes(k) ? v : Number(v)]))) });
+              const res = await api('/api/catalog/products', { method: 'POST', body: JSON.stringify(payload) });
               closeModal(); toast(res.message); renderCatalog();
             } catch (err) { toast(err.message, 'error'); }
           };
@@ -847,7 +1178,9 @@
   // --- 6. PURCHASING ---
   async function renderPurchasing() {
     const canEdit = hasPerm('PURCHASING');
-    $('#topbar-actions').innerHTML = canEdit ? `<button class="btn btn-primary btn-sm" id="po-auto-btn">Auto-Generate POs</button>` : '';
+    $('#topbar-actions').innerHTML = canEdit ? `
+      <button class="btn btn-outline btn-sm" id="po-manual-btn">+ Manual PO</button>
+      <button class="btn btn-primary btn-sm" id="po-auto-btn">Auto-Generate POs</button>` : '';
     const tabsHtml = `
       <div class="tabs">
         <button class="tab-btn ${state.purchasingTab === 'low-stock' ? 'active' : ''}" data-ptab="low-stock">Low-Stock Replenishment</button>
@@ -859,12 +1192,31 @@
       const items = await api('/api/purchasing/low-stock');
       $('#view-content').innerHTML = `${tabsHtml}
         <div class="card"><div class="table-wrap"><table>
-          <thead><tr><th>SKU</th><th>Brand</th><th>Product</th><th class="text-right">Pos / ROP</th><th class="text-right">Suggest</th><th>Urgency</th></tr></thead>
-          <tbody>${items.length ? items.map((i) => `
+          <thead><tr><th>SKU</th><th>Brand</th><th>Product</th><th class="text-right">Pos / ROP</th><th class="text-right">Suggest</th><th>Urgency</th>${canEdit ? '<th></th>' : ''}</tr></thead>
+          <tbody>${items.length ? items.slice(0, 120).map((i) => `
             <tr><td>#${i.product_id}</td><td>${esc(i.brand_name)}</td><td>${esc(i.product_name)} (${esc(i.sub_type)})</td>
-            <td class="text-right">${i.inventory_position} / ${i.reorder_point}</td><td class="text-right"><strong>${i.suggested_order_qty}</strong></td><td>${statusBadge(i.urgency)}</td></tr>`).join('')
-            : '<tr><td colspan="6" class="muted">All SKUs are above their reorder points.</td></tr>'}</tbody>
+            <td class="text-right">${i.inventory_position} / ${i.reorder_point}</td><td class="text-right"><strong>${i.suggested_order_qty}</strong></td><td>${statusBadge(i.urgency)}</td>
+            ${canEdit ? `<td><button class="btn btn-outline btn-sm" data-rop="${i.product_id}" data-cur="${i.reorder_point}">ROP</button></td>` : ''}</tr>`).join('')
+            : '<tr><td colspan="7" class="muted">All SKUs are above their reorder points.</td></tr>'}</tbody>
         </table></div></div>`;
+      if (canEdit) {
+        $('#view-content').querySelectorAll('[data-rop]').forEach((b) => {
+          b.onclick = () => {
+            openModal(`Update Reorder Point — #${b.dataset.rop}`, `
+              <form id="rop-form">
+                <div class="form-group"><label>New Reorder Point (>= 0)</label><input name="rop" type="number" min="0" value="${b.dataset.cur}" required /></div>
+                <button class="btn btn-primary" type="submit">Save Threshold</button>
+              </form>`);
+            $('#rop-form').onsubmit = async (e) => {
+              e.preventDefault();
+              try {
+                await api(`/api/purchasing/reorder-point/${b.dataset.rop}`, { method: 'PATCH', body: JSON.stringify({ reorder_point: Number(new FormData(e.target).get('rop')) }) });
+                closeModal(); toast('Reorder point updated.'); renderPurchasing();
+              } catch (err) { toast(err.message, 'error'); }
+            };
+          };
+        });
+      }
     } else {
       const filter = state.purchasingTab === 'active' ? 'ACTIVE' : 'ALL';
       const pos = await api(`/api/purchasing/pos?status_filter=${filter}`);
@@ -925,34 +1277,183 @@
         } catch (e) { toast(e.message, 'error'); }
       };
     }
+    if (canEdit && $('#po-manual-btn')) {
+      $('#po-manual-btn').onclick = async () => {
+        const [hier, products] = await Promise.all([api('/api/catalog/hierarchy'), api('/api/catalog/products')]);
+        const defaultEta = new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10);
+        const draftLines = [];
+        openModal('Create Manual Purchase Order', `
+          <div class="form-row">
+            <div class="form-group"><label>Vendor Brand</label><select id="mpo-brand">${hier.brands.map((b) => `<option value="${b.brand_id}">${esc(b.brand_name)}</option>`).join('')}</select></div>
+            <div class="form-group"><label>Expected Delivery Date</label><input id="mpo-eta" type="date" value="${defaultEta}" /></div>
+          </div>
+          <div class="form-row mb-1">
+            <div class="form-group"><label>Brand SKU</label><select id="mpo-sku"></select></div>
+            <div class="form-group" style="max-width:100px;"><label>Qty</label><input id="mpo-qty" type="number" min="1" value="25" /></div>
+            <div class="form-group" style="max-width:120px;"><label>Unit Cost ($)</label><input id="mpo-cost" type="number" step="0.01" min="0" value="0" /></div>
+          </div>
+          <button type="button" class="btn btn-outline btn-sm mb-2" id="mpo-addline">+ Add Line</button>
+          <div id="mpo-lines" class="table-wrap mb-2"></div>
+          <div class="flex-between">
+            <strong id="mpo-total">Subtotal: $0.00</strong>
+            <button type="button" class="btn btn-primary" id="mpo-submit">Submit Manual PO</button>
+          </div>`);
+
+        const refreshBrandSkus = () => {
+          const bid = Number($('#mpo-brand').value);
+          const matching = products.filter((p) => p.brand_id === bid);
+          $('#mpo-sku').innerHTML = matching.map((p) => `<option value="${p.product_id}" data-cost="${p.base_cost}">#${p.product_id} ${esc(p.product_name)} (${esc(p.sub_type)})</option>`).join('');
+          if (matching.length) $('#mpo-cost').value = matching[0].base_cost;
+        };
+        const renderDraft = () => {
+          const sum = draftLines.reduce((a, l) => a + l.quantity_ordered * l.unit_cost, 0);
+          $('#mpo-total').textContent = `Subtotal: ${money(sum)}`;
+          $('#mpo-lines').innerHTML = draftLines.length ? `<table><thead><tr><th>SKU</th><th class="text-right">Qty</th><th class="text-right">Cost</th><th></th></tr></thead>
+            <tbody>${draftLines.map((l, i) => `<tr><td>#${l.product_id} ${esc(l.label)}</td><td class="text-right">${l.quantity_ordered}</td><td class="text-right">${money(l.unit_cost)}</td><td><button class="btn btn-outline btn-sm" data-mrm="${i}">&times;</button></td></tr>`).join('')}</tbody></table>`
+            : '<div class="muted sm">No lines added yet.</div>';
+          $('#mpo-lines').querySelectorAll('[data-mrm]').forEach((b) => { b.onclick = () => { draftLines.splice(Number(b.dataset.mrm), 1); renderDraft(); }; });
+        };
+        $('#mpo-brand').onchange = () => { draftLines.length = 0; refreshBrandSkus(); renderDraft(); };
+        $('#mpo-sku').onchange = () => { $('#mpo-cost').value = $('#mpo-sku').selectedOptions[0]?.dataset.cost || 0; };
+        $('#mpo-addline').onclick = () => {
+          const sel = $('#mpo-sku');
+          if (!sel.value) return;
+          draftLines.push({ product_id: Number(sel.value), label: sel.selectedOptions[0].textContent, quantity_ordered: Number($('#mpo-qty').value || 1), unit_cost: Number($('#mpo-cost').value || 0) });
+          renderDraft();
+        };
+        $('#mpo-submit').onclick = async () => {
+          if (!draftLines.length) return toast('Add at least one line item.', 'error');
+          try {
+            const res = await api('/api/purchasing/pos', { method: 'POST', body: JSON.stringify({ brand_id: Number($('#mpo-brand').value), expected_delivery_date: $('#mpo-eta').value, items: draftLines.map(({ product_id, quantity_ordered, unit_cost }) => ({ product_id, quantity_ordered, unit_cost })) }) });
+            closeModal(); toast(res.message); state.purchasingTab = 'active'; renderPurchasing();
+          } catch (err) { toast(err.message, 'error'); }
+        };
+        refreshBrandSkus();
+        renderDraft();
+      };
+    }
   }
 
   // --- 7. WAREHOUSE BINS ---
   async function renderWarehouse() {
     const canEdit = hasPerm('WAREHOUSE_MANAGE');
-    $('#topbar-actions').innerHTML = canEdit ? `<button class="btn btn-primary btn-sm" id="wh-add-bin">+ New Bin</button>` : '';
-    const rows = await api(`/api/warehouse/locations?filter_mode=${state.warehouseFilter}`);
-    $('#view-content').innerHTML = `
+    const canKpi = hasPerm('WAREHOUSE_KPI');
+    $('#topbar-actions').innerHTML = canEdit ? `
+      <button class="btn btn-outline btn-sm" id="wh-putaway-btn">+ Putaway SKU</button>
+      <button class="btn btn-primary btn-sm" id="wh-add-bin">+ New Bin</button>` : '';
+
+    const cap = canKpi ? await api('/api/warehouse/capacity') : null;
+    const capColor = (pct) => pct > 100 ? '#dc2626' : (pct >= 85 ? '#d97706' : '#059669');
+    const capHtml = cap ? `
+      <div class="card">
+        <div class="card-header">
+          <h3 class="card-title">Warehouse Capacity &amp; Post-Receiving PO Projection</h3>
+          <span class="sm muted">${cap.active_po_count} active PO(s) incoming (+${num(cap.incoming_units)} units / +${cap.incoming_pallets} pallets)</span>
+        </div>
+        ${(cap.over_bin_capacity || cap.over_pallet_capacity) ? `
+          <div class="alert alert-danger">
+            <strong>CAPACITY WARNING:</strong> Receiving all open incoming POs projects the warehouse <strong>PAST 100% CAPACITY</strong>
+            (Bins: ${cap.projected_bin_occupancy_pct}% / +${cap.overflow_bins} overflow bins &middot; Pallets: ${cap.projected_pallet_pct}% / +${cap.overflow_pallets} overflow pallets).
+          </div>` : ''}
+        <div class="cap-grid">
+          <div class="cap-meter">
+            <div class="flex-between"><strong>Current Bin Occupancy</strong><strong>${cap.bin_occupancy_pct}%</strong></div>
+            <div class="cap-bar"><div class="cap-fill" style="width:${Math.min(100, cap.bin_occupancy_pct)}%;background:${capColor(cap.bin_occupancy_pct)};"></div></div>
+            <div class="sm muted">${cap.occupied_bins} of ${cap.total_bins} bins occupied &middot; ${cap.empty_bins} empty (${cap.empty_pick_bins} Pick / ${cap.empty_storage_bins} Storage)</div>
+          </div>
+          <div class="cap-meter">
+            <div class="flex-between"><strong>Projected Bins (After POs)</strong><strong style="color:${capColor(cap.projected_bin_occupancy_pct)};">${cap.projected_bin_occupancy_pct}%</strong></div>
+            <div class="cap-bar"><div class="cap-fill" style="width:${Math.min(100, cap.projected_bin_occupancy_pct)}%;background:${capColor(cap.projected_bin_occupancy_pct)};"></div></div>
+            <div class="sm muted">${cap.projected_occupied_bins} / ${cap.total_bins} bins (+${cap.additional_bins_needed} needed for incoming)</div>
+          </div>
+          <div class="cap-meter">
+            <div class="flex-between"><strong>Current Pallet Load</strong><strong>${cap.current_pallet_pct}%</strong></div>
+            <div class="cap-bar"><div class="cap-fill" style="width:${Math.min(100, cap.current_pallet_pct)}%;background:${capColor(cap.current_pallet_pct)};"></div></div>
+            <div class="sm muted">${cap.current_pallets_used} / ${cap.total_pallet_capacity} pallet positions</div>
+          </div>
+          <div class="cap-meter">
+            <div class="flex-between"><strong>Projected Pallets (After POs)</strong><strong style="color:${capColor(cap.projected_pallet_pct)};">${cap.projected_pallet_pct}%</strong></div>
+            <div class="cap-bar"><div class="cap-fill" style="width:${Math.min(100, cap.projected_pallet_pct)}%;background:${capColor(cap.projected_pallet_pct)};"></div></div>
+            <div class="sm muted">${cap.projected_pallets} / ${cap.total_pallet_capacity} pallet positions</div>
+          </div>
+        </div>
+      </div>` : '';
+
+    $('#view-content').innerHTML = `${capHtml}
       <div class="tabs">
         ${[['all','All Bins'],['occupied','Occupied'],['empty_pick','Empty Pick'],['empty_storage','Empty Storage']].map(([k, lbl]) => `
           <button class="tab-btn ${state.warehouseFilter === k ? 'active' : ''}" data-wf="${k}">${lbl}</button>`).join('')}
       </div>
-      <div class="card"><div class="table-wrap"><table>
-        <thead><tr><th>Barcode</th><th>Type</th><th>Zone</th><th class="text-right">Pallets</th><th>Details</th>${canEdit ? '<th></th>' : ''}</tr></thead>
-        <tbody>${rows.length ? rows.slice(0, 100).map((r) => `
-          <tr>
-            <td><code>${esc(r.barcode)}</code></td>
-            <td>${esc(r.location_type)}</td>
-            <td>${esc(r.room)}</td>
-            <td class="text-right">${r.pallet_capacity}</td>
-            <td>${r.product_name ? `${esc(r.product_name)} (${r.is_primary_pick ? 'PRIMARY' : 'OVERSTOCK'}, max ${r.max_unit_capacity})` : `${r.assigned_count || 0} item(s)`}</td>
-            ${canEdit ? `<td><button class="btn btn-danger btn-sm" data-delbin="${esc(r.barcode)}">&times;</button></td>` : ''}
-          </tr>`).join('') : '<tr><td colspan="6" class="muted">No matching bins found.</td></tr>'}</tbody>
-      </table></div></div>`;
+      <div class="card">
+        <div class="filter-bar">
+          <input id="wh-search" type="search" placeholder="Search product #, description, or bin barcode..." style="max-width:380px;" />
+          <span id="wh-count" class="muted sm"></span>
+        </div>
+        <div class="table-wrap"><table id="wh-table">
+          <thead><tr><th>Barcode</th><th>Type</th><th>Zone</th><th class="text-right">Pallets</th><th>Details</th>${canEdit ? '<th></th>' : ''}</tr></thead>
+          <tbody></tbody>
+        </table></div>
+      </div>`;
+
+    const loadBins = async (q = '') => {
+      const qs = new URLSearchParams({ filter_mode: state.warehouseFilter });
+      if (q.trim()) qs.set('search', q.trim());
+      const rows = await api(`/api/warehouse/locations?${qs.toString()}`);
+      $('#wh-count').textContent = `Showing ${Math.min(rows.length, 100)} of ${rows.length} result(s)`;
+      $('#wh-table tbody').innerHTML = rows.length ? rows.slice(0, 100).map((r) => `
+        <tr>
+          <td><code>${esc(r.barcode)}</code></td>
+          <td>${esc(r.location_type)}</td>
+          <td>${esc(r.room)}</td>
+          <td class="text-right">${r.pallet_capacity}</td>
+          <td>${r.product_name ? `#${r.product_id} ${esc(r.product_name)} (${r.is_primary_pick ? 'PRIMARY' : 'OVERSTOCK'}, max ${r.max_unit_capacity})` : esc(r.assigned_summary || `${r.assigned_count || 0} item(s)`)}</td>
+          ${canEdit ? `<td class="flex">
+            ${r.product_id ? `<button class="btn btn-outline btn-sm" data-unslot="${r.product_id}||${esc(r.barcode)}">Remove</button>` : ''}
+            <button class="btn btn-danger btn-sm" data-delbin="${esc(r.barcode)}">&times;</button>
+          </td>` : ''}
+        </tr>`).join('') : '<tr><td colspan="6" class="muted">No matching bins found.</td></tr>';
+      if (canEdit) {
+        $('#wh-table').querySelectorAll('[data-unslot]').forEach((b) => {
+          b.onclick = async () => {
+            const [product_id, barcode] = b.dataset.unslot.split('||');
+            try { await api('/api/warehouse/putaway', { method: 'DELETE', body: JSON.stringify({ product_id: Number(product_id), barcode }) }); toast('Product unassigned from bin.'); renderWarehouse(); }
+            catch (err) { toast(err.message, 'error'); }
+          };
+        });
+        $('#wh-table').querySelectorAll('[data-delbin]').forEach((b) => {
+          b.onclick = async () => {
+            if (!confirm(`Delete bin ${b.dataset.delbin}?`)) return;
+            try { await api(`/api/warehouse/locations/${encodeURIComponent(b.dataset.delbin)}`, { method: 'DELETE' }); toast('Bin deleted.'); renderWarehouse(); }
+            catch (err) { toast(err.message, 'error'); }
+          };
+        });
+      }
+    };
+    await loadBins();
+    let timer = null;
+    $('#wh-search').oninput = (e) => { clearTimeout(timer); timer = setTimeout(() => loadBins(e.target.value), 180); };
     $('#view-content').querySelectorAll('[data-wf]').forEach((b) => {
       b.onclick = () => { state.warehouseFilter = b.dataset.wf; renderWarehouse(); };
     });
+
     if (canEdit) {
+      $('#wh-putaway-btn').onclick = () => {
+        openModal('Assign Product to Bin (Putaway)', `
+          <form id="put-form">
+            <div class="form-group"><label>Product ID</label><input name="product_id" type="number" required /></div>
+            <div class="form-group"><label>Bin Barcode</label><input name="barcode" placeholder="MAIN-FL1-DRY-A-1-L1" required /></div>
+            <div class="form-group flex"><input name="is_primary_pick" type="checkbox" checked /> <label style="margin:0;">Primary Pick Bin</label></div>
+            <button class="btn btn-primary" type="submit">Assign Putaway</button>
+          </form>`);
+        $('#put-form').onsubmit = async (e) => {
+          e.preventDefault();
+          const fd = new FormData(e.target);
+          try {
+            const res = await api('/api/warehouse/putaway', { method: 'POST', body: JSON.stringify({ product_id: Number(fd.get('product_id')), barcode: fd.get('barcode'), is_primary_pick: fd.get('is_primary_pick') === 'on' }) });
+            closeModal(); toast(res.message); renderWarehouse();
+          } catch (err) { toast(err.message, 'error'); }
+        };
+      };
       $('#wh-add-bin').onclick = () => {
         openModal('Create Bin Location', `
           <form id="bin-form">
@@ -981,26 +1482,23 @@
           } catch (err) { toast(err.message, 'error'); }
         };
       };
-      $('#view-content').querySelectorAll('[data-delbin]').forEach((b) => {
-        b.onclick = async () => {
-          if (!confirm(`Delete bin ${b.dataset.delbin}?`)) return;
-          try { await api(`/api/warehouse/locations/${encodeURIComponent(b.dataset.delbin)}`, { method: 'DELETE' }); toast('Bin deleted.'); renderWarehouse(); }
-          catch (err) { toast(err.message, 'error'); }
-        };
-      });
     }
   }
 
   // --- 8. AUDITING ---
   async function renderAuditing() {
     $('#topbar-actions').innerHTML = `<button class="btn btn-primary btn-sm" id="au-new-book">+ Generate Book</button>`;
-    const summary = await api('/api/auditing/summary');
-    const summaryHtml = `
+    const canKpi = hasPerm('AUDITING_KPI');
+    const summary = canKpi ? await api(`/api/auditing/summary?period=${state.auditPeriod}`) : null;
+    const summaryHtml = summary ? `
+      ${renderPeriodBar(state.auditPeriod, 'data-aper', summary.date_range)}
       <div class="kpi-grid">
         <div class="kpi-card"><div class="kpi-label">Books</div><div class="kpi-value">${summary.open_books} / ${summary.completed_books}</div><div class="kpi-sub">Open / Completed</div></div>
-        <div class="kpi-card"><div class="kpi-label">Accuracy</div><div class="kpi-value">${summary.accuracy_pct.toFixed(1)}%</div><div class="kpi-sub">${summary.exact_matches}/${summary.total_counted} exact matches</div></div>
+        <div class="kpi-card"><div class="kpi-label">Accuracy</div><div class="kpi-value">${summary.accuracy_pct.toFixed(1)}%</div><div class="kpi-sub">${summary.exact_matches}/${summary.total_counted} exact ${summary.yoy_comparison ? yoyChip(summary.yoy_comparison.accuracy_delta_pts, ' pts') : ''}</div></div>
         <div class="kpi-card"><div class="kpi-label">Net Variance</div><div class="kpi-value">${money(summary.net_variance_dollars)}</div><div class="kpi-sub">Surplus +${summary.surplus_units} | Shrink -${summary.shrinkage_units}</div></div>
-      </div>
+      </div>` : `<div class="alert alert-info">Audit KPIs are visible to <strong>Inventory Managers</strong> and <strong>Admins</strong>.</div>`;
+
+    const tabsHtml = `${summaryHtml}
       <div class="tabs">
         <button class="tab-btn ${state.auditTab === 'books' ? 'active' : ''}" data-atab="books">Cycle Count Books</button>
         <button class="tab-btn ${state.auditTab === 'ledger' ? 'active' : ''}" data-atab="ledger">Transaction Ledger</button>
@@ -1008,7 +1506,7 @@
 
     if (state.auditTab === 'books') {
       const books = await api('/api/auditing/books?status_filter=ALL');
-      $('#view-content').innerHTML = `${summaryHtml}
+      $('#view-content').innerHTML = `${tabsHtml}
         <div class="card"><div class="table-wrap"><table>
           <thead><tr><th>Book #</th><th>Title</th><th>Strategy</th><th>Mode</th><th>Progress</th><th>Status</th><th>Actions</th></tr></thead>
           <tbody>${books.length ? books.map((b) => `
@@ -1059,8 +1557,8 @@
         };
       });
     } else {
-      const txns = await api('/api/auditing/transactions?limit=100');
-      $('#view-content').innerHTML = `${summaryHtml}
+      const txns = await api('/api/auditing/transactions?limit=150');
+      $('#view-content').innerHTML = `${tabsHtml}
         <div class="card"><div class="table-wrap"><table>
           <thead><tr><th>Timestamp</th><th>Type</th><th>SKU</th><th>Product</th><th class="text-right">Delta</th><th>Ref</th><th>By</th></tr></thead>
           <tbody>${txns.length ? txns.map((t) => `
@@ -1072,6 +1570,9 @@
 
     $('#view-content').querySelectorAll('[data-atab]').forEach((b) => {
       b.onclick = () => { state.auditTab = b.dataset.atab; renderAuditing(); };
+    });
+    $('#view-content').querySelectorAll('[data-aper]').forEach((b) => {
+      b.onclick = () => { state.auditPeriod = b.dataset.aper; renderAuditing(); };
     });
     $('#au-new-book').onclick = () => {
       openModal('Generate Cycle Count Book', `
@@ -1099,26 +1600,118 @@
   async function renderCustomers() {
     const canAdd = hasPerm('CUSTOMER_MANAGE');
     const canFin = hasPerm('FINANCE_MANAGE');
+    const canKpi = hasPerm('FINANCE_KPI');
     $('#topbar-actions').innerHTML = canAdd ? `<button class="btn btn-primary btn-sm" id="cust-add-btn">+ New Customer</button>` : '';
-    const rows = await api('/api/customers');
-    $('#view-content').innerHTML = `
-      <div class="card"><div class="table-wrap"><table>
-        <thead><tr><th>Acct #</th><th>Customer</th><th class="text-right">Balance</th><th class="text-right">Limit</th><th>Utilization</th><th>Last Payment</th>${canFin ? '<th>Actions</th>' : ''}</tr></thead>
-        <tbody>${rows.length ? rows.map((c) => {
-          const pct = c.credit_limit > 0 ? Math.min(100, Math.round((c.unpaid_balance / c.credit_limit) * 100)) : 0;
-          const color = pct >= 80 ? '#dc2626' : (pct >= 50 ? '#d97706' : '#059669');
-          return `<tr>
-            <td><strong>#${c.account_number}</strong></td><td>${esc(c.customer_name)}</td>
-            <td class="text-right">${money(c.unpaid_balance)}</td><td class="text-right">${money(c.credit_limit)}</td>
-            <td><div class="progress-track"><div class="progress-fill" style="width:${pct}%;background:${color};"></div></div><div class="sm muted">${pct}%</div></td>
-            <td>${esc(c.last_payment_date || 'N/A')}</td>
-            ${canFin ? `<td class="flex">
-              <button class="btn btn-success btn-sm" data-pay="${c.account_number}">Pay</button>
-              <button class="btn btn-outline btn-sm" data-lim="${c.account_number}">Limit</button>
-            </td>` : ''}
-          </tr>`;
-        }).join('') : '<tr><td colspan="7" class="muted">No customers registered.</td></tr>'}</tbody>
-      </table></div></div>`;
+    const [rows, kpis] = await Promise.all([
+      api('/api/customers'),
+      canKpi ? api(`/api/customers/kpis?period=${state.customersPeriod}`) : Promise.resolve(null),
+    ]);
+
+    const kpiHtml = kpis ? `
+      ${renderPeriodBar(state.customersPeriod, 'data-cper', kpis.date_range)}
+      <div class="kpi-grid">
+        <div class="kpi-card"><div class="kpi-label">Collected Payments</div><div class="kpi-value">${money(kpis.collected_payments)}</div><div class="kpi-sub">${kpis.payment_count} payment(s) ${kpis.yoy_comparison ? yoyChip(kpis.yoy_comparison.collected_delta_pct) : ''}</div></div>
+        <div class="kpi-card"><div class="kpi-label">Total Unpaid Balance</div><div class="kpi-value">${money(kpis.total_unpaid_balance)}</div><div class="kpi-sub">${kpis.credit_utilization_pct.toFixed(1)}% of ${money(kpis.total_credit_limit)} limit</div></div>
+        <div class="kpi-card"><div class="kpi-label">High-Risk Accounts (&ge;80%)</div><div class="kpi-value">${kpis.high_risk_count}</div><div class="kpi-sub">of ${kpis.customer_count} total customer(s)</div></div>
+      </div>` : '';
+
+    $('#view-content').innerHTML = `${kpiHtml}
+      <div class="card">
+        <div class="filter-bar">
+          <input id="cust-search" type="search" placeholder="Search Account # or Customer Name..." />
+          <select id="cust-filter">
+            <option value="ALL">All Accounts</option>
+            <option value="HIGH_RISK">High Risk (&ge;80% Util)</option>
+            <option value="WITH_BALANCE">With Unpaid Balance</option>
+            <option value="PAID">Paid / $0 Balance</option>
+          </select>
+          <span id="cust-count" class="muted sm"></span>
+        </div>
+        <div class="table-wrap"><table id="cust-table">
+          <thead><tr><th>Acct #</th><th>Customer</th><th class="text-right">Balance</th><th class="text-right">Limit</th><th>Utilization</th><th>Last Payment</th>${canFin ? '<th>Actions</th>' : ''}</tr></thead>
+          <tbody></tbody>
+        </table></div>
+      </div>`;
+
+    const paintCust = () => {
+      const q = $('#cust-search').value.trim().toLowerCase();
+      const mode = $('#cust-filter').value;
+      const filtered = rows.filter((c) => {
+        const matchQ = !q || String(c.account_number).includes(q) || c.customer_name.toLowerCase().includes(q);
+        const util = c.credit_limit > 0 ? (c.unpaid_balance / c.credit_limit) * 100 : 0;
+        const matchM = mode === 'ALL'
+          || (mode === 'HIGH_RISK' && util >= 80)
+          || (mode === 'WITH_BALANCE' && c.unpaid_balance > 0)
+          || (mode === 'PAID' && c.unpaid_balance <= 0);
+        return matchQ && matchM;
+      });
+      $('#cust-count').textContent = `${filtered.length} of ${rows.length} customer(s)`;
+      $('#cust-table tbody').innerHTML = filtered.length ? filtered.map((c) => {
+        const pct = c.credit_limit > 0 ? Math.min(100, Math.round((c.unpaid_balance / c.credit_limit) * 100)) : 0;
+        const color = pct >= 80 ? '#dc2626' : (pct >= 50 ? '#d97706' : '#059669');
+        return `<tr>
+          <td><strong>#${c.account_number}</strong></td><td>${esc(c.customer_name)}</td>
+          <td class="text-right">${money(c.unpaid_balance)}</td><td class="text-right">${money(c.credit_limit)}</td>
+          <td><div class="progress-track"><div class="progress-fill" style="width:${pct}%;background:${color};"></div></div><div class="sm muted">${pct}%</div></td>
+          <td>${esc(c.last_payment_date || 'N/A')}</td>
+          ${canFin ? `<td class="flex">
+            <button class="btn btn-success btn-sm" data-pay="${c.account_number}">Pay</button>
+            <button class="btn btn-outline btn-sm" data-hist="${c.account_number}">History</button>
+            <button class="btn btn-outline btn-sm" data-lim="${c.account_number}">Limit</button>
+          </td>` : ''}
+        </tr>`;
+      }).join('') : '<tr><td colspan="7" class="muted">No matching customers found.</td></tr>';
+
+      if (canFin) {
+        $('#cust-table').querySelectorAll('[data-pay]').forEach((b) => {
+          b.onclick = () => {
+            openModal(`Record Payment — Acct #${b.dataset.pay}`, `
+              <form id="pay-form">
+                <div class="form-group"><label>Payment Amount ($)</label><input name="amount" type="number" step="0.01" min="0.01" required /></div>
+                <button class="btn btn-success" type="submit">Apply Payment</button>
+              </form>`);
+            $('#pay-form').onsubmit = async (e) => {
+              e.preventDefault();
+              try {
+                const res = await api(`/api/customers/${b.dataset.pay}/payments`, { method: 'POST', body: JSON.stringify({ payment_amount: Number(new FormData(e.target).get('amount')) }) });
+                closeModal(); toast(res.message); renderCustomers();
+              } catch (err) { toast(err.message, 'error'); }
+            };
+          };
+        });
+        $('#cust-table').querySelectorAll('[data-hist]').forEach((b) => {
+          b.onclick = async () => {
+            const hist = await api(`/api/customers/${b.dataset.hist}/payments`);
+            openModal(`Payment History — Acct #${b.dataset.hist}`, hist.length ? `
+              <table><thead><tr><th>ID</th><th>Date</th><th class="text-right">Amount</th><th>Recorded By</th></tr></thead>
+              <tbody>${hist.map((p) => `<tr><td>${p.payment_id}</td><td>${esc(p.payment_date)}</td><td class="text-right">${money(p.payment_amount)}</td><td>${esc(p.recorded_by)}</td></tr>`).join('')}</tbody></table>`
+              : '<div class="muted">No payments recorded for this account.</div>');
+          };
+        });
+        $('#cust-table').querySelectorAll('[data-lim]').forEach((b) => {
+          b.onclick = () => {
+            openModal(`Update Credit Limit — Acct #${b.dataset.lim}`, `
+              <form id="lim-form">
+                <div class="form-group"><label>New Credit Limit ($)</label><input name="limit" type="number" min="0" step="1" required /></div>
+                <button class="btn btn-primary" type="submit">Update Limit</button>
+              </form>`);
+            $('#lim-form').onsubmit = async (e) => {
+              e.preventDefault();
+              try {
+                const res = await api(`/api/customers/${b.dataset.lim}/credit-limit`, { method: 'PATCH', body: JSON.stringify({ credit_limit: Number(new FormData(e.target).get('limit')) }) });
+                closeModal(); toast(res.message); renderCustomers();
+              } catch (err) { toast(err.message, 'error'); }
+            };
+          };
+        });
+      }
+    };
+    paintCust();
+    $('#cust-search').oninput = paintCust;
+    $('#cust-filter').onchange = paintCust;
+    $('#view-content').querySelectorAll('[data-cper]').forEach((b) => {
+      b.onclick = () => { state.customersPeriod = b.dataset.cper; renderCustomers(); };
+    });
 
     if (canAdd) {
       $('#cust-add-btn').onclick = () => {
@@ -1138,122 +1731,161 @@
         };
       };
     }
-    if (canFin) {
-      $('#view-content').querySelectorAll('[data-pay]').forEach((b) => {
-        b.onclick = () => {
-          openModal(`Record Payment — Acct #${b.dataset.pay}`, `
-            <form id="pay-form">
-              <div class="form-group"><label>Payment Amount ($)</label><input name="amount" type="number" step="0.01" min="0.01" required /></div>
-              <button class="btn btn-success" type="submit">Apply Payment</button>
-            </form>`);
-          $('#pay-form').onsubmit = async (e) => {
-            e.preventDefault();
-            try {
-              const res = await api(`/api/customers/${b.dataset.pay}/payments`, { method: 'POST', body: JSON.stringify({ payment_amount: Number(new FormData(e.target).get('amount')) }) });
-              closeModal(); toast(res.message); renderCustomers();
-            } catch (err) { toast(err.message, 'error'); }
-          };
-        };
-      });
-      $('#view-content').querySelectorAll('[data-lim]').forEach((b) => {
-        b.onclick = () => {
-          openModal(`Update Credit Limit — Acct #${b.dataset.lim}`, `
-            <form id="lim-form">
-              <div class="form-group"><label>New Credit Limit ($)</label><input name="limit" type="number" min="0" step="1" required /></div>
-              <button class="btn btn-primary" type="submit">Update Limit</button>
-            </form>`);
-          $('#lim-form').onsubmit = async (e) => {
-            e.preventDefault();
-            try {
-              const res = await api(`/api/customers/${b.dataset.lim}/credit-limit`, { method: 'PATCH', body: JSON.stringify({ credit_limit: Number(new FormData(e.target).get('limit')) }) });
-              closeModal(); toast(res.message); renderCustomers();
-            } catch (err) { toast(err.message, 'error'); }
-          };
-        };
-      });
-    }
   }
 
-  // --- 10. USERS & ROLES (ADMIN) ---
+  // --- 10. USERS & ROLES / TEAM / MY ACCOUNT ---
   async function renderUsers() {
-    $('#topbar-actions').innerHTML = `<button class="btn btn-primary btn-sm" id="usr-add-btn">+ New User</button>`;
     const data = await api('/api/users');
-    $('#view-content').innerHTML = `
-      <div class="card"><div class="table-wrap"><table>
-        <thead><tr><th>ID</th><th>Username</th><th>Full Name</th><th>Role</th><th>Status</th><th>Actions</th></tr></thead>
-        <tbody>${data.users.map((u) => `
+    const isAdmin = data.can_manage_all;
+    const isMgr = data.can_reset_team && !isAdmin;
+    $('#topbar-actions').innerHTML = isAdmin ? `<button class="btn btn-primary btn-sm" id="usr-add-btn">+ New User</button>` : '';
+
+    const ownPwCard = `
+      <div class="card">
+        <h3 class="card-title mb-1">Change My Password</h3>
+        <div class="sm muted mb-2">Logged in as <strong>${esc(state.user.username)}</strong> [${esc(state.user.role)}]</div>
+        <form id="own-pw-form" class="form-row">
+          <input name="current_password" type="password" placeholder="Current password" required />
+          <input name="new_password" type="password" minlength="4" placeholder="New password (min 4 chars)" required />
+          <button class="btn btn-primary" type="submit" style="max-width:190px;">Update My Password</button>
+        </form>
+      </div>`;
+
+    const directoryCard = (isAdmin || isMgr) ? `
+      <div class="card">
+        <div class="card-header">
+          <h3 class="card-title">${isAdmin ? 'All Operator Accounts' : `Department Team Accounts (${data.managed_roles.join(', ')})`}</h3>
+          <span class="sm muted">${isMgr ? 'Managers can reset team passwords only.' : 'Full RBAC administration'}</span>
+        </div>
+        <div class="filter-bar">
+          <input id="usr-search" type="search" placeholder="Search ID, username, or name..." />
+          <select id="usr-role-filter">
+            <option value="ALL">All Roles</option>
+            ${data.valid_roles.map((r) => `<option value="${r}">${r}</option>`).join('')}
+          </select>
+          <select id="usr-status-filter">
+            <option value="all">All Statuses</option>
+            <option value="active">Active</option>
+            <option value="inactive">Inactive</option>
+          </select>
+        </div>
+        <div class="table-wrap"><table id="usr-table">
+          <thead><tr><th>ID</th><th>Username</th><th>Full Name</th><th>Role</th><th>Status</th><th>Actions</th></tr></thead>
+          <tbody></tbody>
+        </table></div>
+      </div>` : '';
+
+    $('#view-content').innerHTML = `${ownPwCard}${directoryCard}`;
+
+    $('#own-pw-form').onsubmit = async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        const res = await api('/api/auth/change-password', {
+          method: 'POST',
+          body: JSON.stringify({ current_password: fd.get('current_password'), new_password: fd.get('new_password') }),
+        });
+        e.target.reset();
+        toast(res.message);
+      } catch (err) { toast(err.message, 'error'); }
+    };
+
+    if (isAdmin || isMgr) {
+      const paintUsers = () => {
+        const q = $('#usr-search').value.trim().toLowerCase();
+        const rf = $('#usr-role-filter').value;
+        const sf = $('#usr-status-filter').value;
+        const filtered = data.users.filter((u) => {
+          const matchQ = !q || String(u.user_id).includes(q) || u.username.toLowerCase().includes(q) || u.full_name.toLowerCase().includes(q);
+          const matchR = rf === 'ALL' || u.role === rf;
+          const matchS = sf === 'all' || (sf === 'active' && u.is_active === 1) || (sf === 'inactive' && u.is_active === 0);
+          return matchQ && matchR && matchS;
+        });
+        $('#usr-table tbody').innerHTML = filtered.length ? filtered.map((u) => `
           <tr>
             <td>${u.user_id}</td><td><strong>${esc(u.username)}</strong></td><td>${esc(u.full_name)}</td>
             <td><span class="badge badge-indigo">${esc(u.role)}</span></td>
             <td>${statusBadge(u.is_active ? 'ACTIVE' : 'INACTIVE')}</td>
             <td class="flex">
-              <button class="btn btn-outline btn-sm" data-urole="${esc(u.username)}">Role</button>
               <button class="btn btn-outline btn-sm" data-upw="${esc(u.username)}">Password</button>
-              <button class="btn ${u.is_active ? 'btn-danger' : 'btn-success'} btn-sm" data-uact="${esc(u.username)}" data-val="${u.is_active ? '0' : '1'}">${u.is_active ? 'Disable' : 'Enable'}</button>
+              ${isAdmin ? `
+                <button class="btn btn-outline btn-sm" data-urole="${esc(u.username)}">Role</button>
+                <button class="btn ${u.is_active ? 'btn-danger' : 'btn-success'} btn-sm" data-uact="${esc(u.username)}" data-val="${u.is_active ? '0' : '1'}">${u.is_active ? 'Disable' : 'Enable'}</button>` : ''}
             </td>
-          </tr>`).join('')}</tbody>
-      </table></div></div>`;
-    $('#usr-add-btn').onclick = () => {
-      openModal('Create Operator Account', `
-        <form id="usr-form">
-          <div class="form-row">
-            <div class="form-group"><label>Username</label><input name="username" required /></div>
-            <div class="form-group"><label>Full Name</label><input name="full_name" required /></div>
-          </div>
-          <div class="form-row">
-            <div class="form-group"><label>Role</label><select name="role">${data.valid_roles.map((r) => `<option>${r}</option>`).join('')}</select></div>
-            <div class="form-group"><label>Password (min 4 chars)</label><input name="password" type="password" minlength="4" required /></div>
-          </div>
-          <button class="btn btn-primary" type="submit">Create User</button>
-        </form>`);
-      $('#usr-form').onsubmit = async (e) => {
-        e.preventDefault();
-        try {
-          await api('/api/users', { method: 'POST', body: JSON.stringify(Object.fromEntries(new FormData(e.target).entries())) });
-          closeModal(); toast('User created.'); renderUsers();
-        } catch (err) { toast(err.message, 'error'); }
+          </tr>`).join('') : '<tr><td colspan="6" class="muted">No matching users found.</td></tr>';
+
+        $('#usr-table').querySelectorAll('[data-upw]').forEach((b) => {
+          b.onclick = () => {
+            openModal(`Reset Password — ${b.dataset.upw}`, `
+              <form id="pw-form">
+                <div class="form-group"><label>New Password (min 4 chars)</label><input name="new_password" type="password" minlength="4" required /></div>
+                <button class="btn btn-primary" type="submit">Update Password</button>
+              </form>`);
+            $('#pw-form').onsubmit = async (e) => {
+              e.preventDefault();
+              try {
+                await api(`/api/users/${encodeURIComponent(b.dataset.upw)}/password`, { method: 'PATCH', body: JSON.stringify({ new_password: new FormData(e.target).get('new_password') }) });
+                closeModal(); toast('Password updated.');
+              } catch (err) { toast(err.message, 'error'); }
+            };
+          };
+        });
+        if (isAdmin) {
+          $('#usr-table').querySelectorAll('[data-urole]').forEach((b) => {
+            b.onclick = () => {
+              openModal(`Change Role — ${b.dataset.urole}`, `
+                <form id="role-form">
+                  <div class="form-group"><label>Role</label><select name="role">${data.valid_roles.map((r) => `<option>${r}</option>`).join('')}</select></div>
+                  <button class="btn btn-primary" type="submit">Save Role</button>
+                </form>`);
+              $('#role-form').onsubmit = async (e) => {
+                e.preventDefault();
+                try {
+                  await api(`/api/users/${encodeURIComponent(b.dataset.urole)}/role`, { method: 'PATCH', body: JSON.stringify({ role: new FormData(e.target).get('role') }) });
+                  closeModal(); toast('Role updated.'); renderUsers();
+                } catch (err) { toast(err.message, 'error'); }
+              };
+            };
+          });
+          $('#usr-table').querySelectorAll('[data-uact]').forEach((b) => {
+            b.onclick = async () => {
+              try {
+                await api(`/api/users/${encodeURIComponent(b.dataset.uact)}/active`, { method: 'PATCH', body: JSON.stringify({ is_active: b.dataset.val === '1' }) });
+                toast('Status updated.'); renderUsers();
+              } catch (err) { toast(err.message, 'error'); }
+            };
+          });
+        }
       };
-    };
-    $('#view-content').querySelectorAll('[data-urole]').forEach((b) => {
-      b.onclick = () => {
-        openModal(`Change Role — ${b.dataset.urole}`, `
-          <form id="role-form">
-            <div class="form-group"><label>Role</label><select name="role">${data.valid_roles.map((r) => `<option>${r}</option>`).join('')}</select></div>
-            <button class="btn btn-primary" type="submit">Save Role</button>
+      paintUsers();
+      $('#usr-search').oninput = paintUsers;
+      $('#usr-role-filter').onchange = paintUsers;
+      $('#usr-status-filter').onchange = paintUsers;
+    }
+
+    if (isAdmin && $('#usr-add-btn')) {
+      $('#usr-add-btn').onclick = () => {
+        openModal('Create Operator Account', `
+          <form id="usr-form">
+            <div class="form-row">
+              <div class="form-group"><label>Username</label><input name="username" required /></div>
+              <div class="form-group"><label>Full Name</label><input name="full_name" required /></div>
+            </div>
+            <div class="form-row">
+              <div class="form-group"><label>Role</label><select name="role">${data.valid_roles.map((r) => `<option>${r}</option>`).join('')}</select></div>
+              <div class="form-group"><label>Password (min 4 chars)</label><input name="password" type="password" minlength="4" required /></div>
+            </div>
+            <button class="btn btn-primary" type="submit">Create User</button>
           </form>`);
-        $('#role-form').onsubmit = async (e) => {
+        $('#usr-form').onsubmit = async (e) => {
           e.preventDefault();
           try {
-            await api(`/api/users/${encodeURIComponent(b.dataset.urole)}/role`, { method: 'PATCH', body: JSON.stringify({ role: new FormData(e.target).get('role') }) });
-            closeModal(); toast('Role updated.'); renderUsers();
+            await api('/api/users', { method: 'POST', body: JSON.stringify(Object.fromEntries(new FormData(e.target).entries())) });
+            closeModal(); toast('User created.'); renderUsers();
           } catch (err) { toast(err.message, 'error'); }
         };
       };
-    });
-    $('#view-content').querySelectorAll('[data-upw]').forEach((b) => {
-      b.onclick = () => {
-        openModal(`Reset Password — ${b.dataset.upw}`, `
-          <form id="pw-form">
-            <div class="form-group"><label>New Password (min 4 chars)</label><input name="new_password" type="password" minlength="4" required /></div>
-            <button class="btn btn-primary" type="submit">Update Password</button>
-          </form>`);
-        $('#pw-form').onsubmit = async (e) => {
-          e.preventDefault();
-          try {
-            await api(`/api/users/${encodeURIComponent(b.dataset.upw)}/password`, { method: 'PATCH', body: JSON.stringify({ new_password: new FormData(e.target).get('new_password') }) });
-            closeModal(); toast('Password updated.');
-          } catch (err) { toast(err.message, 'error'); }
-        };
-      };
-    });
-    $('#view-content').querySelectorAll('[data-uact]').forEach((b) => {
-      b.onclick = async () => {
-        try {
-          await api(`/api/users/${encodeURIComponent(b.dataset.uact)}/active`, { method: 'PATCH', body: JSON.stringify({ is_active: b.dataset.val === '1' }) });
-          toast('Status updated.'); renderUsers();
-        } catch (err) { toast(err.message, 'error'); }
-      };
-    });
+    }
   }
 
   // --- Bootstrap Session ---

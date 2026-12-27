@@ -70,11 +70,16 @@ def test_rbac_role_scoping_and_deactivated_token_invalidation(mock_db):
     assert r.status_code == 201
     sales_hdr, _ = _auth_headers(client, 'sales1', 'password1')
 
-    # SALES can view catalog and create customers, but is blocked from analytics, purchasing, and user admin
+    # SALES can view catalog, see ONLY self in /api/users, and is blocked from analytics, purchasing, and user creation
     assert client.get('/api/catalog/products', headers=sales_hdr).status_code == 200
     assert client.get('/api/analytics/executive', headers=sales_hdr).status_code == 403
     assert client.get('/api/purchasing/pos', headers=sales_hdr).status_code == 403
-    assert client.get('/api/users', headers=sales_hdr).status_code == 403
+    sales_users_resp = client.get('/api/users', headers=sales_hdr)
+    assert sales_users_resp.status_code == 200
+    assert [u['username'] for u in sales_users_resp.json()['users']] == ['sales1']
+    assert client.post('/api/users', headers=sales_hdr, json={
+        'username': 'x', 'full_name': 'X', 'role': 'SALES', 'password': 'password1'
+    }).status_code == 403
     assert client.post('/api/catalog/brands', headers=sales_hdr, json={'brand_name': 'No'}).status_code == 403
 
     # Deactivating sales1 immediately invalidates their existing bearer token
@@ -219,3 +224,98 @@ def test_end_to_end_api_workflows_and_blind_audit_masking(mock_db):
     assert client.delete(f'/api/warehouse/locations/{barcode}', headers=hdr).status_code == 200
     assert client.patch('/api/users/admin/password', headers=hdr, json={'new_password': 'newPassword99'}).status_code == 200
     assert auth.authenticate_user('admin', 'newPassword99') is not None
+
+
+def test_manager_rbac_department_kpis_passwords_uom_and_capacity(mock_db):
+    """Verify manager hierarchy, department KPI isolation, password scoping, UOM rules, and >100% capacity warning."""
+    import analytics
+    import quotes
+    import warehouse
+    from seeding import seed_demo_activity
+
+    auth.ensure_default_admin()
+    client = TestClient(app)
+    admin_hdr, _ = _auth_headers(client, 'admin', auth.DEFAULT_ADMIN_PASSWORD)
+
+    # Create department managers & staff
+    for uname, fname, role in [
+        ('smgr', 'Sales Mgr', 'SALES_MANAGER'),
+        ('srep', 'Sales Rep', 'SALES'),
+        ('imgr', 'Inv Mgr', 'INVENTORY_MANAGER'),
+        ('istaff', 'Inv Staff', 'INVENTORY_CONTROL'),
+        ('fmgr', 'Fin Mgr', 'FINANCE_MANAGER'),
+        ('wmgr', 'WH Mgr', 'FULFILLMENT_MANAGER'),
+    ]:
+        r = client.post('/api/users', headers=admin_hdr, json={
+            'username': uname, 'full_name': fname, 'role': role, 'password': 'password1',
+        })
+        assert r.status_code == 201
+
+    smgr_hdr, _ = _auth_headers(client, 'smgr', 'password1')
+    imgr_hdr, _ = _auth_headers(client, 'imgr', 'password1')
+    istaff_hdr, _ = _auth_headers(client, 'istaff', 'password1')
+    fmgr_hdr, _ = _auth_headers(client, 'fmgr', 'password1')
+    wmgr_hdr, _ = _auth_headers(client, 'wmgr', 'password1')
+    srep_hdr, _ = _auth_headers(client, 'srep', 'password1')
+
+    # Department KPI isolation
+    assert client.get('/api/orders/kpis?period=yoy', headers=smgr_hdr).status_code == 200
+    assert client.get('/api/auditing/summary?period=monthly', headers=smgr_hdr).status_code == 403
+    assert client.get('/api/customers/kpis?period=quarterly', headers=smgr_hdr).status_code == 403
+    assert client.get('/api/auditing/summary?period=weekly', headers=imgr_hdr).status_code == 200
+    assert client.get('/api/warehouse/capacity', headers=imgr_hdr).status_code == 200
+    assert client.get('/api/warehouse/capacity', headers=wmgr_hdr).status_code == 200
+    assert client.get('/api/customers/kpis?period=daily', headers=imgr_hdr).status_code == 403
+    assert client.get('/api/customers/kpis?period=fiscal_year', headers=fmgr_hdr).status_code == 200
+    assert client.get('/api/analytics/executive?period=yoy', headers=fmgr_hdr).status_code == 200
+    assert client.get('/api/auditing/summary', headers=istaff_hdr).status_code == 403
+
+    # Pricing restricted to managers + ADMIN
+    assert client.patch('/api/catalog/products/100001/pricing', headers=istaff_hdr, json={'unit_price': 999.0}).status_code == 403
+    assert client.patch('/api/catalog/products/100001/pricing', headers=smgr_hdr, json={'unit_price': 260.0}).status_code == 200
+
+    # Team visibility & password reset boundaries
+    smgr_visible = {u['username'] for u in client.get('/api/users?role=ALL&status_filter=active', headers=smgr_hdr).json()['users']}
+    assert smgr_visible == {'smgr', 'srep'}
+    assert client.patch('/api/users/srep/password', headers=smgr_hdr, json={'new_password': 'resetPass1'}).status_code == 200
+    assert client.patch('/api/users/istaff/password', headers=smgr_hdr, json={'new_password': 'hackPass1'}).status_code == 403
+
+    # Self-service password change requires valid current password
+    assert client.post('/api/auth/change-password', headers=srep_hdr, json={
+        'current_password': 'wrong', 'new_password': 'selfPass1',
+    }).status_code == 400
+    srep_hdr2, _ = _auth_headers(client, 'srep', 'resetPass1')
+    assert client.post('/api/auth/change-password', headers=srep_hdr2, json={
+        'current_password': 'resetPass1', 'new_password': 'selfPass1',
+    }).status_code == 200
+    assert auth.authenticate_user('srep', 'selfPass1') is not None
+
+    # All period resolvers
+    for per in ('all', 'daily', 'weekly', 'monthly', 'quarterly', 'fiscal_year', 'yoy'):
+        win = analytics.resolve_period_window(per, as_of_date='2026-12-27')
+        assert len(win) == 4
+
+    # Dynamic UOM rules (Carton-only Ceiling Tiles flags Piece disallowed)
+    tile_opts = quotes.get_product_uom_options({
+        'unit': 'Carton', 'category_name': 'Ceiling Tiles', 'units_per_pallet': 24, 'allowed_units': 'Carton',
+    })
+    assert next(o for o in tile_opts if o['unit'] == 'Carton')['allowed'] is True
+    assert next(o for o in tile_opts if o['unit'] == 'Piece')['allowed'] is False
+
+    # Mode 3 compatible accessories endpoint
+    assert client.get('/api/quotes/products/100001/accessories', headers=smgr_hdr).status_code == 200
+
+    # Warehouse capacity >100% overflow detection & bin search
+    warehouse.create_location('MAIN', 'FL1', 'DRY', 'A', '1', 'L1', 'Pick', 2)
+    warehouse.assign_product_to_location(100001, 'MAIN-FL1-DRY-A-1-L1', is_primary_pick=True)
+    cap = client.get('/api/warehouse/capacity', headers=wmgr_hdr).json()
+    assert cap['total_bins'] == 1
+    assert cap['over_bin_capacity'] is True
+    assert cap['projected_bin_occupancy_pct'] > 100
+    assert len(client.get('/api/warehouse/locations?search=100001', headers=wmgr_hdr).json()) == 1
+
+    # Demo activity seeder runs cleanly & idempotently against mock_db
+    seed_res1 = seed_demo_activity.seed_demo_data(as_of_date='2026-12-27')
+    assert seed_res1['already_seeded'] is False
+    seed_res2 = seed_demo_activity.seed_demo_data(as_of_date='2026-12-27')
+    assert seed_res2['already_seeded'] is True
