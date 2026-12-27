@@ -29,6 +29,11 @@ class ChangePasswordRequest(BaseModel):
     new_password: str
 
 
+class ChangeOwnPasswordRequest(BaseModel):
+    current_password: str
+    new_password: str
+
+
 # --- Catalog & Kit Rules ---
 class CreateBrandRequest(BaseModel):
     brand_name: str
@@ -55,6 +60,7 @@ class CreateProductRequest(BaseModel):
     qty_incoming: int = 0
     units_per_pallet: int = 0
     restock_date: Optional[str] = None
+    allowed_units: Optional[str] = None
 
 
 class UpdateProductRequest(BaseModel):
@@ -62,6 +68,7 @@ class UpdateProductRequest(BaseModel):
     sub_type: Optional[str] = None
     unit: Optional[str] = None
     units_per_pallet: Optional[int] = None
+    allowed_units: Optional[str] = None
 
 
 class UpdatePricingRequest(BaseModel):

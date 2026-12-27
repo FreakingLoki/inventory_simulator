@@ -44,6 +44,7 @@ CREATE TABLE products (
     product_name TEXT,
     sub_type TEXT,                   -- Flexible modifier (color, R-Value, board spec, or 'Universal')
     unit TEXT,                       -- Sellable unit of measure (Square, Bundle, Sheet, Bag, PC)
+    allowed_units TEXT,              -- Optional comma-separated list of permitted selling UOMs
     unit_price REAL,
     base_cost REAL DEFAULT 0.0,      -- Wholesale material cost before freight
     avg_freight_cost REAL DEFAULT 0.0, -- Moving-average inbound freight cost per unit

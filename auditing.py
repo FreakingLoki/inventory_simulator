@@ -1053,8 +1053,14 @@ def auditing_menu():
 # PURE JSON-SERIALIZABLE SERVICE LAYER (ZERO CLI I/O)
 # =============================================================================
 
-def get_audit_summary_data():
-    """Return JSON-serializable cycle count accuracy, shrinkage, and ledger metrics."""
+def get_audit_summary_data(start_date=None, end_date=None, period=None, as_of_date=None):
+    """Return period-scoped JSON-serializable cycle count accuracy, shrinkage, and ledger metrics."""
+    import analytics
+
+    prior_start = prior_end = None
+    if period and str(period).strip().lower() != 'all':
+        start_date, end_date, prior_start, prior_end = analytics.resolve_period_window(period, as_of_date=as_of_date)
+
     connection = None
     try:
         connection = database.get_connection(row_factory=True)
@@ -1069,7 +1075,16 @@ def get_audit_summary_data():
         """)
         book_stats = dict(cursor.fetchone())
 
-        cursor.execute("""
+        item_clauses = ["counted_qty IS NOT NULL"]
+        item_params = []
+        if start_date:
+            item_clauses.append("substr(counted_at, 1, 10) >= ?")
+            item_params.append(start_date)
+        if end_date:
+            item_clauses.append("substr(counted_at, 1, 10) <= ?")
+            item_params.append(end_date)
+
+        cursor.execute(f"""
             SELECT
                 COUNT(*) AS total_counted,
                 COALESCE(SUM(CASE WHEN variance = 0 THEN 1 ELSE 0 END), 0) AS exact_matches,
@@ -1078,30 +1093,44 @@ def get_audit_summary_data():
                 COALESCE(SUM(CASE WHEN variance < 0 THEN ABS(variance) ELSE 0 END), 0) AS shrink_units,
                 COALESCE(SUM(CASE WHEN variance < 0 THEN ABS(variance) * COALESCE(unit_landed_cost, 0.0) ELSE 0.0 END), 0.0) AS shrink_dollars
             FROM cycle_count_items
-            WHERE counted_qty IS NOT NULL
-        """)
+            WHERE {' AND '.join(item_clauses)}
+        """, tuple(item_params))
         item_stats = dict(cursor.fetchone())
 
-        cursor.execute("""
+        txn_clauses = []
+        txn_params = []
+        if start_date:
+            txn_clauses.append("substr(created_at, 1, 10) >= ?")
+            txn_params.append(start_date)
+        if end_date:
+            txn_clauses.append("substr(created_at, 1, 10) <= ?")
+            txn_params.append(end_date)
+        txn_where = f"WHERE {' AND '.join(txn_clauses)}" if txn_clauses else ""
+
+        cursor.execute(f"""
             SELECT transaction_type, COUNT(*) AS txn_count, COALESCE(SUM(quantity_delta), 0) AS net_units
             FROM inventory_transactions
+            {txn_where}
             GROUP BY transaction_type
             ORDER BY transaction_type ASC
-        """)
+        """, tuple(txn_params))
         ledger_stats = [dict(r) for r in cursor.fetchall()]
 
         total_counted = int(item_stats['total_counted'] or 0)
         exact_matches = int(item_stats['exact_matches'] or 0)
+        accuracy = round((exact_matches / total_counted) * 100.0, 1) if total_counted > 0 else 0.0
         surplus_dollars = round(float(item_stats['surplus_dollars'] or 0.0), 2)
         shrink_dollars = round(float(item_stats['shrink_dollars'] or 0.0), 2)
 
-        return {
+        result = {
+            'period': (period or 'all').strip().lower(),
+            'date_range': {'start_date': start_date, 'end_date': end_date},
             'open_books': int(book_stats['open_books'] or 0),
             'completed_books': int(book_stats['completed_books'] or 0),
             'cancelled_books': int(book_stats['cancelled_books'] or 0),
             'total_counted': total_counted,
             'exact_matches': exact_matches,
-            'accuracy_pct': round((exact_matches / total_counted) * 100.0, 1) if total_counted > 0 else 0.0,
+            'accuracy_pct': accuracy,
             'surplus_units': int(item_stats['surplus_units'] or 0),
             'surplus_dollars': surplus_dollars,
             'shrinkage_units': int(item_stats['shrink_units'] or 0),
@@ -1109,8 +1138,32 @@ def get_audit_summary_data():
             'net_variance_dollars': round(surplus_dollars - shrink_dollars, 2),
             'ledger_breakdown': ledger_stats,
         }
+        if prior_start and prior_end:
+            cursor.execute("""
+                SELECT
+                    COUNT(*) AS p_counted,
+                    COALESCE(SUM(CASE WHEN variance = 0 THEN 1 ELSE 0 END), 0) AS p_exact,
+                    COALESCE(SUM(COALESCE(variance, 0) * COALESCE(unit_landed_cost, 0.0)), 0.0) AS p_net
+                FROM cycle_count_items
+                WHERE counted_qty IS NOT NULL
+                  AND substr(counted_at, 1, 10) >= ? AND substr(counted_at, 1, 10) <= ?
+            """, (prior_start, prior_end))
+            pr = cursor.fetchone()
+            p_counted = int(pr['p_counted'] or 0)
+            p_acc = round((int(pr['p_exact'] or 0) / p_counted) * 100.0, 1) if p_counted > 0 else 0.0
+            result['yoy_comparison'] = {
+                'prior_start_date': prior_start,
+                'prior_end_date': prior_end,
+                'prior_total_counted': p_counted,
+                'prior_accuracy_pct': p_acc,
+                'accuracy_delta_pts': round(accuracy - p_acc, 1),
+                'prior_net_variance_dollars': round(float(pr['p_net'] or 0.0), 2),
+            }
+        return result
     except sqlite3.Error:
         return {
+            'period': (period or 'all').strip().lower(),
+            'date_range': {'start_date': start_date, 'end_date': end_date},
             'open_books': 0, 'completed_books': 0, 'cancelled_books': 0,
             'total_counted': 0, 'exact_matches': 0, 'accuracy_pct': 0.0,
             'surplus_units': 0, 'surplus_dollars': 0.0,

@@ -570,9 +570,10 @@ def facility_management_menu():
 # PURE JSON-SERIALIZABLE SERVICE LAYER (ZERO CLI I/O)
 # =============================================================================
 
-def get_locations(filter_mode='all', aisle=None, room=None):
-    """Return physical warehouse bins filtered by occupancy, type, aisle, or zone."""
+def get_locations(filter_mode='all', aisle=None, room=None, search=None):
+    """Return physical warehouse bins filtered by occupancy, type, aisle, zone, or search term."""
     mode = (filter_mode or 'all').strip().lower()
+    search_term = f"%{str(search).strip().lower()}%" if search and str(search).strip() else None
     connection = None
     try:
         connection = database.get_connection(row_factory=True)
@@ -587,6 +588,12 @@ def get_locations(filter_mode='all', aisle=None, room=None):
             if room and room.strip():
                 clauses.append("UPPER(wl.room) = ?")
                 params.append(room.strip().upper())
+            if search_term:
+                clauses.append(
+                    "(LOWER(wl.barcode) LIKE ? OR CAST(pl.product_id AS TEXT) LIKE ? "
+                    "OR LOWER(p.product_name) LIKE ? OR LOWER(p.sub_type) LIKE ?)"
+                )
+                params.extend([search_term, search_term, search_term, search_term])
             where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             cursor.execute(f"""
                 SELECT wl.location_id, wl.barcode, wl.building, wl.floor, wl.room,
@@ -615,13 +622,25 @@ def get_locations(filter_mode='all', aisle=None, room=None):
         if room and room.strip():
             clauses.append("UPPER(wl.room) = ?")
             params.append(room.strip().upper())
+        if search_term:
+            clauses.append(
+                "(LOWER(wl.barcode) LIKE ? OR EXISTS ("
+                "  SELECT 1 FROM product_locations pl2 "
+                "  JOIN products p2 ON pl2.product_id = p2.product_id "
+                "  WHERE pl2.location_id = wl.location_id "
+                "    AND (CAST(p2.product_id AS TEXT) LIKE ? OR LOWER(p2.product_name) LIKE ? OR LOWER(p2.sub_type) LIKE ?)"
+                "))"
+            )
+            params.extend([search_term, search_term, search_term, search_term])
 
         cursor.execute(f"""
             SELECT wl.location_id, wl.barcode, wl.building, wl.floor, wl.room,
                    wl.aisle, wl.rack, wl.level, wl.location_type, wl.pallet_capacity,
-                   COUNT(pl.product_id) AS assigned_count
+                   COUNT(pl.product_id) AS assigned_count,
+                   GROUP_CONCAT(p.product_name || ' (#' || p.product_id || ')', ', ') AS assigned_summary
             FROM warehouse_locations wl
             LEFT JOIN product_locations pl ON wl.location_id = pl.location_id
+            LEFT JOIN products p ON pl.product_id = p.product_id
             WHERE {' AND '.join(clauses)}
             GROUP BY wl.location_id
             ORDER BY wl.building, wl.floor, wl.room, wl.aisle, CAST(wl.rack AS INTEGER), wl.level
@@ -629,6 +648,118 @@ def get_locations(filter_mode='all', aisle=None, room=None):
         return [dict(r) for r in cursor.fetchall()]
     except sqlite3.Error:
         return []
+    finally:
+        if connection:
+            connection.close()
+
+
+def get_warehouse_capacity_summary():
+    """
+    Compute current warehouse bin/pallet utilization AND projected occupancy after incoming POs.
+
+    Allows capacity to exceed 100% (`over_bin_capacity` / `over_pallet_capacity`)
+    so warehouse and fulfillment managers spot overflow risk before trucks arrive.
+    """
+    import math
+
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+
+        cursor.execute("""
+            SELECT
+                COUNT(*) AS total_bins,
+                COALESCE(SUM(pallet_capacity), 0) AS total_pallet_capacity,
+                COALESCE(SUM(CASE WHEN location_id IN (SELECT location_id FROM product_locations) THEN 1 ELSE 0 END), 0) AS occupied_bins,
+                COALESCE(SUM(CASE WHEN location_type = 'Pick' AND location_id NOT IN (SELECT location_id FROM product_locations) THEN 1 ELSE 0 END), 0) AS empty_pick_bins,
+                COALESCE(SUM(CASE WHEN location_type = 'Storage' AND location_id NOT IN (SELECT location_id FROM product_locations) THEN 1 ELSE 0 END), 0) AS empty_storage_bins
+            FROM warehouse_locations
+        """)
+        b = cursor.fetchone()
+        total_bins = int(b['total_bins'] or 0)
+        occupied_bins = int(b['occupied_bins'] or 0)
+        empty_pick = int(b['empty_pick_bins'] or 0)
+        empty_storage = int(b['empty_storage_bins'] or 0)
+        empty_bins = max(0, total_bins - occupied_bins)
+        total_pallet_cap = int(b['total_pallet_capacity'] or 0)
+
+        avg_pallets_per_bin = (total_pallet_cap / total_bins) if total_bins > 0 else 2.0
+
+        # Estimate current pallets used from physical on-hand stock / units_per_pallet
+        cursor.execute("""
+            SELECT p.units_per_pallet, i.quantity_on_hand, i.quantity_incoming
+            FROM products p
+            JOIN inventory_status i ON p.product_id = i.product_id
+        """)
+        current_pallets = 0.0
+        incoming_units = 0
+        incoming_pallets = 0.0
+        for row in cursor.fetchall():
+            upp = int(row['units_per_pallet'] or 0)
+            on_hand = int(row['quantity_on_hand'] or 0)
+            inc = int(row['quantity_incoming'] or 0)
+            incoming_units += max(0, inc)
+            if upp > 0:
+                if on_hand > 0:
+                    current_pallets += on_hand / upp
+                if inc > 0:
+                    incoming_pallets += inc / upp
+            else:
+                if on_hand > 0:
+                    current_pallets += on_hand / 20.0
+                if inc > 0:
+                    incoming_pallets += inc / 20.0
+
+        cursor.execute("SELECT COUNT(*) FROM purchase_orders WHERE status IN ('OPEN', 'PARTIAL')")
+        active_po_count = int(cursor.fetchone()[0])
+
+        cur_pallets_round = round(current_pallets, 1)
+        inc_pallets_round = round(incoming_pallets, 1)
+        proj_pallets = round(current_pallets + incoming_pallets, 1)
+
+        additional_bins_needed = int(math.ceil(incoming_pallets / avg_pallets_per_bin)) if incoming_pallets > 0 else 0
+        proj_occupied_bins = occupied_bins + additional_bins_needed
+
+        bin_occ_pct = round((occupied_bins / total_bins) * 100.0, 1) if total_bins > 0 else 0.0
+        proj_bin_pct = round((proj_occupied_bins / total_bins) * 100.0, 1) if total_bins > 0 else 0.0
+        cur_pallet_pct = round((current_pallets / total_pallet_cap) * 100.0, 1) if total_pallet_cap > 0 else 0.0
+        proj_pallet_pct = round((proj_pallets / total_pallet_cap) * 100.0, 1) if total_pallet_cap > 0 else 0.0
+
+        return {
+            'total_bins': total_bins,
+            'occupied_bins': occupied_bins,
+            'empty_bins': empty_bins,
+            'empty_pick_bins': empty_pick,
+            'empty_storage_bins': empty_storage,
+            'bin_occupancy_pct': bin_occ_pct,
+            'total_pallet_capacity': total_pallet_cap,
+            'current_pallets_used': cur_pallets_round,
+            'current_pallet_pct': cur_pallet_pct,
+            'incoming_units': incoming_units,
+            'incoming_pallets': inc_pallets_round,
+            'additional_bins_needed': additional_bins_needed,
+            'projected_occupied_bins': proj_occupied_bins,
+            'projected_bin_occupancy_pct': proj_bin_pct,
+            'over_bin_capacity': proj_occupied_bins > total_bins and total_bins > 0,
+            'overflow_bins': max(0, proj_occupied_bins - total_bins),
+            'projected_pallets': proj_pallets,
+            'projected_pallet_pct': proj_pallet_pct,
+            'over_pallet_capacity': proj_pallets > total_pallet_cap and total_pallet_cap > 0,
+            'overflow_pallets': round(max(0.0, proj_pallets - total_pallet_cap), 1),
+            'active_po_count': active_po_count,
+        }
+    except sqlite3.Error:
+        return {
+            'total_bins': 0, 'occupied_bins': 0, 'empty_bins': 0,
+            'empty_pick_bins': 0, 'empty_storage_bins': 0, 'bin_occupancy_pct': 0.0,
+            'total_pallet_capacity': 0, 'current_pallets_used': 0.0, 'current_pallet_pct': 0.0,
+            'incoming_units': 0, 'incoming_pallets': 0.0, 'additional_bins_needed': 0,
+            'projected_occupied_bins': 0, 'projected_bin_occupancy_pct': 0.0,
+            'over_bin_capacity': False, 'overflow_bins': 0,
+            'projected_pallets': 0.0, 'projected_pallet_pct': 0.0,
+            'over_pallet_capacity': False, 'overflow_pallets': 0.0, 'active_po_count': 0,
+        }
     finally:
         if connection:
             connection.close()

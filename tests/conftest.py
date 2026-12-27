@@ -68,6 +68,7 @@ def mock_db():
             product_name TEXT, 
             sub_type TEXT, 
             unit TEXT, 
+            allowed_units TEXT,
             unit_price REAL,
             base_cost REAL DEFAULT 0.0,
             avg_freight_cost REAL DEFAULT 0.0,

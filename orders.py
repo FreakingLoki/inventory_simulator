@@ -773,3 +773,87 @@ def place_order(items, account_number=None, allow_push_date=False, created_by=No
         'warnings': cart['warnings'], 'message': f"Invoice #{invoice_nbr} created for {order_date}.",
     }
 
+
+def get_sales_kpis(period='all', as_of_date=None):
+    """Return period-scoped order counts, revenue, AOV, and YoY comparison for Sales managers."""
+    import analytics
+
+    start_date, end_date, prior_start, prior_end = analytics.resolve_period_window(period, as_of_date=as_of_date)
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+
+        clauses = []
+        params = []
+        if start_date:
+            clauses.append("o.order_date >= ?")
+            params.append(start_date)
+        if end_date:
+            clauses.append("o.order_date <= ?")
+            params.append(end_date)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        cursor.execute(f"""
+            SELECT
+                COALESCE(SUM(CASE WHEN o.order_status != 'CANCELLED' THEN 1 ELSE 0 END), 0) AS active_orders,
+                COALESCE(SUM(CASE WHEN o.order_status = 'SHIPPED' THEN 1 ELSE 0 END), 0) AS shipped_orders,
+                COALESCE(SUM(CASE WHEN o.order_status = 'ALLOCATED' THEN 1 ELSE 0 END), 0) AS allocated_orders,
+                COALESCE(SUM(CASE WHEN o.order_status = 'CANCELLED' THEN 1 ELSE 0 END), 0) AS cancelled_orders
+            FROM orders o
+            {where_sql}
+        """, tuple(params))
+        hdr = cursor.fetchone()
+
+        rev_clauses = ["o.order_status != 'CANCELLED'"] + clauses
+        cursor.execute(f"""
+            SELECT COALESCE(SUM(oi.quantity * oi.price_at_sale), 0.0) AS rev
+            FROM orders o
+            JOIN order_items oi ON o.invoice_number = oi.invoice_number
+            WHERE {' AND '.join(rev_clauses)}
+        """, tuple(params))
+        rev = round(float(cursor.fetchone()['rev'] or 0.0), 2)
+        total_orders = int(hdr['active_orders'] or 0)
+
+        result = {
+            'period': (period or 'all').strip().lower(),
+            'date_range': {'start_date': start_date, 'end_date': end_date},
+            'total_orders': total_orders,
+            'shipped_orders': int(hdr['shipped_orders'] or 0),
+            'allocated_orders': int(hdr['allocated_orders'] or 0),
+            'cancelled_orders': int(hdr['cancelled_orders'] or 0),
+            'total_revenue': rev,
+            'average_order_value': round(rev / total_orders, 2) if total_orders > 0 else 0.0,
+        }
+        if prior_start and prior_end:
+            cursor.execute("""
+                SELECT COUNT(DISTINCT o.invoice_number) AS p_orders,
+                       COALESCE(SUM(oi.quantity * oi.price_at_sale), 0.0) AS p_rev
+                FROM orders o
+                JOIN order_items oi ON o.invoice_number = oi.invoice_number
+                WHERE o.order_status != 'CANCELLED' AND o.order_date >= ? AND o.order_date <= ?
+            """, (prior_start, prior_end))
+            pr = cursor.fetchone()
+            p_rev = round(float(pr['p_rev'] or 0.0), 2)
+            p_ord = int(pr['p_orders'] or 0)
+            result['yoy_comparison'] = {
+                'prior_start_date': prior_start,
+                'prior_end_date': prior_end,
+                'prior_revenue': p_rev,
+                'prior_orders': p_ord,
+                'revenue_delta_pct': analytics._pct_change(rev, p_rev),
+                'orders_delta_pct': analytics._pct_change(total_orders, p_ord),
+            }
+        return result
+    except sqlite3.Error:
+        return {
+            'period': (period or 'all').strip().lower(),
+            'date_range': {'start_date': start_date, 'end_date': end_date},
+            'total_orders': 0, 'shipped_orders': 0, 'allocated_orders': 0,
+            'cancelled_orders': 0, 'total_revenue': 0.0, 'average_order_value': 0.0,
+        }
+    finally:
+        if connection:
+            connection.close()
+
+

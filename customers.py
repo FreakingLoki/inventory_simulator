@@ -571,3 +571,85 @@ def set_customer_credit_limit(account_number, new_limit):
         if connection:
             connection.close()
 
+
+def get_ar_kpis(period='all', as_of_date=None):
+    """Return period-scoped collected payments, unpaid balances, and YoY comparison."""
+    import analytics
+
+    start_date, end_date, prior_start, prior_end = analytics.resolve_period_window(period, as_of_date=as_of_date)
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+
+        pay_clauses = []
+        pay_params = []
+        if start_date:
+            pay_clauses.append("payment_date >= ?")
+            pay_params.append(start_date)
+        if end_date:
+            pay_clauses.append("payment_date <= ?")
+            pay_params.append(end_date)
+        pay_where = f"WHERE {' AND '.join(pay_clauses)}" if pay_clauses else ""
+
+        cursor.execute(f"""
+            SELECT COUNT(*) AS pay_count, COALESCE(SUM(payment_amount), 0.0) AS collected
+            FROM payments
+            {pay_where}
+        """, tuple(pay_params))
+        p_row = cursor.fetchone()
+        collected = round(float(p_row['collected'] or 0.0), 2)
+        pay_count = int(p_row['pay_count'] or 0)
+
+        cursor.execute("""
+            SELECT
+                COUNT(*) AS customer_count,
+                COALESCE(SUM(unpaid_balance), 0.0) AS total_unpaid,
+                COALESCE(SUM(credit_limit), 0.0) AS total_limit,
+                COALESCE(SUM(CASE WHEN credit_limit > 0 AND (unpaid_balance / credit_limit) >= 0.8 THEN 1 ELSE 0 END), 0) AS high_risk_count
+            FROM customers
+            WHERE account_number != 0
+        """)
+        c_row = cursor.fetchone()
+        total_unpaid = round(float(c_row['total_unpaid'] or 0.0), 2)
+        total_limit = round(float(c_row['total_limit'] or 0.0), 2)
+
+        result = {
+            'period': (period or 'all').strip().lower(),
+            'date_range': {'start_date': start_date, 'end_date': end_date},
+            'collected_payments': collected,
+            'payment_count': pay_count,
+            'total_unpaid_balance': total_unpaid,
+            'total_credit_limit': total_limit,
+            'credit_utilization_pct': analytics._safe_pct(total_unpaid, total_limit),
+            'customer_count': int(c_row['customer_count'] or 0),
+            'high_risk_count': int(c_row['high_risk_count'] or 0),
+        }
+        if prior_start and prior_end:
+            cursor.execute(
+                "SELECT COALESCE(SUM(payment_amount), 0.0) AS prior_collected, COUNT(*) AS prior_cnt FROM payments WHERE payment_date >= ? AND payment_date <= ?",
+                (prior_start, prior_end),
+            )
+            pr = cursor.fetchone()
+            prior_col = round(float(pr['prior_collected'] or 0.0), 2)
+            result['yoy_comparison'] = {
+                'prior_start_date': prior_start,
+                'prior_end_date': prior_end,
+                'prior_collected_payments': prior_col,
+                'prior_payment_count': int(pr['prior_cnt'] or 0),
+                'collected_delta_pct': analytics._pct_change(collected, prior_col),
+            }
+        return result
+    except sqlite3.Error:
+        return {
+            'period': (period or 'all').strip().lower(),
+            'date_range': {'start_date': start_date, 'end_date': end_date},
+            'collected_payments': 0.0, 'payment_count': 0,
+            'total_unpaid_balance': 0.0, 'total_credit_limit': 0.0,
+            'credit_utilization_pct': 0.0, 'customer_count': 0, 'high_risk_count': 0,
+        }
+    finally:
+        if connection:
+            connection.close()
+
+

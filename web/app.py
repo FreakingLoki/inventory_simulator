@@ -100,6 +100,17 @@ def get_me(user: dict = Depends(get_authenticated_user)):
     return {'user': user, 'permissions': role_perms}
 
 
+@app.post('/api/auth/change-password')
+def api_change_own_password(
+    payload: schemas.ChangeOwnPasswordRequest,
+    user: dict = Depends(get_authenticated_user),
+):
+    """Allow any logged-in user to change their own password after verifying current password."""
+    return _raise_if_failed(auth.change_own_password(
+        user['username'], payload.current_password, payload.new_password
+    ))
+
+
 # =============================================================================
 # ANALYTICS & KPI DASHBOARD
 # =============================================================================
@@ -108,10 +119,11 @@ def get_me(user: dict = Depends(get_authenticated_user)):
 def api_executive_kpis(
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
-    user: dict = Depends(require_permissions('ANALYTICS')),
+    period: Optional[str] = None,
+    user: dict = Depends(require_permissions('FINANCE_KPI')),
 ):
     try:
-        return analytics.get_executive_kpis(start_date=start_date, end_date=end_date)
+        return analytics.get_executive_kpis(start_date=start_date, end_date=end_date, period=period)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -122,7 +134,7 @@ def api_margins(
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
     limit: Optional[int] = None,
-    user: dict = Depends(require_permissions('ANALYTICS')),
+    user: dict = Depends(require_permissions('FINANCE_KPI')),
 ):
     try:
         return analytics.get_gross_margin_breakdown(
@@ -136,7 +148,7 @@ def api_margins(
 def api_monthly_trend(
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
-    user: dict = Depends(require_permissions('ANALYTICS')),
+    user: dict = Depends(require_permissions('FINANCE_KPI')),
 ):
     try:
         return analytics.get_monthly_sales_trend(start_date=start_date, end_date=end_date)
@@ -147,7 +159,7 @@ def api_monthly_trend(
 @app.get('/api/analytics/valuation')
 def api_valuation(
     top_n: int = Query(default=10, ge=1, le=100),
-    user: dict = Depends(require_permissions('ANALYTICS')),
+    user: dict = Depends(require_permissions('FINANCE_KPI')),
 ):
     return analytics.get_inventory_valuation_and_movers(top_n=top_n)
 
@@ -155,7 +167,7 @@ def api_valuation(
 @app.get('/api/analytics/ar')
 def api_ar_report(
     as_of_date: Optional[str] = None,
-    user: dict = Depends(require_permissions('ANALYTICS')),
+    user: dict = Depends(require_permissions('FINANCE_KPI')),
 ):
     try:
         return analytics.get_ar_credit_report(as_of_date=as_of_date)
@@ -164,14 +176,14 @@ def api_ar_report(
 
 
 @app.get('/api/analytics/purchasing-audit')
-def api_purchasing_audit(user: dict = Depends(require_permissions('ANALYTICS'))):
+def api_purchasing_audit(user: dict = Depends(require_permissions('FINANCE_KPI'))):
     return analytics.get_purchasing_and_audit_kpis()
 
 
 @app.get('/api/analytics/export/{report_type}')
 def api_export_csv(
     report_type: str,
-    user: dict = Depends(require_permissions('ANALYTICS')),
+    user: dict = Depends(require_permissions('FINANCE_KPI')),
 ):
     loaders = {
         'margin_category': ('margin_by_category.csv', lambda: analytics.get_gross_margin_breakdown('category')),
@@ -253,6 +265,7 @@ def api_create_product(
         qty_incoming=payload.qty_incoming,
         units_per_pallet=payload.units_per_pallet,
         restock_date=payload.restock_date,
+        allowed_units=payload.allowed_units,
         performed_by=user['username'],
     ))
 
@@ -269,6 +282,7 @@ def api_update_product(
         sub_type=payload.sub_type,
         unit=payload.unit,
         units_per_pallet=payload.units_per_pallet,
+        allowed_units=payload.allowed_units,
     ))
 
 
@@ -276,7 +290,7 @@ def api_update_product(
 def api_update_pricing(
     product_id: int,
     payload: schemas.UpdatePricingRequest,
-    user: dict = Depends(require_permissions('INVENTORY_MANAGE')),
+    user: dict = Depends(require_permissions('PRICING_MANAGE')),
 ):
     return _raise_if_failed(catalog.set_product_pricing(
         product_id, unit_price=payload.unit_price, base_cost=payload.base_cost
@@ -403,6 +417,15 @@ def api_contrasting_colors(
     return info
 
 
+@app.get('/api/quotes/products/{product_id}/accessories')
+def api_compatible_accessories(
+    product_id: int,
+    accessory_sub_type: Optional[str] = None,
+    user: dict = Depends(require_permissions('QUOTE_ORDER', 'CATALOG_VIEW')),
+):
+    return quotes.get_compatible_accessories(product_id, accessory_sub_type=accessory_sub_type)
+
+
 @app.post('/api/quotes/package')
 def api_build_quote_package(
     payload: schemas.QuotePackageRequest,
@@ -438,6 +461,17 @@ def api_check_feasibility(
         'grand_total': quotes.calculate_cart_total(cart),
         'warnings': cart['warnings'],
     }
+
+
+@app.get('/api/orders/kpis')
+def api_sales_kpis(
+    period: str = 'all',
+    user: dict = Depends(require_permissions('SALES_KPI')),
+):
+    try:
+        return orders.get_sales_kpis(period=period)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.get('/api/orders')
@@ -523,6 +557,17 @@ def api_cancel_order(
 # =============================================================================
 # CUSTOMERS & AR
 # =============================================================================
+
+@app.get('/api/customers/kpis')
+def api_ar_kpis(
+    period: str = 'all',
+    user: dict = Depends(require_permissions('FINANCE_KPI')),
+):
+    try:
+        return customers.get_ar_kpis(period=period)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
 
 @app.get('/api/customers')
 def api_list_customers(
@@ -677,14 +722,20 @@ def api_set_reorder_point(
 # WAREHOUSE BINS & LOGISTICS
 # =============================================================================
 
+@app.get('/api/warehouse/capacity')
+def api_warehouse_capacity(user: dict = Depends(require_permissions('WAREHOUSE_KPI'))):
+    return warehouse.get_warehouse_capacity_summary()
+
+
 @app.get('/api/warehouse/locations')
 def api_list_locations(
     filter_mode: str = 'all',
     aisle: Optional[str] = None,
     room: Optional[str] = None,
+    search: Optional[str] = None,
     user: dict = Depends(require_permissions('WAREHOUSE_MANAGE', 'CATALOG_VIEW')),
 ):
-    return warehouse.get_locations(filter_mode=filter_mode, aisle=aisle, room=room)
+    return warehouse.get_locations(filter_mode=filter_mode, aisle=aisle, room=room, search=search)
 
 
 @app.get('/api/warehouse/locations/{barcode}')
@@ -790,8 +841,14 @@ def api_receive_sku(
 # =============================================================================
 
 @app.get('/api/auditing/summary')
-def api_audit_summary(user: dict = Depends(require_permissions('AUDITING'))):
-    return auditing.get_audit_summary_data()
+def api_audit_summary(
+    period: str = 'all',
+    user: dict = Depends(require_permissions('AUDITING_KPI')),
+):
+    try:
+        return auditing.get_audit_summary_data(period=period)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.get('/api/auditing/transactions')
@@ -883,8 +940,19 @@ def api_cancel_book(
 # =============================================================================
 
 @app.get('/api/users')
-def api_list_users(user: dict = Depends(require_permissions('USER_MANAGE'))):
-    return {'users': auth.list_users(include_inactive=True), 'valid_roles': list(auth.VALID_ROLES)}
+def api_list_users(
+    search: Optional[str] = None,
+    role: Optional[str] = None,
+    status_filter: Optional[str] = None,
+    user: dict = Depends(get_authenticated_user),
+):
+    return {
+        'users': auth.list_visible_users_for(user, search=search, role_filter=role, status_filter=status_filter),
+        'valid_roles': list(auth.VALID_ROLES),
+        'can_manage_all': auth.has_permission('USER_MANAGE', user),
+        'can_reset_team': auth.has_permission('TEAM_PASSWORD_RESET', user),
+        'managed_roles': sorted(auth.get_managed_roles(user['role'])),
+    }
 
 
 @app.post('/api/users', status_code=201)
@@ -924,10 +992,15 @@ def api_update_user_active(
 def api_change_password(
     username: str,
     payload: schemas.ChangePasswordRequest,
-    user: dict = Depends(require_permissions('USER_MANAGE')),
+    user: dict = Depends(get_authenticated_user),
 ):
+    target = auth.get_user_by_username(username)
+    if not target:
+        raise HTTPException(status_code=404, detail=f"User '{username}' not found.")
+    if not auth.can_reset_password_for(user, target):
+        raise HTTPException(status_code=403, detail=f"Access denied: cannot reset password for '{username}'.")
     if not auth.change_password(username, payload.new_password):
-        raise HTTPException(status_code=400, detail='Password change failed (user not found or password < 4 chars).')
+        raise HTTPException(status_code=400, detail='Password change failed (password must be >= 4 chars).')
     return {'ok': True, 'message': f"Password updated for '{username}'."}
 
 

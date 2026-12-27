@@ -150,6 +150,8 @@ def ensure_schema_updates(connection):
     prod_cols = {row[1] for row in cursor.fetchall()}
     if 'units_per_pallet' not in prod_cols:
         cursor.execute("ALTER TABLE products ADD COLUMN units_per_pallet INTEGER DEFAULT 0;")
+    if 'allowed_units' not in prod_cols:
+        cursor.execute("ALTER TABLE products ADD COLUMN allowed_units TEXT;")
 
     # 4. Ensure Purchasing & Replenishment tables exist on pre-existing local databases
     cursor.execute("""

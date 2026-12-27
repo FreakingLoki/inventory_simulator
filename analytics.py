@@ -17,7 +17,7 @@ Architecture (Web-App Ready):
 import csv
 import os
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 import database
 
 REPORTS_DIR = os.path.join(database.PROJECT_ROOT, 'reports')
@@ -61,17 +61,85 @@ def _safe_pct(numerator, denominator):
     return round((float(numerator) / float(denominator)) * 100.0, 1)
 
 
-def get_executive_kpis(start_date=None, end_date=None):
+def _pct_change(current, prior):
+    """Compute percent change from `prior` to `current`, returning None when `prior <= 0`."""
+    if prior is None or float(prior) <= 0:
+        return None if not current else 100.0
+    return round(((float(current) - float(prior)) / float(prior)) * 100.0, 1)
+
+
+def resolve_period_window(period='all', as_of_date=None):
+    """
+    Resolve a named KPI reporting period into inclusive ISO date bounds.
+
+    Supported periods: `'all'`, `'daily'`, `'weekly'`, `'monthly'`,
+    `'quarterly'`, `'fiscal_year'`, and `'yoy'` (current YTD vs. prior-year YTD).
+
+    Returns:
+        tuple[str | None, str | None, str | None, str | None]:
+            `(start_date, end_date, prior_start_date, prior_end_date)`.
+    """
+    key = (period or 'all').strip().lower()
+    if key in ('', 'all'):
+        return None, None, None, None
+
+    if as_of_date:
+        ref_str = _validate_iso_date(as_of_date, 'as_of_date')
+        ref = datetime.strptime(ref_str, '%Y-%m-%d')
+    else:
+        ref = datetime.now()
+    end_str = ref.strftime('%Y-%m-%d')
+
+    if key == 'daily':
+        return end_str, end_str, None, None
+    if key == 'weekly':
+        start = ref - timedelta(days=6)
+        return start.strftime('%Y-%m-%d'), end_str, None, None
+    if key == 'monthly':
+        start = ref.replace(day=1)
+        return start.strftime('%Y-%m-%d'), end_str, None, None
+    if key == 'quarterly':
+        q_month = ((ref.month - 1) // 3) * 3 + 1
+        start = ref.replace(month=q_month, day=1)
+        return start.strftime('%Y-%m-%d'), end_str, None, None
+    if key == 'fiscal_year':
+        start = ref.replace(month=1, day=1)
+        return start.strftime('%Y-%m-%d'), end_str, None, None
+    if key == 'yoy':
+        start = ref.replace(month=1, day=1)
+        prior_start = start.replace(year=start.year - 1)
+        try:
+            prior_end = ref.replace(year=ref.year - 1)
+        except ValueError:
+            prior_end = ref.replace(year=ref.year - 1, day=28)
+        return (
+            start.strftime('%Y-%m-%d'),
+            end_str,
+            prior_start.strftime('%Y-%m-%d'),
+            prior_end.strftime('%Y-%m-%d'),
+        )
+    raise ValueError(
+        f"Invalid period '{period}'. Choose all, daily, weekly, monthly, quarterly, fiscal_year, or yoy."
+    )
+
+
+def get_executive_kpis(start_date=None, end_date=None, period=None, as_of_date=None):
     """
     Compute cross-functional executive KPIs covering sales, stock, fulfillment, AR, POs, and audits.
 
     Args:
         start_date (str | None): Optional inclusive start date (`'YYYY-MM-DD'`) for order metrics.
         end_date (str | None): Optional inclusive end date (`'YYYY-MM-DD'`) for order metrics.
+        period (str | None): Optional named window (`'daily'`, `'weekly'`, `'monthly'`, `'quarterly'`, `'fiscal_year'`, `'yoy'`).
+        as_of_date (str | None): Optional anchor date (`'YYYY-MM-DD'`) when using `period`.
 
     Returns:
         dict: Flat JSON-serializable KPI snapshot across all WMS domains.
     """
+    prior_start = prior_end = None
+    if period and str(period).strip().lower() != 'all':
+        start_date, end_date, prior_start, prior_end = resolve_period_window(period, as_of_date=as_of_date)
+
     date_clauses, date_params = _build_date_clause('o.order_date', start_date, end_date)
     order_where = f"WHERE {' AND '.join(date_clauses)}" if date_clauses else ""
 
@@ -192,11 +260,12 @@ def get_executive_kpis(start_date=None, end_date=None):
         """)
         audit_stats = cursor.fetchone()
 
-        return {
+        result = {
             'date_range': {
                 'start_date': _validate_iso_date(start_date, 'start_date'),
                 'end_date': _validate_iso_date(end_date, 'end_date'),
             },
+            'period': (period or 'all').strip().lower(),
             'total_orders': total_orders,
             'shipped_orders': int(ord_stats['shipped_orders'] or 0),
             'open_allocated_orders': int(ord_stats['open_allocated_orders'] or 0),
@@ -228,6 +297,31 @@ def get_executive_kpis(start_date=None, end_date=None):
             'cycle_count_accuracy_pct': _safe_pct(audit_stats['exact_matches'], audit_stats['total_audited']),
             'net_audit_variance_dollars': round(float(audit_stats['net_var_dollars'] or 0.0), 2),
         }
+        if prior_start and prior_end:
+            cursor.execute("""
+                SELECT
+                    COUNT(DISTINCT o.invoice_number) AS prior_orders,
+                    COALESCE(SUM(oi.quantity * oi.price_at_sale), 0.0) AS prior_revenue,
+                    COALESCE(SUM(oi.quantity * (oi.price_at_sale - oi.cost_at_sale)), 0.0) AS prior_profit
+                FROM orders o
+                JOIN order_items oi ON o.invoice_number = oi.invoice_number
+                WHERE o.order_status != 'CANCELLED' AND o.order_date >= ? AND o.order_date <= ?
+            """, (prior_start, prior_end))
+            p_row = cursor.fetchone()
+            p_orders = int(p_row['prior_orders'] or 0)
+            p_rev = round(float(p_row['prior_revenue'] or 0.0), 2)
+            p_prof = round(float(p_row['prior_profit'] or 0.0), 2)
+            result['yoy_comparison'] = {
+                'prior_start_date': prior_start,
+                'prior_end_date': prior_end,
+                'prior_orders': p_orders,
+                'prior_revenue': p_rev,
+                'prior_gross_profit': p_prof,
+                'revenue_delta_pct': _pct_change(total_revenue, p_rev),
+                'profit_delta_pct': _pct_change(gross_profit, p_prof),
+                'orders_delta_pct': _pct_change(total_orders, p_orders),
+            }
+        return result
     finally:
         connection.close()
 

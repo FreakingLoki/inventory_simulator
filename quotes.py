@@ -1091,3 +1091,133 @@ def build_quote_package(
         if connection:
             connection.close()
 
+
+def get_product_uom_options(product_row):
+    """
+    Build structured selling Unit of Measure (UOM) options for a product.
+
+    Always allows the product's base `unit` (`conversion_to_base=1.0`). Adds
+    common building-supply conversion alternatives and explicitly flags
+    disallowed units (e.g., selling `'Ceiling Tiles'` by individual `'Piece'`
+    when sold strictly by `'Carton'`) so UIs can grey them out with reasons.
+    """
+    base_unit = str(product_row.get('unit') or 'Unit').strip()
+    cat = str(product_row.get('category_name') or product_row.get('category') or '').strip().lower()
+    units_per_pallet = int(product_row.get('units_per_pallet') or 0)
+    raw_allowed = product_row.get('allowed_units')
+
+    # Smart domain candidate units relative to the product's base selling unit
+    base_lower = base_unit.lower()
+    candidates = [{'unit': base_unit, 'conversion_to_base': 1.0, 'default_allowed': True, 'reason': ''}]
+
+    if base_lower == 'carton' or 'ceiling' in cat:
+        candidates.append({
+            'unit': 'Piece', 'conversion_to_base': 1.0, 'default_allowed': False,
+            'reason': 'Sold by full carton only — individual pieces not permitted.',
+        })
+        if units_per_pallet > 0:
+            candidates.append({'unit': 'Pallet', 'conversion_to_base': float(units_per_pallet), 'default_allowed': True, 'reason': f'1 Pallet = {units_per_pallet} {base_unit}(s)'})
+    elif base_lower == 'bundle':
+        candidates.append({'unit': 'Square', 'conversion_to_base': 3.0, 'default_allowed': True, 'reason': '1 Square = 3 Bundles'})
+        candidates.append({'unit': 'Piece', 'conversion_to_base': 1.0, 'default_allowed': False, 'reason': 'Sold by full bundle or square only.'})
+        if units_per_pallet > 0:
+            candidates.append({'unit': 'Pallet', 'conversion_to_base': float(units_per_pallet), 'default_allowed': True, 'reason': f'1 Pallet = {units_per_pallet} {base_unit}(s)'})
+    elif base_lower == 'square':
+        candidates.append({'unit': 'Box', 'conversion_to_base': 0.5, 'default_allowed': True, 'reason': '1 Box = 0.5 Square'})
+        candidates.append({'unit': 'Piece', 'conversion_to_base': 1.0, 'default_allowed': False, 'reason': 'Sold by full square or box only.'})
+        if units_per_pallet > 0:
+            candidates.append({'unit': 'Pallet', 'conversion_to_base': float(units_per_pallet), 'default_allowed': True, 'reason': f'1 Pallet = {units_per_pallet} {base_unit}(s)'})
+    elif base_lower in ('bag', 'roll', 'pail', 'bucket', 'box', 'case'):
+        candidates.append({'unit': 'Piece', 'conversion_to_base': 1.0, 'default_allowed': False, 'reason': f'Sold by full {base_unit.lower()} only.'})
+        if units_per_pallet > 0:
+            candidates.append({'unit': 'Pallet', 'conversion_to_base': float(units_per_pallet), 'default_allowed': True, 'reason': f'1 Pallet = {units_per_pallet} {base_unit}(s)'})
+    elif base_lower in ('pc', 'piece', 'panel', 'sheet', 'board', 'stick'):
+        if units_per_pallet > 0:
+            candidates.append({'unit': 'Pallet', 'conversion_to_base': float(units_per_pallet), 'default_allowed': True, 'reason': f'1 Pallet = {units_per_pallet} {base_unit}(s)'})
+        candidates.append({'unit': 'Square', 'conversion_to_base': 1.0, 'default_allowed': False, 'reason': f'Sold per {base_unit}, not by square.'})
+    else:
+        if units_per_pallet > 0:
+            candidates.append({'unit': 'Pallet', 'conversion_to_base': float(units_per_pallet), 'default_allowed': True, 'reason': f'1 Pallet = {units_per_pallet} {base_unit}(s)'})
+
+    explicit_allowed = None
+    if raw_allowed and str(raw_allowed).strip():
+        explicit_allowed = {u.strip().lower() for u in str(raw_allowed).split(',') if u.strip()}
+        explicit_allowed.add(base_lower)
+
+    options = []
+    seen = set()
+    for c in candidates:
+        key = c['unit'].lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        is_allowed = (key in explicit_allowed) if explicit_allowed is not None else c['default_allowed']
+        reason = c['reason']
+        if not is_allowed and not reason:
+            reason = f"Not permitted for this item — allowed: {base_unit}" + (
+                f", {', '.join(u.strip() for u in str(raw_allowed).split(',') if u.strip() and u.strip().lower() != base_lower)}"
+                if raw_allowed else ""
+            )
+        options.append({
+            'unit': c['unit'],
+            'allowed': is_allowed,
+            'conversion_to_base': c['conversion_to_base'],
+            'reason': reason,
+        })
+    return options
+
+
+def get_compatible_accessories(product_id, accessory_sub_type=None):
+    """
+    Return compatible non-Hero accessories for Mode 3 (Custom Accessories) quoting.
+
+    Matches the hero product's brand and category plus either the target
+    `accessory_sub_type` (for contrasting trim) or `'Universal'`.
+    """
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        cursor.execute("""
+            SELECT p.sub_type, b.brand_name AS brand, c.category_name AS category
+            FROM products p
+            JOIN brands b ON p.brand_id = b.brand_id
+            JOIN sub_categories sc ON p.sub_category_id = sc.sub_category_id
+            JOIN categories c ON sc.category_id = c.category_id
+            WHERE p.product_id = ?
+        """, (product_id,))
+        hero = cursor.fetchone()
+        if not hero:
+            return []
+
+        rule = get_color_matching_rule(cursor, hero['category'])
+        target_sub = (
+            accessory_sub_type.strip()
+            if (rule == 'Optional' and isinstance(accessory_sub_type, str) and accessory_sub_type.strip())
+            else hero['sub_type']
+        )
+        cursor.execute("""
+            SELECT p.product_id, p.product_name, p.sub_type, p.unit, p.unit_price,
+                   sc.sub_category_name AS sub_category,
+                   i.quantity_on_hand, i.quantity_allocated
+            FROM products p
+            JOIN brands b ON p.brand_id = b.brand_id
+            JOIN sub_categories sc ON p.sub_category_id = sc.sub_category_id
+            JOIN categories c ON sc.category_id = c.category_id
+            JOIN inventory_status i ON p.product_id = i.product_id
+            WHERE c.category_name = ? AND b.brand_name = ?
+              AND sc.sub_category_name != 'Hero'
+              AND (p.sub_type = ? OR p.sub_type = 'Universal')
+            ORDER BY sc.sub_category_name ASC, p.product_name ASC
+        """, (hero['category'], hero['brand'], target_sub))
+        return [
+            dict(r, available=max(0, int(r['quantity_on_hand'] or 0) - int(r['quantity_allocated'] or 0)))
+            for r in cursor.fetchall()
+        ]
+    except sqlite3.Error:
+        return []
+    finally:
+        if connection:
+            connection.close()
+
+

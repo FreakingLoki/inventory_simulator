@@ -20,7 +20,24 @@ DEFAULT_ADMIN_USERNAME = 'admin'
 DEFAULT_ADMIN_PASSWORD = 'admin123'
 PBKDF2_ITERATIONS = 100_000
 
-VALID_ROLES = ('ADMIN', 'SALES', 'SELECTOR', 'INVENTORY_CONTROL', 'FINANCE')
+VALID_ROLES = (
+    'ADMIN',
+    'SALES',
+    'SALES_MANAGER',
+    'SELECTOR',
+    'FULFILLMENT_MANAGER',
+    'INVENTORY_CONTROL',
+    'INVENTORY_MANAGER',
+    'FINANCE',
+    'FINANCE_MANAGER',
+)
+
+MANAGER_MANAGED_ROLES = {
+    'SALES_MANAGER': {'SALES'},
+    'FULFILLMENT_MANAGER': {'SELECTOR'},
+    'INVENTORY_MANAGER': {'INVENTORY_CONTROL'},
+    'FINANCE_MANAGER': {'FINANCE'},
+}
 
 ROLE_PERMISSIONS = {
     'ADMIN': {'*'},
@@ -28,16 +45,35 @@ ROLE_PERMISSIONS = {
         'QUOTE_ORDER', 'CATALOG_VIEW', 'ORDER_HISTORY',
         'CUSTOMER_VIEW', 'CUSTOMER_MANAGE',
     },
+    'SALES_MANAGER': {
+        'QUOTE_ORDER', 'CATALOG_VIEW', 'ORDER_HISTORY',
+        'CUSTOMER_VIEW', 'CUSTOMER_MANAGE',
+        'PRICING_MANAGE', 'SALES_KPI', 'TEAM_PASSWORD_RESET',
+    },
     'SELECTOR': {
         'CATALOG_VIEW', 'FULFILLMENT', 'STOCK_CHECK',
+    },
+    'FULFILLMENT_MANAGER': {
+        'CATALOG_VIEW', 'FULFILLMENT', 'STOCK_CHECK',
+        'WAREHOUSE_KPI', 'TEAM_PASSWORD_RESET',
     },
     'INVENTORY_CONTROL': {
         'CATALOG_VIEW', 'INVENTORY_MANAGE', 'WAREHOUSE_MANAGE',
         'PURCHASING', 'AUDITING', 'STOCK_CHECK',
     },
+    'INVENTORY_MANAGER': {
+        'CATALOG_VIEW', 'INVENTORY_MANAGE', 'WAREHOUSE_MANAGE',
+        'PURCHASING', 'AUDITING', 'STOCK_CHECK',
+        'PRICING_MANAGE', 'AUDITING_KPI', 'WAREHOUSE_KPI', 'TEAM_PASSWORD_RESET',
+    },
     'FINANCE': {
         'CATALOG_VIEW', 'ORDER_HISTORY', 'CUSTOMER_VIEW',
         'FINANCE_MANAGE', 'ANALYTICS', 'PURCHASING_VIEW',
+    },
+    'FINANCE_MANAGER': {
+        'CATALOG_VIEW', 'ORDER_HISTORY', 'CUSTOMER_VIEW',
+        'FINANCE_MANAGE', 'ANALYTICS', 'PURCHASING_VIEW',
+        'PRICING_MANAGE', 'FINANCE_KPI', 'SALES_KPI', 'TEAM_PASSWORD_RESET',
     },
 }
 
@@ -133,6 +169,100 @@ def has_permission(permission, user=None):
     role = str(actor.get('role', '')).upper()
     perms = ROLE_PERMISSIONS.get(role, set())
     return role == 'ADMIN' or '*' in perms or permission in perms
+
+
+def get_managed_roles(role):
+    """Return the set of subordinate staff roles managed by `role`."""
+    return set(MANAGER_MANAGED_ROLES.get(str(role or '').upper(), set()))
+
+
+def get_user_by_username(username):
+    """Return a single sanitized user dict by case-insensitive username, or None."""
+    uname = (username or '').strip()
+    if not uname:
+        return None
+    connection = database.get_connection(row_factory=True)
+    try:
+        cursor = connection.cursor()
+        cursor.execute("SELECT * FROM users WHERE LOWER(username) = LOWER(?)", (uname,))
+        row = cursor.fetchone()
+        return _sanitize_user_row(row) if row else None
+    except sqlite3.Error:
+        return None
+    finally:
+        connection.close()
+
+
+def can_reset_password_for(actor_user, target_user):
+    """Return True if `actor_user` may reset `target_user`'s password."""
+    if not actor_user or not target_user:
+        return False
+    actor_role = str(actor_user.get('role', '')).upper()
+    if actor_role == 'ADMIN':
+        return True
+    if str(actor_user.get('username', '')).lower() == str(target_user.get('username', '')).lower():
+        return True
+    return str(target_user.get('role', '')).upper() in get_managed_roles(actor_role)
+
+
+def list_visible_users_for(actor_user, search=None, role_filter=None, status_filter=None):
+    """
+    Return sanitized user accounts visible to `actor_user` with optional filters.
+
+    - `ADMIN`: sees all accounts.
+    - Department Managers: see self + accounts in their managed subordinate role(s).
+    - Staff: see only their own account.
+    """
+    if not actor_user:
+        return []
+    actor_role = str(actor_user.get('role', '')).upper()
+    actor_name = str(actor_user.get('username', '')).lower()
+    managed = get_managed_roles(actor_role)
+
+    users = list_users(include_inactive=True)
+    if actor_role == 'ADMIN':
+        scoped = users
+    elif managed:
+        scoped = [
+            u for u in users
+            if u['username'].lower() == actor_name or u['role'].upper() in managed
+        ]
+    else:
+        scoped = [u for u in users if u['username'].lower() == actor_name]
+
+    if role_filter and str(role_filter).strip().upper() not in ('', 'ALL'):
+        rf = str(role_filter).strip().upper()
+        scoped = [u for u in scoped if u['role'].upper() == rf]
+
+    if status_filter is not None and str(status_filter).strip().lower() not in ('', 'all'):
+        sf = str(status_filter).strip().lower()
+        if sf in ('active', '1', 'true'):
+            scoped = [u for u in scoped if u['is_active'] == 1]
+        elif sf in ('inactive', '0', 'false'):
+            scoped = [u for u in scoped if u['is_active'] == 0]
+
+    if search and str(search).strip():
+        term = str(search).strip().lower()
+        scoped = [
+            u for u in scoped
+            if term in str(u['user_id']).lower()
+            or term in u['username'].lower()
+            or term in u['full_name'].lower()
+            or term in u['role'].lower()
+        ]
+    return scoped
+
+
+def change_own_password(username, current_password, new_password):
+    """Verify `current_password` before updating `username`'s password."""
+    if not isinstance(new_password, str) or len(new_password) < 4:
+        return {'ok': False, 'message': 'New password must be at least 4 characters.'}
+    verified = authenticate_user(username, current_password)
+    if not verified:
+        return {'ok': False, 'message': 'Current password is incorrect.'}
+    if not change_password(username, new_password):
+        return {'ok': False, 'message': 'Failed to update password.'}
+    return {'ok': True, 'message': 'Your password has been updated.'}
 
 
 # =============================================================================

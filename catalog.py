@@ -10,6 +10,7 @@ deletions (preventing removal of SKUs with historical invoices).
 import sqlite3
 import auditing
 import database
+import quotes
 import warehouse
 
 
@@ -835,6 +836,7 @@ def list_products(only_heroes=False, search=None, category=None, brand=None):
                 p.product_name,
                 p.sub_type,
                 p.unit,
+                p.allowed_units,
                 p.unit_price,
                 p.base_cost,
                 p.avg_freight_cost,
@@ -860,6 +862,7 @@ def list_products(only_heroes=False, search=None, category=None, brand=None):
             allocated = int(item['quantity_allocated'] or 0)
             item['available'] = max(0, on_hand - allocated)
             item['landed_cost'] = round(float(item['base_cost'] or 0.0) + float(item['avg_freight_cost'] or 0.0), 2)
+            item['uom_options'] = quotes.get_product_uom_options(item)
             results.append(item)
         return results
     except sqlite3.Error:
@@ -884,7 +887,7 @@ def get_product_detail(product_id):
             SELECT
                 p.product_id, p.brand_id, b.brand_name, c.category_id, c.category_name,
                 p.sub_category_id, sc.sub_category_name, p.product_name, p.sub_type,
-                p.unit, p.unit_price, p.base_cost, p.avg_freight_cost, p.units_per_pallet,
+                p.unit, p.allowed_units, p.unit_price, p.base_cost, p.avg_freight_cost, p.units_per_pallet,
                 i.quantity_on_hand, i.quantity_allocated, i.quantity_incoming,
                 i.expected_restock_date, i.reorder_point,
                 COALESCE(SUM(oi.quantity), 0) AS total_sold
@@ -906,6 +909,7 @@ def get_product_detail(product_id):
         allocated = int(detail['quantity_allocated'] or 0)
         detail['available'] = max(0, on_hand - allocated)
         detail['landed_cost'] = round(float(detail['base_cost'] or 0.0) + float(detail['avg_freight_cost'] or 0.0), 2)
+        detail['uom_options'] = quotes.get_product_uom_options(detail)
 
         cursor.execute("""
             SELECT wl.barcode, pl.max_unit_capacity, pl.is_primary_pick
@@ -1060,6 +1064,7 @@ def create_product(
     qty_incoming=0,
     units_per_pallet=0,
     restock_date=None,
+    allowed_units=None,
     performed_by=None,
 ):
     """Create a catalog SKU and its `inventory_status` row atomically."""
@@ -1100,10 +1105,11 @@ def create_product(
         max_id = cursor.fetchone()[0]
         new_pid = (int(max_id) + 1) if max_id else 100001
 
+        allowed_clean = allowed_units.strip() if isinstance(allowed_units, str) and allowed_units.strip() else None
         cursor.execute("""
-            INSERT INTO products (product_id, brand_id, sub_category_id, product_name, sub_type, unit, unit_price, base_cost, units_per_pallet)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (new_pid, b_id, sc_id, name_clean, sub_clean, unit_clean, price, cost, pallet))
+            INSERT INTO products (product_id, brand_id, sub_category_id, product_name, sub_type, unit, allowed_units, unit_price, base_cost, units_per_pallet)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (new_pid, b_id, sc_id, name_clean, sub_clean, unit_clean, allowed_clean, price, cost, pallet))
 
         cursor.execute("""
             INSERT INTO inventory_status (product_id, quantity_on_hand, quantity_incoming, expected_restock_date)
@@ -1134,7 +1140,7 @@ def create_product(
             connection.close()
 
 
-def update_product_details(product_id, product_name=None, sub_type=None, unit=None, units_per_pallet=None):
+def update_product_details(product_id, product_name=None, sub_type=None, unit=None, units_per_pallet=None, allowed_units=None):
     """Update non-pricing product metadata and keep bin unit capacities synchronized."""
     try:
         pid = int(product_id)
@@ -1146,7 +1152,7 @@ def update_product_details(product_id, product_name=None, sub_type=None, unit=No
         connection = database.get_connection(row_factory=True)
         cursor = connection.cursor()
         cursor.execute(
-            "SELECT product_name, sub_type, unit, units_per_pallet FROM products WHERE product_id = ?",
+            "SELECT product_name, sub_type, unit, units_per_pallet, allowed_units FROM products WHERE product_id = ?",
             (pid,),
         )
         prod = cursor.fetchone()
@@ -1166,9 +1172,10 @@ def update_product_details(product_id, product_name=None, sub_type=None, unit=No
             if new_pallet < 0:
                 return {'ok': False, 'message': 'Units per pallet cannot be negative.'}
 
+        new_allowed = prod['allowed_units'] if allowed_units is None else (allowed_units.strip() or None)
         cursor.execute(
-            "UPDATE products SET product_name = ?, sub_type = ?, unit = ?, units_per_pallet = ? WHERE product_id = ?",
-            (new_name, new_sub, new_unit, new_pallet, pid),
+            "UPDATE products SET product_name = ?, sub_type = ?, unit = ?, units_per_pallet = ?, allowed_units = ? WHERE product_id = ?",
+            (new_name, new_sub, new_unit, new_pallet, new_allowed, pid),
         )
         if new_pallet != prod['units_per_pallet']:
             cursor.execute("""
