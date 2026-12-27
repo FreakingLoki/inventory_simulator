@@ -164,17 +164,33 @@ returned by service-layer functions.
 `INVENTORY_CONTROL` (catalog, logistics, warehouse mapping, purchasing, auditing), and `FINANCE` (analytics, credit limits,
 payments, order history, catalog).
 - **Bootstrap Admin & Safeguards:** First startup seeds a default `ADMIN` account (`admin` / `admin123` — change password
-via **Main Menu → 11: Manage Users & Roles**). Last-active-Admin safeguards prevent accidentally demoting or deactivating
-the final administrator account.
+via **Main Menu → 11: Manage Users & Roles** or the Web UI **Users & Roles** tab). Last-active-Admin safeguards prevent
+accidentally demoting or deactivating the final administrator account.
 - **Operator Attribution:** Authenticated usernames are automatically stamped onto `orders.created_by`,
 `payments.recorded_by`, `purchase_orders.created_by`, `inventory_transactions.performed_by`, and
 `cycle_count_books.created_by`. Users can switch accounts anytime via **Main Menu → 90: Switch User / Log Out**.
 
+### Web Application UI & REST API
+The entire WMS engine is exposed through a **FastAPI** backend (`web/`) and a self-contained single-page web dashboard
+(`web/static/`, zero npm build step or external CDN dependencies):
+- **Pure JSON-Serializable Service Layer:** Core modules (`catalog.py`, `customers.py`, `warehouse.py`, `logistics.py`,
+`quotes.py`, `orders.py`, `purchasing.py`, `auditing.py`, `analytics.py`, `auth.py`) provide UI-agnostic service
+functions reused identically by both the CLI and REST API.
+- **Stateless Bearer-Token Auth & RBAC (`web/auth_tokens.py`):** HMAC-SHA256 signed tokens validated against the live
+`users` table on every request so deactivated accounts and role changes take effect immediately. Server-side blind
+count masking prevents uncounted `OPEN` blind audit books from leaking `live_on_hand` / `expected_qty` over HTTP.
+- **10 Interactive Web Views:** Executive KPI Dashboard (inline SVG charts & CSV downloads), Multi-Line Quote & Cart
+Builder (with dynamic site-specific estimators), Order History & printable Invoices, Fulfillment & Pick Tickets,
+Catalog & Kit/BOM Rules, Purchasing & Dock Receiving, Warehouse Bins & Putaway, Auditing & Cycle Count Books,
+Customers & AR Utilization, and Admin User & Role Management.
+- **Interactive API Docs:** Automatically generated Swagger UI at `/docs` once launched with `python run_web.py`.
+
 ## Technical Architecture
 
 ### The Stack
-Python 3.10+ using the standard library (`sqlite3`, `csv`, `abc`, `datetime`) with zero runtime `pandas` dependency.
-`pytest` and `pytest-cov` are used for automated unit testing.
+Python 3.10+ using the standard library (`sqlite3`, `csv`, `abc`, `datetime`, `hmac`, `hashlib`) with zero runtime
+`pandas` dependency. `fastapi`, `uvicorn`, and `httpx` power the REST API and web server; `pytest` and `pytest-cov`
+are used for automated testing.
 
 ### Data Model
 The project relies on a 3NF relational layout with 17 core operational tables:
@@ -212,9 +228,9 @@ tables plus their required columns are present via `PRAGMA table_info`, and runs
 application exits safely after warning the user.
 
 ### Automated Testing
-The application employs a comprehensive unit testing suite built with `pytest` (**164 passing tests achieving 99%
-statement coverage** across all **15 core modules**, with `.coveragerc` excluding the standard `if __name__ == "__main__":`
-CLI guard). To protect the integrity of live data, tests route calls from
+The application employs a comprehensive unit and API integration testing suite built with `pytest` (**172 passing tests
+achieving 97% statement coverage** across all **15 core modules + `web/`**, with `.coveragerc` excluding the standard
+`if __name__ == "__main__":` CLI guard). To protect the integrity of live data, tests route calls from
 `database.get_connection()` through an isolated, in-memory SQLite database initialized via a shared `conftest.py`
 fixture (alongside `tmp_path` isolation for database bootstrap and environment integrity tests). This ensures complex
 business logic—including push order date constraints, landed cost calculations, catalog CRUD safeguards, and warehouse
@@ -298,15 +314,15 @@ order cancellations completely reversible.
 
 ## Planned Future Features
 
-### Web Application UI
-With the pure Python service layer established across `estimators.py`, `analytics.py`, and the core operational modules,
-a planned next milestone is wrapping the engine in a platform-independent web application (e.g., FastAPI backend + web
-dashboard frontend) for live browser demos and multi-user access.
-
 ### Advanced Inventory Control Tools
 Purchase Order generation, threshold-based replenishment, physical bin capacity tracking, geographically sorted Pick
-Tickets, and Cycle Count Books are now built. Next on the inventory control roadmap is seasonal space reallocation on
-top of the warehouse mapping layer, allowing staff to shift bin allocations dynamically as seasonal demand changes.
+Tickets, Cycle Count Books, and the FastAPI Web Application are now built. Next on the roadmap is seasonal space
+reallocation on top of the warehouse mapping layer, allowing staff to shift bin allocations dynamically as seasonal
+demand changes.
+
+### Commercial & Portfolio Polish
+Soft-delete (`is_active`) archiving for products and customers, automated GitHub Actions CI, and configurable company
+profiles, tax rules, and discount tiers.
 
 ## How to Run
 
@@ -336,17 +352,23 @@ To run this project locally, follow these steps:
    pip install -r requirements.txt
    ```
 
-4. **Run the Application**
+4. **Run the Web Application (Recommended)**
+   ```bash
+   python run_web.py
+   ```
+   Then open `http://127.0.0.1:8000` (Swagger API docs at `http://127.0.0.1:8000/docs`).
+
+5. **Run the Terminal CLI (Optional)**
    ```bash
    python main.py
    ```
 
-5. **Generate or Rebuild Fictional Simulation Data (Optional)**
+6. **Generate or Rebuild Fictional Simulation Data (Optional)**
    ```bash
    python seeding/create_fictional_data.py
    ```
 
-6. **Run the Test Suite**
+7. **Run the Test Suite**
    ```bash
    pytest tests/
    ```
