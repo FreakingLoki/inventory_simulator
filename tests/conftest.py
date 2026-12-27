@@ -243,7 +243,7 @@ def mock_db():
     # 4. Patch sqlite3.connect so application modules transparently connect to the shared memory DB
     def mock_connect(*args, **kwargs):
         """Return a new connection pointing to the shared in-memory test database."""
-        return real_connect(db_uri, uri=True)
+        return real_connect(db_uri, uri=True, check_same_thread=False)
 
     with patch('sqlite3.connect', side_effect=mock_connect):
         yield master_conn  # Hand the master connection to the test function

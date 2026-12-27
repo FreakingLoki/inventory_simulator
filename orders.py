@@ -146,7 +146,7 @@ def submit_order(quote_data, customer, grand_total, order_date, created_by=None)
     lines = normalize_order_lines(quote_data)
     if not lines:
         print("[!] Cannot submit an empty order.")
-        return
+        return None
 
     connection = database.get_connection()
     cursor = connection.cursor()
@@ -191,9 +191,11 @@ def submit_order(quote_data, customer, grand_total, order_date, created_by=None)
         connection.commit()
         print(f"\n[SUCCESS] Invoice #{invoice_nbr} successfully logged for {order_date} (Status: ALLOCATED).")
         print(f"Stock soft-allocated (awaiting truck loading) and ${grand_total:,.2f} charged to record.")
+        return invoice_nbr
     except sqlite3.Error as e:
         connection.rollback()
         print(f"Transaction failed! Changes rolled back. Error: {e}")
+        return None
     finally:
         connection.close()
 
@@ -680,3 +682,94 @@ def order_history_manager():
             input("Press Enter to return to the Ledger...")
         else:
             print(f"Invoice #{choice} not found.")
+
+
+# =============================================================================
+# PURE JSON-SERIALIZABLE SERVICE LAYER (ZERO CLI I/O)
+# =============================================================================
+
+def place_order(items, account_number=None, allow_push_date=False, created_by=None):
+    """
+    Validate credit, ATP stock feasibility, and atomically submit a multi-line order.
+
+    Always loads live pricing, landed costs, and inventory status from SQLite via
+    `quotes.fetch_product_for_cart()` so HTTP clients cannot tamper with prices.
+
+    Args:
+        items (list[dict]): Line specs `[{'product_id': int, 'quantity': float, 'package_label': str?}]`.
+        account_number (int | None): Registered customer account #, or None/0 for Guest.
+        allow_push_date (bool): Whether caller confirmed pushing order date for incoming POs.
+        created_by (str | None): Explicit operator username for attribution.
+
+    Returns:
+        dict: `{ok, invoice_number, order_date, grand_total, requires_delay, warnings, message}`.
+    """
+    if not items:
+        return {
+            'ok': False, 'invoice_number': None, 'order_date': None, 'grand_total': 0.0,
+            'requires_delay': False, 'warnings': [], 'message': 'Order must include at least one line item.',
+        }
+
+    customer = None
+    if account_number not in (None, '', 0, '0'):
+        customer = customers.find_customer(account_number)
+        if not customer:
+            return {
+                'ok': False, 'invoice_number': None, 'order_date': None, 'grand_total': 0.0,
+                'requires_delay': False, 'warnings': [], 'message': f"Customer account #{account_number} not found.",
+            }
+
+    cart = quotes.create_empty_cart()
+    for entry in items:
+        pid = entry.get('product_id') if isinstance(entry, dict) else None
+        qty = entry.get('quantity') if isinstance(entry, dict) else None
+        label = (entry.get('package_label') or 'Standalone') if isinstance(entry, dict) else 'Standalone'
+        product = quotes.fetch_product_for_cart(pid)
+        if not product:
+            return {
+                'ok': False, 'invoice_number': None, 'order_date': None, 'grand_total': 0.0,
+                'requires_delay': False, 'warnings': [], 'message': f"Product #{pid} not found.",
+            }
+        if not quotes.add_line_to_cart(cart, product, qty, package_label=label):
+            return {
+                'ok': False, 'invoice_number': None, 'order_date': None, 'grand_total': 0.0,
+                'requires_delay': False, 'warnings': [], 'message': f"Invalid quantity for Product #{pid}.",
+            }
+
+    grand_total = quotes.calculate_cart_total(cart)
+    if customer:
+        allowed, msg = customers.check_credit_status(customer, grand_total)
+        if not allowed:
+            return {
+                'ok': False, 'invoice_number': None, 'order_date': None, 'grand_total': grand_total,
+                'requires_delay': False, 'warnings': cart['warnings'], 'message': msg,
+            }
+
+    is_possible, order_date, status_msg = check_order_feasibility(cart)
+    if not is_possible:
+        return {
+            'ok': False, 'invoice_number': None, 'order_date': None, 'grand_total': grand_total,
+            'requires_delay': False, 'warnings': cart['warnings'], 'message': status_msg,
+        }
+
+    requires_delay = (status_msg == 'DELAY REQUIRED')
+    if requires_delay and not allow_push_date:
+        return {
+            'ok': False, 'invoice_number': None, 'order_date': order_date, 'grand_total': grand_total,
+            'requires_delay': True, 'warnings': cart['warnings'],
+            'message': f"Order exceeds current on-hand stock. Earliest ship date is {order_date}. Confirm push date to reserve.",
+        }
+
+    invoice_nbr = submit_order(cart, customer, grand_total, order_date, created_by=created_by)
+    if invoice_nbr is None:
+        return {
+            'ok': False, 'invoice_number': None, 'order_date': order_date, 'grand_total': grand_total,
+            'requires_delay': requires_delay, 'warnings': cart['warnings'], 'message': 'Order submission failed.',
+        }
+
+    return {
+        'ok': True, 'invoice_number': int(invoice_nbr), 'order_date': order_date,
+        'grand_total': grand_total, 'requires_delay': requires_delay,
+        'warnings': cart['warnings'], 'message': f"Invoice #{invoice_nbr} created for {order_date}.",
+    }
+

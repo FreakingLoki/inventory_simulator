@@ -1043,3 +1043,195 @@ def purchasing_menu():
                 break
             case _:
                 print("Invalid selection.")
+
+
+# =============================================================================
+# PURE JSON-SERIALIZABLE SERVICE LAYER (ZERO CLI I/O)
+# =============================================================================
+
+def set_reorder_point(product_id, new_rop):
+    """Update `inventory_status.reorder_point` for one SKU."""
+    try:
+        pid = int(product_id)
+        if isinstance(new_rop, bool):
+            raise ValueError
+        rop = int(new_rop)
+    except (TypeError, ValueError):
+        return {'ok': False, 'message': 'Product ID and reorder point must be whole numbers.'}
+    if rop < 0:
+        return {'ok': False, 'message': 'Reorder point cannot be negative.'}
+
+    connection = None
+    try:
+        connection = database.get_connection()
+        cursor = connection.cursor()
+        cursor.execute("SELECT 1 FROM inventory_status WHERE product_id = ?", (pid,))
+        if not cursor.fetchone():
+            return {'ok': False, 'message': f"Product #{pid} not found."}
+        cursor.execute("UPDATE inventory_status SET reorder_point = ? WHERE product_id = ?", (rop, pid))
+        connection.commit()
+        return {'ok': True, 'product_id': pid, 'reorder_point': rop, 'message': f"Reorder point updated to {rop}."}
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+
+
+def auto_create_replenishment_pos(lead_days=14, created_by=None):
+    """Generate brand-grouped POs for all low-stock SKUs without CLI prompts."""
+    try:
+        if isinstance(lead_days, bool):
+            raise ValueError
+        days = int(lead_days)
+    except (TypeError, ValueError):
+        return {'ok': False, 'po_numbers': [], 'eta_date': None, 'message': 'Lead time must be a whole number.'}
+    if days < 0:
+        return {'ok': False, 'po_numbers': [], 'eta_date': None, 'message': 'Lead time cannot be negative.'}
+
+    low_stock = get_low_stock_products(include_incoming=True)
+    if not low_stock:
+        return {'ok': True, 'po_numbers': [], 'eta_date': None, 'message': 'All SKUs are above reorder points.'}
+
+    grouped = {}
+    for item in low_stock:
+        grouped.setdefault(item['brand_id'], []).append(item)
+
+    eta_date = (datetime.now() + timedelta(days=days)).strftime("%Y-%m-%d")
+    created_pos = []
+    for brand_id, items in grouped.items():
+        payload = [
+            {'product_id': i['product_id'], 'quantity_ordered': i['suggested_order_qty'], 'unit_cost': i['base_cost']}
+            for i in items
+        ]
+        po_num = create_purchase_order(brand_id, payload, eta_date, created_by=created_by)
+        if po_num:
+            created_pos.append(int(po_num))
+
+    return {
+        'ok': True,
+        'po_numbers': created_pos,
+        'eta_date': eta_date,
+        'message': f"Created {len(created_pos)} replenishment PO(s) with ETA {eta_date}.",
+    }
+
+
+def receive_po_lines(po_number, line_receipts, freight_bill=0.0, performed_by=None):
+    """
+    Receive specified dock quantities against an OPEN or PARTIAL PO atomically.
+
+    Args:
+        po_number (int | str): Target PO number.
+        line_receipts (list[dict]): `[{'product_id': int, 'quantity': int}, ...]`.
+        freight_bill (float): Outside carrier freight charge for this delivery.
+        performed_by (str | None): Explicit operator username for ledger attribution.
+    """
+    try:
+        po_id = int(po_number)
+        freight = float(freight_bill or 0.0)
+    except (TypeError, ValueError):
+        return {'ok': False, 'message': 'Invalid PO number or freight amount.'}
+    if freight < 0:
+        return {'ok': False, 'message': 'Freight cost cannot be negative.'}
+    if not line_receipts:
+        return {'ok': False, 'message': 'At least one received line is required.'}
+
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        cursor.execute("""
+            SELECT po.po_number, po.status, b.brand_name
+            FROM purchase_orders po
+            JOIN brands b ON po.brand_id = b.brand_id
+            WHERE po.po_number = ?
+        """, (po_id,))
+        po = cursor.fetchone()
+        if not po:
+            return {'ok': False, 'message': f"Purchase Order #{po_id} not found."}
+        if po['status'] not in ('OPEN', 'PARTIAL'):
+            return {'ok': False, 'message': f"PO #{po_id} cannot be received (Status: {po['status']})."}
+
+        cursor.execute(
+            "SELECT po_item_id, product_id, quantity_ordered, quantity_received FROM po_items WHERE po_number = ?",
+            (po_id,),
+        )
+        po_lines = {int(r['product_id']): r for r in cursor.fetchall()}
+
+        applied = []
+        for entry in line_receipts:
+            try:
+                pid = int(entry['product_id'])
+                qty = entry['quantity']
+                if isinstance(qty, bool):
+                    raise ValueError
+                qty = int(qty)
+            except (KeyError, TypeError, ValueError):
+                return {'ok': False, 'message': 'Invalid line receipt specification.'}
+            if qty < 0:
+                return {'ok': False, 'message': f"Received quantity for Product #{pid} cannot be negative."}
+            if qty == 0:
+                continue
+            if pid not in po_lines:
+                return {'ok': False, 'message': f"Product #{pid} is not on PO #{po_id}."}
+            applied.append((int(po_lines[pid]['po_item_id']), pid, qty))
+
+        total_units = sum(q for _, _, q in applied)
+        if total_units <= 0:
+            return {'ok': False, 'message': 'No positive quantities provided to receive.'}
+
+        freight_per_unit = (freight / total_units) if freight > 0 else 0.0
+        for po_item_id, pid, qty in applied:
+            cursor.execute("SELECT quantity_on_hand FROM inventory_status WHERE product_id = ?", (pid,))
+            qty_before = int(cursor.fetchone()[0] or 0)
+            cursor.execute("UPDATE po_items SET quantity_received = quantity_received + ? WHERE po_item_id = ?", (qty, po_item_id))
+            cursor.execute("UPDATE inventory_status SET quantity_on_hand = quantity_on_hand + ? WHERE product_id = ?", (qty, pid))
+            auditing.log_inventory_transaction(
+                cursor, pid, 'PO_RECEIVE', qty, qty_before, qty_before + qty,
+                reference_id=f"PO-{po_id}", notes=f"PO dock receipt ({po['brand_name']})",
+                performed_by=performed_by,
+            )
+            if freight > 0:
+                cursor.execute(
+                    "UPDATE products SET avg_freight_cost = ((avg_freight_cost + ?) / 2) WHERE product_id = ?",
+                    (freight_per_unit, pid),
+                )
+
+        cursor.execute(
+            "SELECT COUNT(*) FROM po_items WHERE po_number = ? AND quantity_received < quantity_ordered",
+            (po_id,),
+        )
+        still_open = cursor.fetchone()[0]
+        new_status = 'RECEIVED' if still_open == 0 else 'PARTIAL'
+        rec_date = datetime.now().strftime("%Y-%m-%d") if new_status == 'RECEIVED' else None
+
+        cursor.execute("""
+            UPDATE purchase_orders
+            SET total_freight_cost = total_freight_cost + ?,
+                status = ?,
+                received_date = COALESCE(?, received_date)
+            WHERE po_number = ?
+        """, (freight, new_status, rec_date, po_id))
+
+        for _, pid, _ in applied:
+            sync_incoming_pipeline(cursor, pid)
+
+        connection.commit()
+        return {
+            'ok': True,
+            'po_number': po_id,
+            'status': new_status,
+            'total_received_units': total_units,
+            'lines_received': len(applied),
+            'message': f"Received {total_units} unit(s) for PO #{po_id} (Status: {new_status}).",
+        }
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+

@@ -564,3 +564,319 @@ def facility_management_menu():
                 break
             case _:
                 print("Invalid selection.")
+
+
+# =============================================================================
+# PURE JSON-SERIALIZABLE SERVICE LAYER (ZERO CLI I/O)
+# =============================================================================
+
+def get_locations(filter_mode='all', aisle=None, room=None):
+    """Return physical warehouse bins filtered by occupancy, type, aisle, or zone."""
+    mode = (filter_mode or 'all').strip().lower()
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+
+        if mode == 'occupied':
+            clauses = []
+            params = []
+            if aisle and aisle.strip():
+                clauses.append("UPPER(wl.aisle) = ?")
+                params.append(aisle.strip().upper())
+            if room and room.strip():
+                clauses.append("UPPER(wl.room) = ?")
+                params.append(room.strip().upper())
+            where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            cursor.execute(f"""
+                SELECT wl.location_id, wl.barcode, wl.building, wl.floor, wl.room,
+                       wl.aisle, wl.rack, wl.level, wl.location_type, wl.pallet_capacity,
+                       pl.product_id, p.product_name, p.sub_type,
+                       pl.max_unit_capacity, pl.is_primary_pick
+                FROM product_locations pl
+                JOIN warehouse_locations wl ON pl.location_id = wl.location_id
+                JOIN products p ON pl.product_id = p.product_id
+                {where_sql}
+                ORDER BY wl.building, wl.floor, wl.room, wl.aisle, CAST(wl.rack AS INTEGER), wl.level
+            """, tuple(params))
+            return [dict(r) for r in cursor.fetchall()]
+
+        clauses = ["1=1"]
+        params = []
+        if mode == 'empty_pick':
+            clauses.append("wl.location_type = 'Pick'")
+            clauses.append("wl.location_id NOT IN (SELECT location_id FROM product_locations)")
+        elif mode == 'empty_storage':
+            clauses.append("wl.location_type = 'Storage'")
+            clauses.append("wl.location_id NOT IN (SELECT location_id FROM product_locations)")
+        if aisle and aisle.strip():
+            clauses.append("UPPER(wl.aisle) = ?")
+            params.append(aisle.strip().upper())
+        if room and room.strip():
+            clauses.append("UPPER(wl.room) = ?")
+            params.append(room.strip().upper())
+
+        cursor.execute(f"""
+            SELECT wl.location_id, wl.barcode, wl.building, wl.floor, wl.room,
+                   wl.aisle, wl.rack, wl.level, wl.location_type, wl.pallet_capacity,
+                   COUNT(pl.product_id) AS assigned_count
+            FROM warehouse_locations wl
+            LEFT JOIN product_locations pl ON wl.location_id = pl.location_id
+            WHERE {' AND '.join(clauses)}
+            GROUP BY wl.location_id
+            ORDER BY wl.building, wl.floor, wl.room, wl.aisle, CAST(wl.rack AS INTEGER), wl.level
+        """, tuple(params))
+        return [dict(r) for r in cursor.fetchall()]
+    except sqlite3.Error:
+        return []
+    finally:
+        if connection:
+            connection.close()
+
+
+def get_location_detail(barcode):
+    """Return bin metadata and all assigned products for `barcode`, or None."""
+    clean = (barcode or '').strip().upper()
+    if not clean:
+        return None
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        cursor.execute("SELECT * FROM warehouse_locations WHERE barcode = ?", (clean,))
+        loc = cursor.fetchone()
+        if not loc:
+            return None
+        detail = dict(loc)
+        cursor.execute("""
+            SELECT p.product_id, p.product_name, p.sub_type, pl.max_unit_capacity, pl.is_primary_pick
+            FROM product_locations pl
+            JOIN products p ON pl.product_id = p.product_id
+            WHERE pl.location_id = ?
+            ORDER BY pl.is_primary_pick DESC, p.product_id ASC
+        """, (detail['location_id'],))
+        detail['assigned_products'] = [dict(r) for r in cursor.fetchall()]
+        return detail
+    except sqlite3.Error:
+        return None
+    finally:
+        if connection:
+            connection.close()
+
+
+def create_location(building, floor, room, aisle, rack, level, location_type, pallet_capacity):
+    """Create a new warehouse bin with synthesized RF barcode."""
+    bldg = (building or '').strip().upper()
+    flr = (floor or '').strip().upper()
+    rm = (room or '').strip().upper()
+    ais = (aisle or '').strip().upper()
+    rck = (rack or '').strip()
+    lvl = (level or '').strip().upper()
+    if not all([bldg, flr, rm, ais, rck, lvl]):
+        return {'ok': False, 'barcode': None, 'message': 'All location coordinate fields are required.'}
+
+    loc_type = (location_type or '').strip().capitalize()
+    if loc_type not in ('Pick', 'Storage'):
+        return {'ok': False, 'barcode': None, 'message': "Location type must be 'Pick' or 'Storage'."}
+
+    try:
+        cap = int(pallet_capacity)
+    except (TypeError, ValueError):
+        return {'ok': False, 'barcode': None, 'message': 'Pallet capacity must be a whole number.'}
+    if cap <= 0:
+        return {'ok': False, 'barcode': None, 'message': 'Pallet capacity must be greater than zero.'}
+
+    barcode = f"{bldg}-{flr}-{rm}-{ais}-{rck}-{lvl}"
+    connection = None
+    try:
+        connection = database.get_connection()
+        cursor = connection.cursor()
+        cursor.execute("""
+            INSERT INTO warehouse_locations
+            (building, floor, room, aisle, rack, level, location_type, pallet_capacity, barcode)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (bldg, flr, rm, ais, rck, lvl, loc_type, cap, barcode))
+        connection.commit()
+        return {'ok': True, 'location_id': int(cursor.lastrowid), 'barcode': barcode, 'message': f"Location '{barcode}' created."}
+    except sqlite3.IntegrityError:
+        return {'ok': False, 'barcode': barcode, 'message': f"Location '{barcode}' already exists."}
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'barcode': None, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+
+
+def update_location_specs(barcode, location_type=None, room=None, pallet_capacity=None):
+    """Update mutable bin specs and synchronize mapped product capacities when resized."""
+    clean = (barcode or '').strip().upper()
+    if not clean:
+        return {'ok': False, 'message': 'Barcode is required.'}
+
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        cursor.execute(
+            "SELECT location_id, location_type, room, pallet_capacity FROM warehouse_locations WHERE barcode = ?",
+            (clean,),
+        )
+        loc = cursor.fetchone()
+        if not loc:
+            return {'ok': False, 'message': f"Location '{clean}' not found."}
+
+        new_type = loc['location_type'] if not location_type else str(location_type).strip().capitalize()
+        if new_type not in ('Pick', 'Storage'):
+            return {'ok': False, 'message': "Location type must be 'Pick' or 'Storage'."}
+        new_room = loc['room'] if not room else str(room).strip().upper()
+
+        if pallet_capacity is None:
+            new_cap = int(loc['pallet_capacity'])
+        else:
+            try:
+                new_cap = int(pallet_capacity)
+            except (TypeError, ValueError):
+                return {'ok': False, 'message': 'Pallet capacity must be a whole number.'}
+            if new_cap <= 0:
+                return {'ok': False, 'message': 'Pallet capacity must be greater than zero.'}
+
+        cursor.execute(
+            "UPDATE warehouse_locations SET location_type = ?, room = ?, pallet_capacity = ? WHERE location_id = ?",
+            (new_type, new_room, new_cap, loc['location_id']),
+        )
+        if new_cap != loc['pallet_capacity']:
+            cursor.execute("""
+                UPDATE product_locations
+                SET max_unit_capacity = ? * (
+                    SELECT units_per_pallet FROM products
+                    WHERE products.product_id = product_locations.product_id
+                )
+                WHERE location_id = ?
+            """, (new_cap, loc['location_id']))
+        connection.commit()
+        return {'ok': True, 'barcode': clean, 'message': f"Location '{clean}' updated."}
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+
+
+def delete_location_by_barcode(barcode):
+    """Delete an empty warehouse bin; blocks deletion if products are assigned."""
+    clean = (barcode or '').strip().upper()
+    if not clean:
+        return {'ok': False, 'message': 'Barcode is required.'}
+
+    connection = None
+    try:
+        connection = database.get_connection()
+        cursor = connection.cursor()
+        cursor.execute("SELECT location_id FROM warehouse_locations WHERE barcode = ?", (clean,))
+        loc = cursor.fetchone()
+        if not loc:
+            return {'ok': False, 'message': f"Location '{clean}' not found."}
+        loc_id = loc[0]
+        cursor.execute("SELECT COUNT(*) FROM product_locations WHERE location_id = ?", (loc_id,))
+        active_links = cursor.fetchone()[0]
+        if active_links > 0:
+            return {'ok': False, 'message': f"Cannot delete '{clean}': {active_links} product(s) actively assigned."}
+        cursor.execute("DELETE FROM warehouse_locations WHERE location_id = ?", (loc_id,))
+        connection.commit()
+        return {'ok': True, 'message': f"Location '{clean}' decommissioned."}
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+
+
+def assign_product_to_location(product_id, barcode, is_primary_pick=False):
+    """Assign a product to a warehouse bin, enforcing a single primary pick bin per SKU."""
+    try:
+        pid = int(product_id)
+    except (TypeError, ValueError):
+        return {'ok': False, 'message': 'Invalid product ID.'}
+    clean = (barcode or '').strip().upper()
+    if not clean:
+        return {'ok': False, 'message': 'Barcode is required.'}
+
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        cursor.execute("SELECT product_name, units_per_pallet FROM products WHERE product_id = ?", (pid,))
+        prod = cursor.fetchone()
+        if not prod:
+            return {'ok': False, 'message': f"Product #{pid} not found."}
+        cursor.execute("SELECT location_id, pallet_capacity FROM warehouse_locations WHERE barcode = ?", (clean,))
+        loc = cursor.fetchone()
+        if not loc:
+            return {'ok': False, 'message': f"Location '{clean}' not found."}
+
+        max_units = int(prod['units_per_pallet'] or 0) * int(loc['pallet_capacity'] or 0)
+        primary_flag = 1 if is_primary_pick else 0
+        if primary_flag:
+            cursor.execute(
+                "UPDATE product_locations SET is_primary_pick = 0 WHERE product_id = ? AND is_primary_pick = 1",
+                (pid,),
+            )
+        cursor.execute("""
+            INSERT INTO product_locations (product_id, location_id, is_primary_pick, max_unit_capacity)
+            VALUES (?, ?, ?, ?)
+        """, (pid, loc['location_id'], primary_flag, max_units))
+        connection.commit()
+        return {
+            'ok': True, 'product_id': pid, 'barcode': clean, 'max_unit_capacity': max_units,
+            'message': f"Assigned '{prod['product_name']}' to '{clean}'.",
+        }
+    except sqlite3.IntegrityError:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'message': 'Product is already assigned to this bin.'}
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+
+
+def unassign_product_from_location(product_id, barcode):
+    """Remove a product assignment from a warehouse bin."""
+    try:
+        pid = int(product_id)
+    except (TypeError, ValueError):
+        return {'ok': False, 'message': 'Invalid product ID.'}
+    clean = (barcode or '').strip().upper()
+    if not clean:
+        return {'ok': False, 'message': 'Barcode is required.'}
+
+    connection = None
+    try:
+        connection = database.get_connection()
+        cursor = connection.cursor()
+        cursor.execute("SELECT location_id FROM warehouse_locations WHERE barcode = ?", (clean,))
+        loc = cursor.fetchone()
+        if not loc:
+            return {'ok': False, 'message': f"Location '{clean}' not found."}
+        cursor.execute("DELETE FROM product_locations WHERE product_id = ? AND location_id = ?", (pid, loc[0]))
+        if cursor.rowcount == 0:
+            return {'ok': False, 'message': f"Product #{pid} is not assigned to '{clean}'."}
+        connection.commit()
+        return {'ok': True, 'message': f"Removed Product #{pid} from '{clean}'."}
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+

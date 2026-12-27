@@ -790,3 +790,577 @@ def remove_sub_category():
     finally:
         if connection:
             connection.close()
+
+
+# =============================================================================
+# PURE JSON-SERIALIZABLE SERVICE LAYER (ZERO CLI I/O)
+# =============================================================================
+
+def list_products(only_heroes=False, search=None, category=None, brand=None):
+    """Return enriched product catalog rows with live stock and pricing metrics."""
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+
+        clauses = []
+        params = []
+        if only_heroes:
+            clauses.append("sc.sub_category_name = 'Hero'")
+        if category and str(category).strip():
+            clauses.append("LOWER(c.category_name) = LOWER(?)")
+            params.append(str(category).strip())
+        if brand and str(brand).strip():
+            clauses.append("LOWER(b.brand_name) = LOWER(?)")
+            params.append(str(brand).strip())
+        if search and str(search).strip():
+            term = f"%{str(search).strip().lower()}%"
+            clauses.append(
+                "(CAST(p.product_id AS TEXT) LIKE ? OR LOWER(p.product_name) LIKE ? "
+                "OR LOWER(p.sub_type) LIKE ? OR LOWER(b.brand_name) LIKE ? "
+                "OR LOWER(c.category_name) LIKE ?)"
+            )
+            params.extend([term, term, term, term, term])
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        cursor.execute(f"""
+            SELECT
+                p.product_id,
+                p.brand_id,
+                b.brand_name,
+                c.category_id,
+                c.category_name,
+                p.sub_category_id,
+                sc.sub_category_name,
+                p.product_name,
+                p.sub_type,
+                p.unit,
+                p.unit_price,
+                p.base_cost,
+                p.avg_freight_cost,
+                p.units_per_pallet,
+                i.quantity_on_hand,
+                i.quantity_allocated,
+                i.quantity_incoming,
+                i.expected_restock_date,
+                i.reorder_point
+            FROM products p
+            JOIN brands b ON p.brand_id = b.brand_id
+            JOIN sub_categories sc ON p.sub_category_id = sc.sub_category_id
+            JOIN categories c ON sc.category_id = c.category_id
+            JOIN inventory_status i ON p.product_id = i.product_id
+            {where_sql}
+            ORDER BY p.product_id ASC
+        """, tuple(params))
+
+        results = []
+        for row in cursor.fetchall():
+            item = dict(row)
+            on_hand = int(item['quantity_on_hand'] or 0)
+            allocated = int(item['quantity_allocated'] or 0)
+            item['available'] = max(0, on_hand - allocated)
+            item['landed_cost'] = round(float(item['base_cost'] or 0.0) + float(item['avg_freight_cost'] or 0.0), 2)
+            results.append(item)
+        return results
+    except sqlite3.Error:
+        return []
+    finally:
+        if connection:
+            connection.close()
+
+
+def get_product_detail(product_id):
+    """Return a single product profile with lifetime sales and bin mappings, or None."""
+    try:
+        pid = int(product_id)
+    except (TypeError, ValueError):
+        return None
+
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        cursor.execute("""
+            SELECT
+                p.product_id, p.brand_id, b.brand_name, c.category_id, c.category_name,
+                p.sub_category_id, sc.sub_category_name, p.product_name, p.sub_type,
+                p.unit, p.unit_price, p.base_cost, p.avg_freight_cost, p.units_per_pallet,
+                i.quantity_on_hand, i.quantity_allocated, i.quantity_incoming,
+                i.expected_restock_date, i.reorder_point,
+                COALESCE(SUM(oi.quantity), 0) AS total_sold
+            FROM products p
+            JOIN brands b ON p.brand_id = b.brand_id
+            JOIN sub_categories sc ON p.sub_category_id = sc.sub_category_id
+            JOIN categories c ON sc.category_id = c.category_id
+            JOIN inventory_status i ON p.product_id = i.product_id
+            LEFT JOIN order_items oi ON p.product_id = oi.product_id
+            WHERE p.product_id = ?
+            GROUP BY p.product_id
+        """, (pid,))
+        row = cursor.fetchone()
+        if not row:
+            return None
+
+        detail = dict(row)
+        on_hand = int(detail['quantity_on_hand'] or 0)
+        allocated = int(detail['quantity_allocated'] or 0)
+        detail['available'] = max(0, on_hand - allocated)
+        detail['landed_cost'] = round(float(detail['base_cost'] or 0.0) + float(detail['avg_freight_cost'] or 0.0), 2)
+
+        cursor.execute("""
+            SELECT wl.barcode, pl.max_unit_capacity, pl.is_primary_pick
+            FROM product_locations pl
+            JOIN warehouse_locations wl ON pl.location_id = wl.location_id
+            WHERE pl.product_id = ?
+            ORDER BY pl.is_primary_pick DESC, wl.barcode ASC
+        """, (pid,))
+        locs = [dict(loc) for loc in cursor.fetchall()]
+        detail['pick_bins'] = [loc for loc in locs if loc['is_primary_pick']]
+        detail['overstock_bins'] = [loc for loc in locs if not loc['is_primary_pick']]
+        return detail
+    except sqlite3.Error:
+        return None
+    finally:
+        if connection:
+            connection.close()
+
+
+def list_hierarchy():
+    """Return all brands, categories, and sub-categories for dropdowns and management."""
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        cursor.execute("SELECT brand_id, brand_name FROM brands ORDER BY brand_name ASC")
+        brands = [dict(r) for r in cursor.fetchall()]
+        cursor.execute("SELECT category_id, category_name FROM categories ORDER BY category_name ASC")
+        categories = [dict(r) for r in cursor.fetchall()]
+        cursor.execute("""
+            SELECT sc.sub_category_id, sc.category_id, c.category_name, sc.sub_category_name
+            FROM sub_categories sc
+            JOIN categories c ON sc.category_id = c.category_id
+            ORDER BY c.category_name ASC, sc.sub_category_name ASC
+        """)
+        sub_categories = [dict(r) for r in cursor.fetchall()]
+        return {'brands': brands, 'categories': categories, 'sub_categories': sub_categories}
+    except sqlite3.Error:
+        return {'brands': [], 'categories': [], 'sub_categories': []}
+    finally:
+        if connection:
+            connection.close()
+
+
+def create_brand(brand_name):
+    """Create a brand if unique (case-insensitive) and return a structured result dict."""
+    clean = (brand_name or '').strip()
+    if not clean:
+        return {'ok': False, 'id': None, 'created': False, 'message': 'Brand name cannot be empty.'}
+
+    connection = None
+    try:
+        connection = database.get_connection()
+        cursor = connection.cursor()
+        cursor.execute("SELECT brand_id, brand_name FROM brands WHERE LOWER(brand_name) = LOWER(?)", (clean,))
+        existing = cursor.fetchone()
+        if existing:
+            return {'ok': True, 'id': int(existing[0]), 'created': False, 'message': f"Brand '{existing[1]}' already exists."}
+
+        cursor.execute("INSERT INTO brands (brand_name) VALUES (?)", (clean,))
+        connection.commit()
+        return {'ok': True, 'id': int(cursor.lastrowid), 'created': True, 'message': f"Brand '{clean}' created."}
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'id': None, 'created': False, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+
+
+def create_category(category_name):
+    """Create a category if unique (case-insensitive) and return a structured result dict."""
+    clean = (category_name or '').strip()
+    if not clean:
+        return {'ok': False, 'id': None, 'created': False, 'message': 'Category name cannot be empty.'}
+
+    connection = None
+    try:
+        connection = database.get_connection()
+        cursor = connection.cursor()
+        cursor.execute("SELECT category_id, category_name FROM categories WHERE LOWER(category_name) = LOWER(?)", (clean,))
+        existing = cursor.fetchone()
+        if existing:
+            return {'ok': True, 'id': int(existing[0]), 'created': False, 'message': f"Category '{existing[1]}' already exists."}
+
+        cursor.execute("INSERT INTO categories (category_name) VALUES (?)", (clean,))
+        connection.commit()
+        return {'ok': True, 'id': int(cursor.lastrowid), 'created': True, 'message': f"Category '{clean}' created."}
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'id': None, 'created': False, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+
+
+def create_sub_category(category_id, sub_category_name):
+    """Create a sub-category scoped under `category_id` and return a structured result dict."""
+    clean = (sub_category_name or '').strip()
+    if not clean:
+        return {'ok': False, 'id': None, 'created': False, 'message': 'Sub-category name cannot be empty.'}
+    try:
+        cat_id = int(category_id)
+    except (TypeError, ValueError):
+        return {'ok': False, 'id': None, 'created': False, 'message': 'Invalid category ID.'}
+
+    connection = None
+    try:
+        connection = database.get_connection()
+        cursor = connection.cursor()
+        cursor.execute("SELECT 1 FROM categories WHERE category_id = ?", (cat_id,))
+        if not cursor.fetchone():
+            return {'ok': False, 'id': None, 'created': False, 'message': f"Category #{cat_id} not found."}
+
+        cursor.execute(
+            "SELECT sub_category_id, sub_category_name FROM sub_categories WHERE LOWER(sub_category_name) = LOWER(?) AND category_id = ?",
+            (clean, cat_id),
+        )
+        existing = cursor.fetchone()
+        if existing:
+            return {
+                'ok': True, 'id': int(existing[0]), 'created': False,
+                'message': f"Sub-category '{existing[1]}' already exists under this category.",
+            }
+
+        cursor.execute(
+            "INSERT INTO sub_categories (category_id, sub_category_name) VALUES (?, ?)",
+            (cat_id, clean),
+        )
+        connection.commit()
+        return {'ok': True, 'id': int(cursor.lastrowid), 'created': True, 'message': f"Sub-category '{clean}' created."}
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'id': None, 'created': False, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+
+
+def create_product(
+    brand_id,
+    sub_category_id,
+    product_name,
+    sub_type,
+    unit,
+    unit_price,
+    base_cost=0.0,
+    qty_on_hand=0,
+    qty_incoming=0,
+    units_per_pallet=0,
+    restock_date=None,
+    performed_by=None,
+):
+    """Create a catalog SKU and its `inventory_status` row atomically."""
+    name_clean = (product_name or '').strip()
+    sub_clean = (sub_type or '').strip()
+    unit_clean = (unit or '').strip()
+    if not name_clean or not sub_clean or not unit_clean:
+        return {'ok': False, 'product_id': None, 'message': 'Product name, sub-type, and unit are required.'}
+
+    try:
+        b_id = int(brand_id)
+        sc_id = int(sub_category_id)
+        price = float(unit_price)
+        cost = float(base_cost or 0.0)
+        on_hand = int(qty_on_hand or 0)
+        incoming = int(qty_incoming or 0)
+        pallet = int(units_per_pallet or 0)
+    except (TypeError, ValueError):
+        return {'ok': False, 'product_id': None, 'message': 'Invalid numeric field provided.'}
+
+    if price < 0 or cost < 0 or on_hand < 0 or incoming < 0 or pallet < 0:
+        return {'ok': False, 'product_id': None, 'message': 'Prices, costs, and quantities cannot be negative.'}
+
+    eta_clean = restock_date.strip() if isinstance(restock_date, str) and restock_date.strip() else None
+
+    connection = None
+    try:
+        connection = database.get_connection()
+        cursor = connection.cursor()
+        cursor.execute("SELECT 1 FROM brands WHERE brand_id = ?", (b_id,))
+        if not cursor.fetchone():
+            return {'ok': False, 'product_id': None, 'message': f"Brand #{b_id} not found."}
+        cursor.execute("SELECT 1 FROM sub_categories WHERE sub_category_id = ?", (sc_id,))
+        if not cursor.fetchone():
+            return {'ok': False, 'product_id': None, 'message': f"Sub-category #{sc_id} not found."}
+
+        cursor.execute("SELECT MAX(product_id) FROM products")
+        max_id = cursor.fetchone()[0]
+        new_pid = (int(max_id) + 1) if max_id else 100001
+
+        cursor.execute("""
+            INSERT INTO products (product_id, brand_id, sub_category_id, product_name, sub_type, unit, unit_price, base_cost, units_per_pallet)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (new_pid, b_id, sc_id, name_clean, sub_clean, unit_clean, price, cost, pallet))
+
+        cursor.execute("""
+            INSERT INTO inventory_status (product_id, quantity_on_hand, quantity_incoming, expected_restock_date)
+            VALUES (?, ?, ?, ?)
+        """, (new_pid, on_hand, incoming, eta_clean))
+
+        if on_hand > 0:
+            auditing.log_inventory_transaction(
+                cursor,
+                new_pid,
+                'INITIAL_STOCK',
+                on_hand,
+                0,
+                on_hand,
+                reference_id='CATALOG-ADD',
+                notes='Initial stock on product creation',
+                performed_by=performed_by,
+            )
+
+        connection.commit()
+        return {'ok': True, 'product_id': new_pid, 'message': f"Product #{new_pid} created."}
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'product_id': None, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+
+
+def update_product_details(product_id, product_name=None, sub_type=None, unit=None, units_per_pallet=None):
+    """Update non-pricing product metadata and keep bin unit capacities synchronized."""
+    try:
+        pid = int(product_id)
+    except (TypeError, ValueError):
+        return {'ok': False, 'message': 'Invalid product ID.'}
+
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        cursor.execute(
+            "SELECT product_name, sub_type, unit, units_per_pallet FROM products WHERE product_id = ?",
+            (pid,),
+        )
+        prod = cursor.fetchone()
+        if not prod:
+            return {'ok': False, 'message': f"Product #{pid} not found."}
+
+        new_name = (product_name.strip() if isinstance(product_name, str) and product_name.strip() else prod['product_name'])
+        new_sub = (sub_type.strip() if isinstance(sub_type, str) and sub_type.strip() else prod['sub_type'])
+        new_unit = (unit.strip() if isinstance(unit, str) and unit.strip() else prod['unit'])
+        if units_per_pallet is None:
+            new_pallet = int(prod['units_per_pallet'] or 0)
+        else:
+            try:
+                new_pallet = int(units_per_pallet)
+            except (TypeError, ValueError):
+                return {'ok': False, 'message': 'Units per pallet must be a whole number.'}
+            if new_pallet < 0:
+                return {'ok': False, 'message': 'Units per pallet cannot be negative.'}
+
+        cursor.execute(
+            "UPDATE products SET product_name = ?, sub_type = ?, unit = ?, units_per_pallet = ? WHERE product_id = ?",
+            (new_name, new_sub, new_unit, new_pallet, pid),
+        )
+        if new_pallet != prod['units_per_pallet']:
+            cursor.execute("""
+                UPDATE product_locations
+                SET max_unit_capacity = ? * (
+                    SELECT pallet_capacity FROM warehouse_locations
+                    WHERE warehouse_locations.location_id = product_locations.location_id
+                )
+                WHERE product_id = ?
+            """, (new_pallet, pid))
+
+        connection.commit()
+        return {'ok': True, 'message': f"Product #{pid} updated."}
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+
+
+def set_product_pricing(product_id, unit_price=None, base_cost=None):
+    """Update selling price and/or wholesale base cost without altering historical invoices."""
+    try:
+        pid = int(product_id)
+    except (TypeError, ValueError):
+        return {'ok': False, 'message': 'Invalid product ID.'}
+
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        cursor.execute(
+            "SELECT unit_price, base_cost FROM products WHERE product_id = ?",
+            (pid,),
+        )
+        prod = cursor.fetchone()
+        if not prod:
+            return {'ok': False, 'message': f"Product #{pid} not found."}
+
+        try:
+            new_price = float(prod['unit_price'] if unit_price is None else unit_price)
+            new_cost = float(prod['base_cost'] if base_cost is None else base_cost)
+        except (TypeError, ValueError):
+            return {'ok': False, 'message': 'Price and cost must be numeric.'}
+
+        if new_price < 0 or new_cost < 0:
+            return {'ok': False, 'message': 'Price and cost cannot be negative.'}
+
+        cursor.execute(
+            "UPDATE products SET unit_price = ?, base_cost = ? WHERE product_id = ?",
+            (new_price, new_cost, pid),
+        )
+        connection.commit()
+        return {'ok': True, 'unit_price': new_price, 'base_cost': new_cost, 'message': f"Pricing updated for #{pid}."}
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+
+
+def delete_product_by_id(product_id):
+    """Delete an unreferenced product while enforcing order, PO, and audit safeguards."""
+    try:
+        pid = int(product_id)
+    except (TypeError, ValueError):
+        return {'ok': False, 'message': 'Invalid product ID.'}
+
+    connection = None
+    try:
+        connection = database.get_connection()
+        cursor = connection.cursor()
+        cursor.execute("SELECT product_name, sub_type FROM products WHERE product_id = ?", (pid,))
+        prod = cursor.fetchone()
+        if not prod:
+            return {'ok': False, 'message': f"Product #{pid} not found."}
+
+        checks = (
+            ("SELECT COUNT(*) FROM order_items WHERE product_id = ?", "historical invoice(s)"),
+            ("SELECT COUNT(*) FROM po_items WHERE product_id = ?", "purchase order line(s)"),
+            ("SELECT COUNT(*) FROM inventory_transactions WHERE product_id = ?", "inventory audit transaction(s)"),
+            ("SELECT COUNT(*) FROM cycle_count_items WHERE product_id = ?", "cycle count book sheet(s)"),
+        )
+        for sql, label in checks:
+            cursor.execute(sql, (pid,))
+            cnt = cursor.fetchone()[0]
+            if cnt > 0:
+                return {'ok': False, 'message': f"Cannot delete '{prod[0]} ({prod[1]})': referenced by {cnt} {label}."}
+
+        cursor.execute("DELETE FROM inventory_status WHERE product_id = ?", (pid,))
+        cursor.execute("DELETE FROM products WHERE product_id = ?", (pid,))
+        connection.commit()
+        return {'ok': True, 'message': f"Product #{pid} deleted."}
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+
+
+def delete_brand_by_id(brand_id):
+    """Delete an unreferenced brand by ID."""
+    try:
+        b_id = int(brand_id)
+    except (TypeError, ValueError):
+        return {'ok': False, 'message': 'Invalid brand ID.'}
+
+    connection = None
+    try:
+        connection = database.get_connection()
+        cursor = connection.cursor()
+        cursor.execute("SELECT brand_name FROM brands WHERE brand_id = ?", (b_id,))
+        row = cursor.fetchone()
+        if not row:
+            return {'ok': False, 'message': f"Brand #{b_id} not found."}
+        cursor.execute("SELECT COUNT(*) FROM products WHERE brand_id = ?", (b_id,))
+        if cursor.fetchone()[0] > 0:
+            return {'ok': False, 'message': f"Cannot delete brand '{row[0]}': active products reference it."}
+        cursor.execute("DELETE FROM brands WHERE brand_id = ?", (b_id,))
+        connection.commit()
+        return {'ok': True, 'message': f"Brand '{row[0]}' removed."}
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+
+
+def delete_category_by_id(category_id):
+    """Delete an unreferenced category by ID."""
+    try:
+        c_id = int(category_id)
+    except (TypeError, ValueError):
+        return {'ok': False, 'message': 'Invalid category ID.'}
+
+    connection = None
+    try:
+        connection = database.get_connection()
+        cursor = connection.cursor()
+        cursor.execute("SELECT category_name FROM categories WHERE category_id = ?", (c_id,))
+        row = cursor.fetchone()
+        if not row:
+            return {'ok': False, 'message': f"Category #{c_id} not found."}
+        cursor.execute("SELECT COUNT(*) FROM sub_categories WHERE category_id = ?", (c_id,))
+        if cursor.fetchone()[0] > 0:
+            return {'ok': False, 'message': f"Cannot delete category '{row[0]}': sub-categories reference it."}
+        cursor.execute("DELETE FROM categories WHERE category_id = ?", (c_id,))
+        connection.commit()
+        return {'ok': True, 'message': f"Category '{row[0]}' removed."}
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+
+
+def delete_sub_category_by_id(sub_category_id):
+    """Delete an unreferenced sub-category by ID."""
+    try:
+        sc_id = int(sub_category_id)
+    except (TypeError, ValueError):
+        return {'ok': False, 'message': 'Invalid sub-category ID.'}
+
+    connection = None
+    try:
+        connection = database.get_connection()
+        cursor = connection.cursor()
+        cursor.execute("SELECT sub_category_name FROM sub_categories WHERE sub_category_id = ?", (sc_id,))
+        row = cursor.fetchone()
+        if not row:
+            return {'ok': False, 'message': f"Sub-category #{sc_id} not found."}
+        cursor.execute("SELECT COUNT(*) FROM products WHERE sub_category_id = ?", (sc_id,))
+        if cursor.fetchone()[0] > 0:
+            return {'ok': False, 'message': f"Cannot delete sub-category '{row[0]}': active products reference it."}
+        cursor.execute("DELETE FROM sub_categories WHERE sub_category_id = ?", (sc_id,))
+        connection.commit()
+        return {'ok': True, 'message': f"Sub-category '{row[0]}' removed."}
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+

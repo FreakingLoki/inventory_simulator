@@ -386,3 +386,188 @@ def customer_management_menu():
                 break
             case _:
                 print("Invalid selection.")
+
+
+# =============================================================================
+# PURE JSON-SERIALIZABLE SERVICE LAYER (ZERO CLI I/O)
+# =============================================================================
+
+def get_all_customers(include_guest=False):
+    """Return customer accounts ordered by account number with computed `available_credit`."""
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        where_sql = "" if include_guest else "WHERE account_number != 0"
+        cursor.execute(f"""
+            SELECT account_number, customer_name, credit_limit, unpaid_balance, last_payment_date
+            FROM customers
+            {where_sql}
+            ORDER BY account_number ASC
+        """)
+        rows = []
+        for r in cursor.fetchall():
+            item = dict(r)
+            item['available_credit'] = round(max(0.0, float(item['credit_limit'] or 0.0) - float(item['unpaid_balance'] or 0.0)), 2)
+            rows.append(item)
+        return rows
+    except sqlite3.Error:
+        return []
+    finally:
+        if connection:
+            connection.close()
+
+
+def create_customer(customer_name, credit_limit):
+    """Validate and create a new unique customer account starting at #1001."""
+    clean_name = (customer_name or '').strip()
+    if not clean_name:
+        return {'ok': False, 'customer': None, 'message': 'Customer name cannot be empty.'}
+    try:
+        limit = float(credit_limit)
+    except (TypeError, ValueError):
+        return {'ok': False, 'customer': None, 'message': 'Credit limit must be numeric.'}
+    if limit < 0:
+        return {'ok': False, 'customer': None, 'message': 'Credit limit cannot be negative.'}
+
+    connection = None
+    try:
+        connection = database.get_connection()
+        cursor = connection.cursor()
+        cursor.execute("SELECT 1 FROM customers WHERE LOWER(customer_name) = LOWER(?)", (clean_name,))
+        if cursor.fetchone():
+            return {'ok': False, 'customer': None, 'message': 'A customer with that name already exists.'}
+
+        cursor.execute("SELECT MAX(account_number) FROM customers")
+        max_acct = cursor.fetchone()[0]
+        new_acct = (int(max_acct) + 1) if max_acct else 1001
+
+        cursor.execute(
+            "INSERT INTO customers (account_number, customer_name, credit_limit, unpaid_balance) VALUES (?, ?, ?, 0.0)",
+            (new_acct, clean_name, limit),
+        )
+        connection.commit()
+        return {
+            'ok': True,
+            'customer': {
+                'account_number': new_acct,
+                'customer_name': clean_name,
+                'credit_limit': limit,
+                'unpaid_balance': 0.0,
+                'available_credit': limit,
+                'last_payment_date': None,
+            },
+            'message': f"{clean_name} added as Account #{new_acct}.",
+        }
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'customer': None, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+
+
+def apply_customer_payment(account_number, payment_amount, recorded_by=None):
+    """Record a payment and deduct from the customer's unpaid balance atomically."""
+    try:
+        acct = int(account_number)
+        amount = float(payment_amount)
+    except (TypeError, ValueError):
+        return {'ok': False, 'new_balance': None, 'message': 'Invalid account number or payment amount.'}
+    if amount <= 0:
+        return {'ok': False, 'new_balance': None, 'message': 'Payment amount must be greater than zero.'}
+
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        cursor.execute("SELECT account_number, customer_name, unpaid_balance FROM customers WHERE account_number = ?", (acct,))
+        cust = cursor.fetchone()
+        if not cust:
+            return {'ok': False, 'new_balance': None, 'message': f"Customer #{acct} not found."}
+
+        payment_date = datetime.now().strftime('%Y-%m-%d')
+        actor = recorded_by if recorded_by else auth.get_current_username()
+        cursor.execute(
+            "INSERT INTO payments (account_number, payment_amount, payment_date, recorded_by) VALUES (?, ?, ?, ?)",
+            (acct, amount, payment_date, actor),
+        )
+        cursor.execute(
+            "UPDATE customers SET unpaid_balance = unpaid_balance - ?, last_payment_date = ? WHERE account_number = ?",
+            (amount, payment_date, acct),
+        )
+        connection.commit()
+        new_balance = round(float(cust['unpaid_balance'] or 0.0) - amount, 2)
+        return {
+            'ok': True,
+            'account_number': acct,
+            'payment_amount': round(amount, 2),
+            'payment_date': payment_date,
+            'new_balance': new_balance,
+            'message': f"${amount:,.2f} applied to {cust['customer_name']}.",
+        }
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'new_balance': None, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+
+
+def get_customer_payments(account_number):
+    """Return payment history rows for `account_number`, newest first."""
+    try:
+        acct = int(account_number)
+    except (TypeError, ValueError):
+        return []
+
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        cursor.execute("""
+            SELECT payment_id, account_number, payment_amount, payment_date,
+                   COALESCE(recorded_by, 'system') AS recorded_by
+            FROM payments
+            WHERE account_number = ?
+            ORDER BY payment_date DESC, payment_id DESC
+        """, (acct,))
+        return [dict(r) for r in cursor.fetchall()]
+    except sqlite3.Error:
+        return []
+    finally:
+        if connection:
+            connection.close()
+
+
+def set_customer_credit_limit(account_number, new_limit):
+    """Update a registered customer's approved credit limit."""
+    try:
+        acct = int(account_number)
+        limit = float(new_limit)
+    except (TypeError, ValueError):
+        return {'ok': False, 'message': 'Invalid account number or credit limit.'}
+    if limit < 0:
+        return {'ok': False, 'message': 'Credit limit cannot be negative.'}
+
+    connection = None
+    try:
+        connection = database.get_connection()
+        cursor = connection.cursor()
+        cursor.execute("SELECT customer_name FROM customers WHERE account_number = ?", (acct,))
+        row = cursor.fetchone()
+        if not row:
+            return {'ok': False, 'message': f"Customer #{acct} not found."}
+        cursor.execute("UPDATE customers SET credit_limit = ? WHERE account_number = ?", (limit, acct))
+        connection.commit()
+        return {'ok': True, 'account_number': acct, 'credit_limit': limit, 'message': f"Credit limit updated for {row[0]}."}
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+

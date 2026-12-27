@@ -892,3 +892,202 @@ def display_cart(cart):
             print(msg)
         print("!" * 54)
     print("=" * 98 + "\n")
+
+
+# =============================================================================
+# PURE JSON-SERIALIZABLE SERVICE LAYER (ZERO CLI I/O)
+# =============================================================================
+
+def get_contrasting_colors(product_id):
+    """Return matching rule policy and available contrasting accessory sub-types for a hero SKU."""
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        cursor.execute("""
+            SELECT p.sub_type, b.brand_name AS brand, c.category_name AS category
+            FROM products p
+            JOIN brands b ON p.brand_id = b.brand_id
+            JOIN sub_categories sc ON p.sub_category_id = sc.sub_category_id
+            JOIN categories c ON sc.category_id = c.category_id
+            WHERE p.product_id = ?
+        """, (product_id,))
+        item = cursor.fetchone()
+        if not item:
+            return {'found': False, 'matching_rule': 'Required', 'hero_sub_type': None, 'colors': []}
+
+        rule = get_color_matching_rule(cursor, item['category'])
+        colors = []
+        if rule == 'Optional':
+            cursor.execute("""
+                SELECT DISTINCT p.sub_type
+                FROM products p
+                JOIN brands b ON p.brand_id = b.brand_id
+                JOIN sub_categories sc ON p.sub_category_id = sc.sub_category_id
+                JOIN categories c ON sc.category_id = c.category_id
+                WHERE c.category_name = ? AND b.brand_name = ?
+                  AND sc.sub_category_name != 'Hero' AND p.sub_type != 'Universal'
+                ORDER BY p.sub_type ASC
+            """, (item['category'], item['brand']))
+            colors = [r['sub_type'] for r in cursor.fetchall()]
+        return {
+            'found': True,
+            'matching_rule': rule,
+            'hero_sub_type': item['sub_type'],
+            'colors': colors,
+            'has_estimator': estimators.has_estimator(item['category']),
+            'category': item['category'],
+        }
+    except sqlite3.Error:
+        return {'found': False, 'matching_rule': 'Required', 'hero_sub_type': None, 'colors': []}
+    finally:
+        if connection:
+            connection.close()
+
+
+def build_quote_package(
+    product_id,
+    mode=1,
+    hero_qty=None,
+    site_specs=None,
+    accessory_sub_type=None,
+    custom_counts=None,
+):
+    """
+    Pure UI-agnostic quote package builder supporting all 4 calculation modes.
+
+    Args:
+        product_id (int | str): Hero SKU ID.
+        mode (int): 1=Standard BOM, 2=Site-Specific estimator, 3=Custom counts, 4=Hero-only.
+        hero_qty (float | None): Required for modes 1, 3, and 4.
+        site_specs (dict | None): Job-site measurement dict required for mode 2.
+        accessory_sub_type (str | None): Optional contrasting accessory sub-type.
+        custom_counts (dict | None): Mapping of `{product_id: qty}` for mode 3.
+
+    Returns:
+        dict: `{'ok': bool, 'quote': dict|None, 'lines': list[dict], 'total': float, 'message': str}`.
+    """
+    try:
+        mode_int = int(mode)
+    except (TypeError, ValueError):
+        return {'ok': False, 'quote': None, 'lines': [], 'total': 0.0, 'message': 'Invalid calculation mode.'}
+    if mode_int not in (1, 2, 3, 4):
+        return {'ok': False, 'quote': None, 'lines': [], 'total': 0.0, 'message': 'Mode must be 1, 2, 3, or 4.'}
+
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        cursor.execute("""
+            SELECT p.product_id as id, b.brand_name as brand, c.category_name as category,
+                   sc.sub_category_name as sub_category, p.product_name as name,
+                   p.sub_type, p.unit, p.unit_price as price,
+                   p.base_cost, p.avg_freight_cost,
+                   i.quantity_on_hand as inventory, i.quantity_allocated as allocated,
+                   i.quantity_incoming as incoming, i.expected_restock_date as restock_date
+            FROM products p
+            JOIN brands b ON p.brand_id = b.brand_id
+            JOIN sub_categories sc ON p.sub_category_id = sc.sub_category_id
+            JOIN categories c ON sc.category_id = c.category_id
+            JOIN inventory_status i ON p.product_id = i.product_id
+            WHERE p.product_id = ?
+        """, (product_id,))
+        row = cursor.fetchone()
+        if not row:
+            return {'ok': False, 'quote': None, 'lines': [], 'total': 0.0, 'message': f"Product #{product_id} not found."}
+
+        item = dict(row)
+        rule = get_color_matching_rule(cursor, item['category'])
+        acc_sub = accessory_sub_type.strip() if (rule == 'Optional' and isinstance(accessory_sub_type, str) and accessory_sub_type.strip()) else item['sub_type']
+
+        sql_acc_base = """
+            SELECT p.product_id as id, b.brand_name as brand, p.product_name as name,
+                   p.unit_price as price, p.base_cost, p.avg_freight_cost,
+                   i.quantity_on_hand as inventory, i.quantity_allocated as allocated,
+                   i.quantity_incoming as incoming, i.expected_restock_date as restock_date,
+                   sc.sub_category_name as sub_category, p.unit, p.sub_type
+            FROM products p
+            JOIN brands b ON p.brand_id = b.brand_id
+            JOIN sub_categories sc ON p.sub_category_id = sc.sub_category_id
+            JOIN categories c ON sc.category_id = c.category_id
+            JOIN inventory_status i ON p.product_id = i.product_id
+            WHERE c.category_name = ? AND b.brand_name = ? AND (p.sub_type = ? OR p.sub_type = 'Universal')
+        """
+
+        final_accessories = []
+        if mode_int == 4:
+            if hero_qty is None or float(hero_qty) <= 0:
+                return {'ok': False, 'quote': None, 'lines': [], 'total': 0.0, 'message': 'Hero quantity must be greater than zero.'}
+            final_hero_qty = float(hero_qty)
+            final_accessories = "None"
+        elif mode_int == 1:
+            if hero_qty is None or float(hero_qty) <= 0:
+                return {'ok': False, 'quote': None, 'lines': [], 'total': 0.0, 'message': 'Hero quantity must be greater than zero.'}
+            final_hero_qty = float(hero_qty)
+            cursor.execute(
+                sql_acc_base + " AND sc.sub_category_name IN (SELECT required_accessory FROM requirements WHERE category = ?)",
+                (item['category'], item['brand'], acc_sub, item['category']),
+            )
+            for acc_row in cursor.fetchall():
+                acc = dict(acc_row)
+                cursor.execute(
+                    "SELECT quantity_multiplier FROM requirements WHERE category = ? AND required_accessory = ?",
+                    (item['category'], acc['sub_category']),
+                )
+                mult_row = cursor.fetchone()
+                acc['quantity_multiplier'] = float(mult_row['quantity_multiplier']) if mult_row else 0.0
+                if acc['quantity_multiplier'] > 0:
+                    final_accessories.append(acc)
+        elif mode_int == 2:
+            est = estimators.get_estimator(item['category'])
+            if not est:
+                return {
+                    'ok': False, 'quote': None, 'lines': [], 'total': 0.0,
+                    'message': f"No site-specific estimator registered for '{item['category']}'.",
+                }
+            final_hero_qty, site_mults = est.estimate(site_specs or {})
+            if final_hero_qty <= 0:
+                return {'ok': False, 'quote': None, 'lines': [], 'total': 0.0, 'message': 'Estimated quantity must be greater than zero.'}
+            cursor.execute(
+                sql_acc_base + " AND sc.sub_category_name != 'Hero'",
+                (item['category'], item['brand'], acc_sub),
+            )
+            for acc_row in cursor.fetchall():
+                acc = dict(acc_row)
+                acc['quantity_multiplier'] = float(site_mults.get(acc['sub_category'], 0.0))
+                if acc['quantity_multiplier'] > 0:
+                    final_accessories.append(acc)
+        else:  # mode_int == 3
+            if hero_qty is None or float(hero_qty) <= 0:
+                return {'ok': False, 'quote': None, 'lines': [], 'total': 0.0, 'message': 'Hero quantity must be greater than zero.'}
+            final_hero_qty = float(hero_qty)
+            counts_map = {str(k): float(v) for k, v in (custom_counts or {}).items()}
+            cursor.execute(
+                sql_acc_base + " AND sc.sub_category_name != 'Hero'",
+                (item['category'], item['brand'], acc_sub),
+            )
+            for acc_row in cursor.fetchall():
+                acc = dict(acc_row)
+                qty_val = counts_map.get(str(acc['id']), 0.0)
+                if qty_val > 0:
+                    acc['quantity_multiplier'] = qty_val / final_hero_qty
+                    final_accessories.append(acc)
+
+        warnings = rebuild_stock_warnings(item, final_hero_qty, final_accessories)
+        quote_payload = {
+            'hero': item,
+            'quantity': final_hero_qty,
+            'accessories': final_accessories,
+            'warnings': warnings,
+        }
+        lines = quote_to_cart_lines(quote_payload)
+        total = round(sum(float(ln['price']) * float(ln['quantity']) for ln in lines), 2)
+        return {'ok': True, 'quote': quote_payload, 'lines': lines, 'total': total, 'message': 'Quote package built.'}
+    except (TypeError, ValueError) as e:
+        return {'ok': False, 'quote': None, 'lines': [], 'total': 0.0, 'message': f"Invalid numeric value: {e}"}
+    except sqlite3.Error as e:
+        return {'ok': False, 'quote': None, 'lines': [], 'total': 0.0, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+

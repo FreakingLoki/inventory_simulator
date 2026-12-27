@@ -1047,3 +1047,206 @@ def auditing_menu():
                 break
             case _:
                 print("Invalid selection.")
+
+
+# =============================================================================
+# PURE JSON-SERIALIZABLE SERVICE LAYER (ZERO CLI I/O)
+# =============================================================================
+
+def get_audit_summary_data():
+    """Return JSON-serializable cycle count accuracy, shrinkage, and ledger metrics."""
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+
+        cursor.execute("""
+            SELECT
+                COALESCE(SUM(CASE WHEN status = 'OPEN' THEN 1 ELSE 0 END), 0) AS open_books,
+                COALESCE(SUM(CASE WHEN status = 'COMPLETED' THEN 1 ELSE 0 END), 0) AS completed_books,
+                COALESCE(SUM(CASE WHEN status = 'CANCELLED' THEN 1 ELSE 0 END), 0) AS cancelled_books
+            FROM cycle_count_books
+        """)
+        book_stats = dict(cursor.fetchone())
+
+        cursor.execute("""
+            SELECT
+                COUNT(*) AS total_counted,
+                COALESCE(SUM(CASE WHEN variance = 0 THEN 1 ELSE 0 END), 0) AS exact_matches,
+                COALESCE(SUM(CASE WHEN variance > 0 THEN variance ELSE 0 END), 0) AS surplus_units,
+                COALESCE(SUM(CASE WHEN variance > 0 THEN variance * COALESCE(unit_landed_cost, 0.0) ELSE 0.0 END), 0.0) AS surplus_dollars,
+                COALESCE(SUM(CASE WHEN variance < 0 THEN ABS(variance) ELSE 0 END), 0) AS shrink_units,
+                COALESCE(SUM(CASE WHEN variance < 0 THEN ABS(variance) * COALESCE(unit_landed_cost, 0.0) ELSE 0.0 END), 0.0) AS shrink_dollars
+            FROM cycle_count_items
+            WHERE counted_qty IS NOT NULL
+        """)
+        item_stats = dict(cursor.fetchone())
+
+        cursor.execute("""
+            SELECT transaction_type, COUNT(*) AS txn_count, COALESCE(SUM(quantity_delta), 0) AS net_units
+            FROM inventory_transactions
+            GROUP BY transaction_type
+            ORDER BY transaction_type ASC
+        """)
+        ledger_stats = [dict(r) for r in cursor.fetchall()]
+
+        total_counted = int(item_stats['total_counted'] or 0)
+        exact_matches = int(item_stats['exact_matches'] or 0)
+        surplus_dollars = round(float(item_stats['surplus_dollars'] or 0.0), 2)
+        shrink_dollars = round(float(item_stats['shrink_dollars'] or 0.0), 2)
+
+        return {
+            'open_books': int(book_stats['open_books'] or 0),
+            'completed_books': int(book_stats['completed_books'] or 0),
+            'cancelled_books': int(book_stats['cancelled_books'] or 0),
+            'total_counted': total_counted,
+            'exact_matches': exact_matches,
+            'accuracy_pct': round((exact_matches / total_counted) * 100.0, 1) if total_counted > 0 else 0.0,
+            'surplus_units': int(item_stats['surplus_units'] or 0),
+            'surplus_dollars': surplus_dollars,
+            'shrinkage_units': int(item_stats['shrink_units'] or 0),
+            'shrinkage_dollars': shrink_dollars,
+            'net_variance_dollars': round(surplus_dollars - shrink_dollars, 2),
+            'ledger_breakdown': ledger_stats,
+        }
+    except sqlite3.Error:
+        return {
+            'open_books': 0, 'completed_books': 0, 'cancelled_books': 0,
+            'total_counted': 0, 'exact_matches': 0, 'accuracy_pct': 0.0,
+            'surplus_units': 0, 'surplus_dollars': 0.0,
+            'shrinkage_units': 0, 'shrinkage_dollars': 0.0,
+            'net_variance_dollars': 0.0, 'ledger_breakdown': [],
+        }
+    finally:
+        if connection:
+            connection.close()
+
+
+def record_book_counts(book_id, counts, performed_by=None):
+    """
+    Reconcile one or more physical SKU counts on an OPEN Cycle Count Book atomically.
+
+    Args:
+        book_id (int | str): Target Cycle Count Book ID.
+        counts (list[dict]): `[{'product_id': int, 'counted_qty': int}, ...]`.
+        performed_by (str | None): Explicit operator username for attribution.
+    """
+    try:
+        target_id = int(book_id)
+    except (TypeError, ValueError):
+        return {'ok': False, 'message': 'Invalid Book ID.'}
+    if not counts:
+        return {'ok': False, 'message': 'At least one SKU count is required.'}
+
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        cursor.execute("SELECT * FROM cycle_count_books WHERE book_id = ?", (target_id,))
+        book = cursor.fetchone()
+        if not book:
+            return {'ok': False, 'message': f"Cycle Count Book #{target_id} not found."}
+        if book['status'] != 'OPEN':
+            return {'ok': False, 'message': f"Book #{target_id} is '{book['status']}' and cannot be counted."}
+
+        cursor.execute(
+            "SELECT book_item_id, product_id FROM cycle_count_items WHERE book_id = ? AND counted_qty IS NULL",
+            (target_id,),
+        )
+        pending_map = {int(r['product_id']): int(r['book_item_id']) for r in cursor.fetchall()}
+        if not pending_map:
+            return {'ok': False, 'message': f"Book #{target_id} has no remaining uncounted items."}
+
+        recorded = 0
+        exact = 0
+        net_var_dollars = 0.0
+        warnings = []
+
+        for entry in counts:
+            try:
+                pid = int(entry['product_id'])
+                raw_qty = entry['counted_qty']
+                if isinstance(raw_qty, bool):
+                    raise ValueError
+                qty = int(raw_qty)
+            except (KeyError, TypeError, ValueError):
+                return {'ok': False, 'message': 'Invalid count entry specification.'}
+            if qty < 0:
+                return {'ok': False, 'message': f"Physical count for Product #{pid} cannot be negative."}
+            if pid not in pending_map:
+                return {'ok': False, 'message': f"Product #{pid} is not an uncounted item on Book #{target_id}."}
+
+            cursor.execute("""
+                SELECT i.quantity_on_hand, i.quantity_allocated, p.base_cost, p.avg_freight_cost
+                FROM inventory_status i
+                JOIN products p ON i.product_id = p.product_id
+                WHERE i.product_id = ?
+            """, (pid,))
+            live = cursor.fetchone()
+            live_on_hand = int(live['quantity_on_hand'] or 0)
+            live_alloc = int(live['quantity_allocated'] or 0)
+            landed_cost = round(float(live['base_cost'] or 0.0) + float(live['avg_freight_cost'] or 0.0), 2)
+            variance = qty - live_on_hand
+            counted_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+            cursor.execute("""
+                UPDATE cycle_count_items
+                SET expected_qty = ?, counted_qty = ?, variance = ?, unit_landed_cost = ?, counted_at = ?
+                WHERE book_item_id = ?
+            """, (live_on_hand, qty, variance, landed_cost, counted_at, pending_map[pid]))
+
+            if qty < live_alloc:
+                warnings.append(f"SKU #{pid} count ({qty}) is below allocated stock ({live_alloc}).")
+
+            if variance != 0:
+                cursor.execute(
+                    "UPDATE inventory_status SET quantity_on_hand = ? WHERE product_id = ?",
+                    (qty, pid),
+                )
+                log_inventory_transaction(
+                    cursor, pid, 'BOOK_COUNT', variance, live_on_hand, qty,
+                    reference_id=f"BOOK-{target_id}",
+                    notes=f"Cycle count book '{book['book_name']}'",
+                    performed_by=performed_by,
+                )
+            else:
+                exact += 1
+
+            recorded += 1
+            net_var_dollars += variance * landed_cost
+
+        cursor.execute(
+            "SELECT COUNT(*) FROM cycle_count_items WHERE book_id = ? AND counted_qty IS NULL",
+            (target_id,),
+        )
+        remaining = int(cursor.fetchone()[0])
+        new_status = 'OPEN'
+        if remaining == 0:
+            new_status = 'COMPLETED'
+            completed_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            cursor.execute(
+                "UPDATE cycle_count_books SET status = 'COMPLETED', completed_at = ? WHERE book_id = ?",
+                (completed_at, target_id),
+            )
+
+        connection.commit()
+        return {
+            'ok': True,
+            'book_id': target_id,
+            'status': new_status,
+            'recorded_count': recorded,
+            'exact_matches': exact,
+            'remaining_items': remaining,
+            'accuracy_pct': round((exact / recorded) * 100.0, 1) if recorded else 0.0,
+            'net_variance_dollars': round(net_var_dollars, 2),
+            'warnings': warnings,
+            'message': f"Recorded {recorded} count(s) on Book #{target_id} (Status: {new_status}).",
+        }
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+
