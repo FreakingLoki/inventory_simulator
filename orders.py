@@ -373,7 +373,7 @@ def handle_cart_actions(cart, customer=None):
     """
     Interactive multi-line quote/order builder allowing standalone SKUs and estimator packages.
 
-    Supports mixing any catalog items (e.g., ceiling tiles, spray foam, corrugated panels)
+    Supports mixing any catalog items (e.g., siding, roofing, spray foam, corrugated panels)
     with full kit/site-estimated packages on one invoice, enforcing customer credit,
     aggregated ATP feasibility, and push-date confirmation before submission.
 

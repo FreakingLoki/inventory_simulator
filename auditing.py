@@ -1122,12 +1122,17 @@ def get_audit_summary_data(start_date=None, end_date=None, period=None, as_of_da
         surplus_dollars = round(float(item_stats['surplus_dollars'] or 0.0), 2)
         shrink_dollars = round(float(item_stats['shrink_dollars'] or 0.0), 2)
 
+        open_books = int(book_stats['open_books'] or 0)
+        completed_books = int(book_stats['completed_books'] or 0)
+        cancelled_books = int(book_stats['cancelled_books'] or 0)
+
         result = {
             'period': (period or 'all').strip().lower(),
             'date_range': {'start_date': start_date, 'end_date': end_date},
-            'open_books': int(book_stats['open_books'] or 0),
-            'completed_books': int(book_stats['completed_books'] or 0),
-            'cancelled_books': int(book_stats['cancelled_books'] or 0),
+            'open_books': open_books,
+            'completed_books': completed_books,
+            'cancelled_books': cancelled_books,
+            'total_books': open_books + completed_books + cancelled_books,
             'total_counted': total_counted,
             'exact_matches': exact_matches,
             'accuracy_pct': accuracy,
@@ -1164,7 +1169,7 @@ def get_audit_summary_data(start_date=None, end_date=None, period=None, as_of_da
         return {
             'period': (period or 'all').strip().lower(),
             'date_range': {'start_date': start_date, 'end_date': end_date},
-            'open_books': 0, 'completed_books': 0, 'cancelled_books': 0,
+            'open_books': 0, 'completed_books': 0, 'cancelled_books': 0, 'total_books': 0,
             'total_counted': 0, 'exact_matches': 0, 'accuracy_pct': 0.0,
             'surplus_units': 0, 'surplus_dollars': 0.0,
             'shrinkage_units': 0, 'shrinkage_dollars': 0.0,

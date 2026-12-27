@@ -1098,7 +1098,7 @@ def get_product_uom_options(product_row):
 
     Always allows the product's base `unit` (`conversion_to_base=1.0`). Adds
     common building-supply conversion alternatives and explicitly flags
-    disallowed units (e.g., selling `'Ceiling Tiles'` by individual `'Piece'`
+    disallowed units (e.g., selling carton-packaged items by individual `'Piece'`
     when sold strictly by `'Carton'`) so UIs can grey them out with reasons.
     """
     base_unit = str(product_row.get('unit') or 'Unit').strip()
@@ -1110,7 +1110,7 @@ def get_product_uom_options(product_row):
     base_lower = base_unit.lower()
     candidates = [{'unit': base_unit, 'conversion_to_base': 1.0, 'default_allowed': True, 'reason': ''}]
 
-    if base_lower == 'carton' or 'ceiling' in cat:
+    if base_lower == 'carton':
         candidates.append({
             'unit': 'Piece', 'conversion_to_base': 1.0, 'default_allowed': False,
             'reason': 'Sold by full carton only — individual pieces not permitted.',

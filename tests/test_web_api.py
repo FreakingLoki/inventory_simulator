@@ -295,9 +295,9 @@ def test_manager_rbac_department_kpis_passwords_uom_and_capacity(mock_db):
         win = analytics.resolve_period_window(per, as_of_date='2026-12-27')
         assert len(win) == 4
 
-    # Dynamic UOM rules (Carton-only Ceiling Tiles flags Piece disallowed)
+    # Dynamic UOM rules (Carton-only items flag Piece disallowed)
     tile_opts = quotes.get_product_uom_options({
-        'unit': 'Carton', 'category_name': 'Ceiling Tiles', 'units_per_pallet': 24, 'allowed_units': 'Carton',
+        'unit': 'Carton', 'category_name': 'Fasteners', 'units_per_pallet': 24, 'allowed_units': 'Carton',
     })
     assert next(o for o in tile_opts if o['unit'] == 'Carton')['allowed'] is True
     assert next(o for o in tile_opts if o['unit'] == 'Piece')['allowed'] is False
@@ -305,10 +305,15 @@ def test_manager_rbac_department_kpis_passwords_uom_and_capacity(mock_db):
     # Mode 3 compatible accessories endpoint
     assert client.get('/api/quotes/products/100001/accessories', headers=smgr_hdr).status_code == 200
 
-    # Warehouse capacity >100% overflow detection & bin search
+    # Warehouse capacity horizon filters ('day', 'week', 'month', 'all') + invalid guard + >100% overflow
     warehouse.create_location('MAIN', 'FL1', 'DRY', 'A', '1', 'L1', 'Pick', 2)
     warehouse.assign_product_to_location(100001, 'MAIN-FL1-DRY-A-1-L1', is_primary_pick=True)
-    cap = client.get('/api/warehouse/capacity', headers=wmgr_hdr).json()
+    for hz in ('day', 'week', 'month', 'all'):
+        hz_resp = client.get(f'/api/warehouse/capacity?horizon={hz}', headers=wmgr_hdr)
+        assert hz_resp.status_code == 200
+        assert hz_resp.json()['horizon'] == hz
+    assert client.get('/api/warehouse/capacity?horizon=century', headers=wmgr_hdr).status_code == 400
+    cap = client.get('/api/warehouse/capacity?horizon=all', headers=wmgr_hdr).json()
     assert cap['total_bins'] == 1
     assert cap['over_bin_capacity'] is True
     assert cap['projected_bin_occupancy_pct'] > 100
@@ -319,3 +324,8 @@ def test_manager_rbac_department_kpis_passwords_uom_and_capacity(mock_db):
     assert seed_res1['already_seeded'] is False
     seed_res2 = seed_demo_activity.seed_demo_data(as_of_date='2026-12-27')
     assert seed_res2['already_seeded'] is True
+
+    # Auditing summary includes total_books == open + completed + cancelled
+    aud_sum = client.get('/api/auditing/summary?period=all', headers=imgr_hdr).json()
+    assert aud_sum['total_books'] == aud_sum['open_books'] + aud_sum['completed_books'] + aud_sum['cancelled_books']
+    assert aud_sum['total_books'] >= 5

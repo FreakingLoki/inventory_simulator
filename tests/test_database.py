@@ -142,11 +142,11 @@ def test_initialize_local_database_preserves_custom_kit_rules(tmp_path, monkeypa
     conn = sqlite3.connect(db_path)
     conn.execute(
         "INSERT INTO requirements (category, required_accessory, quantity_multiplier) VALUES (?, ?, ?);",
-        ('Ceiling Tiles', 'Grid Kit', 0.5),
+        ('Decking', 'Hidden Fasteners', 0.5),
     )
     conn.execute(
         "INSERT INTO rules (category, color_matching_type) VALUES (?, ?);",
-        ('Ceiling Tiles', 'Ignore'),
+        ('Decking', 'Ignore'),
     )
     conn.commit()
     conn.close()
@@ -156,10 +156,10 @@ def test_initialize_local_database_preserves_custom_kit_rules(tmp_path, monkeypa
 
     conn = sqlite3.connect(db_path)
     custom_req = conn.execute(
-        "SELECT quantity_multiplier FROM requirements WHERE category = 'Ceiling Tiles' AND required_accessory = 'Grid Kit';"
+        "SELECT quantity_multiplier FROM requirements WHERE category = 'Decking' AND required_accessory = 'Hidden Fasteners';"
     ).fetchone()
     custom_rule = conn.execute(
-        "SELECT color_matching_type FROM rules WHERE category = 'Ceiling Tiles';"
+        "SELECT color_matching_type FROM rules WHERE category = 'Decking';"
     ).fetchone()
     conn.close()
 

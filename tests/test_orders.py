@@ -321,10 +321,10 @@ def test_handle_cart_actions_multi_item_checkout_and_editing(mock_db, capsys):
     """Verify `handle_cart_actions()` supports standalone + package items, editing, removal, and submit."""
     cursor = mock_db.cursor()
     cursor.executescript("""
-        INSERT INTO categories (category_id, category_name) VALUES (2, 'Ceiling Tiles');
-        INSERT INTO sub_categories (sub_category_id, category_id, sub_category_name) VALUES (2, 2, 'Tile');
+        INSERT INTO categories (category_id, category_name) VALUES (2, 'Corrugated Panels');
+        INSERT INTO sub_categories (sub_category_id, category_id, sub_category_name) VALUES (2, 2, 'Panel');
         INSERT INTO products (product_id, brand_id, sub_category_id, product_name, sub_type, unit, unit_price, base_cost, avg_freight_cost, units_per_pallet)
-        VALUES (200001, 1, 2, 'Acoustic Tile', 'White', 'Carton', 40.0, 22.0, 3.0, 24);
+        VALUES (200001, 1, 2, 'Clear Panel', 'Clear', 'Sheet', 40.0, 22.0, 3.0, 24);
         INSERT INTO inventory_status (product_id, quantity_on_hand, quantity_allocated, quantity_incoming, expected_restock_date)
         VALUES (200001, 30, 0, 0, NULL);
     """)
@@ -340,9 +340,9 @@ def test_handle_cart_actions_multi_item_checkout_and_editing(mock_db, capsys):
 
     inputs = [
         '05',            # Guard: cannot submit empty cart
-        '01', '200001', '4',  # Add standalone Acoustic Tile x4 ($160)
+        '01', '200001', '4',  # Add standalone Clear Panel x4 ($160)
         '02', '100001',       # Add Siding package x5 ($1,260) via mocked generate_quote
-        '03', '1', '6',       # Edit line 1 (Acoustic Tile) -> 6 ($240)
+        '03', '1', '6',       # Edit line 1 (Clear Panel) -> 6 ($240)
         '04', '2',            # Remove line 2 (Siding)
         '02', '100001',       # Re-add Siding package x5 ($1,260)
         '05',                 # Submit order (total = $1,500) -> Guest checkout
@@ -353,8 +353,8 @@ def test_handle_cart_actions_multi_item_checkout_and_editing(mock_db, capsys):
 
     out = capsys.readouterr().out
     assert "Cannot submit an empty cart" in out
-    assert "Added 4 Carton of Acoustic Tile" in out
-    assert "Updated Acoustic Tile to 6" in out
+    assert "Added 4 Sheet of Clear Panel" in out
+    assert "Updated Clear Panel to 6" in out
     assert "Removed Double-4 Siding" in out
     assert "Invoice #1001 successfully logged" in out
 

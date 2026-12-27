@@ -304,32 +304,32 @@ def test_kit_rules_crud_display_and_menu(mock_db, capsys):
     """Verify persistent SQLite Kit/BOM CRUD helpers, validation guards, display, and menu routing."""
     # Validation guards
     assert quotes.upsert_kit_rule('', 'J-Channel', 1.0) is False
-    assert quotes.upsert_kit_rule('Ceiling Tiles', 'Grid Kit', 0) is False
-    assert quotes.upsert_kit_rule('Ceiling Tiles', 'Grid Kit', 'bad') is False
+    assert quotes.upsert_kit_rule('Decking', 'Fastener Kit', 0) is False
+    assert quotes.upsert_kit_rule('Decking', 'Fastener Kit', 'bad') is False
     assert quotes.set_category_matching_rule('', 'Optional') is False
-    assert quotes.set_category_matching_rule('Ceiling Tiles', 'InvalidPolicy') is False
+    assert quotes.set_category_matching_rule('Decking', 'InvalidPolicy') is False
 
     # Insert, update (case-insensitive), query, and display
-    assert quotes.upsert_kit_rule('Ceiling Tiles', 'Grid Kit', 0.5) is True
-    assert quotes.upsert_kit_rule('ceiling tiles', 'grid kit', 0.75) is True
-    assert quotes.set_category_matching_rule('Ceiling Tiles', 'ignore') is True
-    assert quotes.set_category_matching_rule('Ceiling Tiles', 'optional') is True
+    assert quotes.upsert_kit_rule('Decking', 'Fastener Kit', 0.5) is True
+    assert quotes.upsert_kit_rule('decking', 'fastener kit', 0.75) is True
+    assert quotes.set_category_matching_rule('Decking', 'ignore') is True
+    assert quotes.set_category_matching_rule('Decking', 'optional') is True
 
-    kits, rules = quotes.get_category_kit_rules('ceiling tiles')
+    kits, rules = quotes.get_category_kit_rules('decking')
     assert len(kits) == 1
     assert kits[0]['quantity_multiplier'] == 0.75
-    assert rules == {'Ceiling Tiles': 'Optional'}
+    assert rules == {'Decking': 'Optional'}
 
     quotes.display_kit_rules()
     out = capsys.readouterr().out
-    assert "Ceiling Tiles" in out
-    assert "Grid Kit" in out
+    assert "Decking" in out
+    assert "Fastener Kit" in out
     assert "Registered" in out
     assert "None (BOM/Custom)" in out
 
     # Delete existing and missing rules
-    assert quotes.delete_kit_rule('Ceiling Tiles', 'Grid Kit') is True
-    assert quotes.delete_kit_rule('Ceiling Tiles', 'Grid Kit') is False
+    assert quotes.delete_kit_rule('Decking', 'Fastener Kit') is True
+    assert quotes.delete_kit_rule('Decking', 'Fastener Kit') is False
 
     # Interactive submenu flows (view, upsert, delete, matching rule, invalid, return)
     menu_inputs = [

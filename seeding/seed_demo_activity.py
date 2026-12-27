@@ -4,7 +4,6 @@ Idempotent Rich Demo Activity Seeder for Testing & Portfolio Demonstrations.
 Populates realistic multi-period operational activity spanning prior year
 through today (`daily`, `weekly`, `monthly`, `quarterly`, `fiscal_year`, `yoy`):
   - Demo role accounts across all 8 non-admin roles (password: `demo1234`)
-  - A `Ceiling Tiles` SKU sold strictly by `Carton` (`allowed_units='Carton'`)
   - 15+ customers and 25+ payments across 2025 and 2026
   - 40+ historical `SHIPPED` orders + 8 open `ALLOCATED` fulfillment orders
   - 10+ vendor Purchase Orders (`RECEIVED`, `PARTIAL`, `OPEN`, `CANCELLED`)
@@ -63,56 +62,6 @@ def _iso_days_ago(days, ref=None):
     return (base - timedelta(days=days)).strftime('%Y-%m-%d')
 
 
-def _ensure_ceiling_tile_sku(cursor):
-    """Ensure a Ceiling Tiles SKU sold strictly by Carton exists for UOM testing."""
-    cursor.execute("SELECT product_id FROM products WHERE product_name = 'Acoustic Ceiling Tile 2x4'")
-    row = cursor.fetchone()
-    if row:
-        return int(row[0])
-
-    cursor.execute("SELECT brand_id FROM brands ORDER BY brand_id ASC LIMIT 1")
-    brand_row = cursor.fetchone()
-    brand_id = int(brand_row[0]) if brand_row else 1
-
-    cursor.execute("SELECT category_id FROM categories WHERE LOWER(category_name) = 'ceiling tiles'")
-    cat = cursor.fetchone()
-    if cat:
-        cat_id = int(cat[0])
-    else:
-        cursor.execute("INSERT INTO categories (category_name) VALUES ('Ceiling Tiles')")
-        cat_id = int(cursor.lastrowid)
-
-    cursor.execute(
-        "SELECT sub_category_id FROM sub_categories WHERE category_id = ? AND LOWER(sub_category_name) = 'hero'",
-        (cat_id,),
-    )
-    sc = cursor.fetchone()
-    if sc:
-        sc_id = int(sc[0])
-    else:
-        cursor.execute("INSERT INTO sub_categories (category_id, sub_category_name) VALUES (?, 'Hero')", (cat_id,))
-        sc_id = int(cursor.lastrowid)
-
-    cursor.execute("SELECT MAX(product_id) FROM products")
-    new_pid = int(cursor.fetchone()[0] or 100000) + 1
-    cursor.execute("""
-        INSERT INTO products (
-            product_id, brand_id, sub_category_id, product_name, sub_type,
-            unit, allowed_units, unit_price, base_cost, avg_freight_cost, units_per_pallet
-        )
-        VALUES (?, ?, ?, 'Acoustic Ceiling Tile 2x4', 'White (16 pcs/ctn)', 'Carton', 'Carton', 74.50, 42.00, 4.50, 24)
-    """, (new_pid, brand_id, sc_id))
-    cursor.execute("""
-        INSERT INTO inventory_status (
-            product_id, quantity_on_hand, quantity_allocated,
-            quantity_incoming, expected_restock_date, reorder_point
-        )
-        VALUES (?, 68, 0, 48, ?, 25)
-    """, (new_pid, (datetime.now() + timedelta(days=10)).strftime('%Y-%m-%d')))
-    cursor.execute("INSERT OR IGNORE INTO rules (category, color_matching_type) VALUES ('Ceiling Tiles', 'Ignore')")
-    return new_pid
-
-
 def seed_demo_data(as_of_date=None):
     """Populate rich multi-period demo users, customers, orders, POs, and audits idempotently."""
     database.initialize_local_database()
@@ -136,8 +85,6 @@ def seed_demo_data(as_of_date=None):
             conn.commit()
             print(f"Demo activity already present (added {users_added} new user(s)).")
             return {'already_seeded': True, 'users_added': users_added}
-
-        tile_pid = _ensure_ceiling_tile_sku(cursor)
 
         # Ensure Guest #0 exists
         cursor.execute(
@@ -175,16 +122,6 @@ def seed_demo_data(as_of_date=None):
         if not sample_prods:
             conn.commit()
             return {'already_seeded': False, 'users_added': users_added}
-
-        # Guarantee tile_pid is in sample list for visible orders
-        tile_row = cursor.execute("""
-            SELECT p.product_id, p.brand_id, p.unit_price, p.base_cost, p.avg_freight_cost,
-                   i.quantity_on_hand, i.quantity_allocated
-            FROM products p JOIN inventory_status i ON p.product_id = i.product_id
-            WHERE p.product_id = ?
-        """, (tile_pid,)).fetchone()
-        if tile_row and all(p['product_id'] != tile_pid for p in sample_prods):
-            sample_prods.insert(0, dict(tile_row))
 
         # 3. Payments spanning prior year (2025) through today
         payment_offsets = [0, 0, 2, 5, 9, 14, 21, 35, 48, 65, 92, 130, 175, 210, 260, 310, 365, 380, 410, 445, 490, 520, 560, 600, 640]
@@ -322,7 +259,7 @@ def seed_demo_data(as_of_date=None):
             for p_idx, prod in enumerate(picks):
                 if status == 'COMPLETED':
                     expected = int(prod['quantity_on_hand'] or 20)
-                    var = 0 if p_idx % 3 != 0 else rng.choice([-3, -2, 2, 4])
+                    var = rng.choice([-2, 3]) if (p_idx == 0 and 'Annual' not in bname) or (p_idx == 7) else 0
                     counted = max(0, expected + var)
                     landed = round(float(prod['base_cost'] or 20.0) + float(prod['avg_freight_cost'] or 2.0), 2)
                     cursor.execute("""

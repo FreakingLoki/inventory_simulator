@@ -723,8 +723,14 @@ def api_set_reorder_point(
 # =============================================================================
 
 @app.get('/api/warehouse/capacity')
-def api_warehouse_capacity(user: dict = Depends(require_permissions('WAREHOUSE_KPI'))):
-    return warehouse.get_warehouse_capacity_summary()
+def api_warehouse_capacity(
+    horizon: str = 'month',
+    user: dict = Depends(require_permissions('WAREHOUSE_KPI')),
+):
+    try:
+        return warehouse.get_warehouse_capacity_summary(horizon=horizon)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.get('/api/warehouse/locations')

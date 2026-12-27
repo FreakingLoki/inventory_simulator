@@ -46,7 +46,7 @@ without risking data redundancy or update anomalies.
 
 ### Precision Quoting & Multi-Line Order Cart
 The quoting and order-entry engine decouples category-specific estimation from core invoice logic so distributors can
-sell standalone SKUs (e.g., spray foam, ceiling tiles, corrugated roofing) and full estimated job packages on the same
+sell standalone SKUs (e.g., spray foam, corrugated roofing, specialty trim) and full estimated job packages on the same
 invoice:
 - **Multi-Line Order Cart (`orders.py`, `quotes.py`):** Combine any mix of standalone SKUs and kit/site-estimated
 packages in one cart with automatic duplicate-SKU merging, live line-item editing/removal, and cart-wide
@@ -322,11 +322,29 @@ order cancellations completely reversible.
 
 ## Planned Future Features
 
-### Advanced Inventory Control Tools
-Purchase Order generation, threshold-based replenishment, physical bin capacity tracking, geographically sorted Pick
-Tickets, Cycle Count Books, and the FastAPI Web Application are now built. Next on the roadmap is seasonal space
-reallocation on top of the warehouse mapping layer, allowing staff to shift bin allocations dynamically as seasonal
-demand changes.
+### Visual Accessibility & Theme Settings
+User-configurable dark theme, high-contrast mode, and colorblindness-safe palettes persisted per operator profile.
+
+### Dynamic Category Estimator Builder
+A UI-driven formula builder layered on top of `estimators.py`'s Strategy + Registry pattern so managers can add, edit,
+and remove category-specific site calculators dynamically whenever product categories are added or retired—without code changes.
+
+### Smart Demand Forecasting & Long-Range Capacity Prediction
+Combining historical sales velocity, seasonality, and incoming freight schedules to forecast inventory depletion and
+warehouse space utilization beyond the current 1-day / 7-day / 30-day projection windows (paired with seasonal space
+reallocation).
+
+### Customer Service & CRM Profile Module
+A dedicated Customer Service tab managing delivery/billing addresses, contact names, phone/fax numbers, email addresses,
+and **tokenized** payment methods on file (credit card / ACH payment processor tokens — never raw card or account numbers).
+
+### Multi-Supplier Purchasing (`product_vendors`)
+Mapping catalog SKUs to multiple vendor suppliers and supporting non-inventory expense POs alongside vendor-switching workflows.
+
+### Enterprise Data Security, Encryption, IT Backups & Password Lifecycle
+Migrating from a local SQLite file to a server-backed database (e.g., PostgreSQL with TLS in transit, disk/at-rest
+encryption or SQLCipher, and envelope encryption for PII), IT-managed automated encrypted backup & restore pipelines,
+and realistic employee password expiry/reset cycles backed by IT/Manager-editable employee email and phone profiles.
 
 ### Commercial & Portfolio Polish
 Soft-delete (`is_active`) archiving for products and customers, automated GitHub Actions CI, and configurable company

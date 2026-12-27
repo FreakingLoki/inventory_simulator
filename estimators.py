@@ -5,7 +5,7 @@ Decouples category-specific job-site material calculations from the quoting
 engine (`quotes.py`) using a Strategy + Registry pattern. Each estimator
 separates interactive CLI measurement collection (`prompt_specs()`) from pure,
 UI-agnostic estimation math (`estimate(specs, hero_qty=None)`), allowing new
-product categories (e.g., Ceiling Tiles, Metal Roofing, Decking) to plug in
+product categories (e.g., Metal Roofing, Decking, Gutters) to plug in
 without modifying `quotes.py`.
 """
 

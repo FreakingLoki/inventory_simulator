@@ -653,14 +653,33 @@ def get_locations(filter_mode='all', aisle=None, room=None, search=None):
             connection.close()
 
 
-def get_warehouse_capacity_summary():
+def get_warehouse_capacity_summary(horizon='month', as_of_date=None):
     """
     Compute current warehouse bin/pallet utilization AND projected occupancy after incoming POs.
+
+    Filters the incoming PO pipeline by `horizon`:
+      - `'day'`: expected deliveries within the next 1 day
+      - `'week'`: expected deliveries within the next 7 days
+      - `'month'`: expected deliveries within the next 30 days (default)
+      - `'all'`: all open incoming POs regardless of ETA
 
     Allows capacity to exceed 100% (`over_bin_capacity` / `over_pallet_capacity`)
     so warehouse and fulfillment managers spot overflow risk before trucks arrive.
     """
     import math
+    from datetime import datetime, timedelta
+
+    key = (horizon or 'month').strip().lower()
+    horizon_days = {'day': 1, 'week': 7, 'month': 30, 'all': None}
+    if key not in horizon_days:
+        raise ValueError(f"Invalid horizon '{horizon}'. Choose day, week, month, or all.")
+
+    ref = datetime.strptime(as_of_date, '%Y-%m-%d') if as_of_date else datetime.now()
+    cutoff_date = (
+        (ref + timedelta(days=horizon_days[key])).strftime('%Y-%m-%d')
+        if horizon_days[key] is not None
+        else None
+    )
 
     connection = None
     try:
@@ -686,9 +705,47 @@ def get_warehouse_capacity_summary():
 
         avg_pallets_per_bin = (total_pallet_cap / total_bins) if total_bins > 0 else 2.0
 
-        # Estimate current pallets used from physical on-hand stock / units_per_pallet
+        # Identify SKUs backed by open PO lines so we avoid double-counting scalar inventory_status.quantity_incoming
         cursor.execute("""
-            SELECT p.units_per_pallet, i.quantity_on_hand, i.quantity_incoming
+            SELECT DISTINCT pi.product_id
+            FROM po_items pi
+            JOIN purchase_orders po ON pi.po_number = po.po_number
+            WHERE po.status IN ('OPEN', 'PARTIAL') AND pi.quantity_ordered > pi.quantity_received
+        """)
+        po_tracked_pids = {int(r[0]) for r in cursor.fetchall()}
+
+        if cutoff_date:
+            cursor.execute("""
+                SELECT pi.product_id, SUM(pi.quantity_ordered - pi.quantity_received) AS rem_qty
+                FROM po_items pi
+                JOIN purchase_orders po ON pi.po_number = po.po_number
+                WHERE po.status IN ('OPEN', 'PARTIAL')
+                  AND pi.quantity_ordered > pi.quantity_received
+                  AND po.expected_delivery_date <= ?
+                GROUP BY pi.product_id
+            """, (cutoff_date,))
+            po_incoming_by_pid = {int(r['product_id']): int(r['rem_qty'] or 0) for r in cursor.fetchall()}
+            cursor.execute(
+                "SELECT COUNT(*) FROM purchase_orders WHERE status IN ('OPEN', 'PARTIAL') AND expected_delivery_date <= ?",
+                (cutoff_date,),
+            )
+            active_po_count = int(cursor.fetchone()[0])
+        else:
+            cursor.execute("""
+                SELECT pi.product_id, SUM(pi.quantity_ordered - pi.quantity_received) AS rem_qty
+                FROM po_items pi
+                JOIN purchase_orders po ON pi.po_number = po.po_number
+                WHERE po.status IN ('OPEN', 'PARTIAL') AND pi.quantity_ordered > pi.quantity_received
+                GROUP BY pi.product_id
+            """)
+            po_incoming_by_pid = {int(r['product_id']): int(r['rem_qty'] or 0) for r in cursor.fetchall()}
+            cursor.execute("SELECT COUNT(*) FROM purchase_orders WHERE status IN ('OPEN', 'PARTIAL')")
+            active_po_count = int(cursor.fetchone()[0])
+
+        # Estimate current & horizon-scoped incoming pallets from stock / units_per_pallet
+        cursor.execute("""
+            SELECT p.product_id, p.units_per_pallet, i.quantity_on_hand,
+                   i.quantity_incoming, i.expected_restock_date
             FROM products p
             JOIN inventory_status i ON p.product_id = i.product_id
         """)
@@ -696,23 +753,25 @@ def get_warehouse_capacity_summary():
         incoming_units = 0
         incoming_pallets = 0.0
         for row in cursor.fetchall():
+            pid = int(row['product_id'])
             upp = int(row['units_per_pallet'] or 0)
+            divisor = float(upp) if upp > 0 else 20.0
             on_hand = int(row['quantity_on_hand'] or 0)
-            inc = int(row['quantity_incoming'] or 0)
-            incoming_units += max(0, inc)
-            if upp > 0:
-                if on_hand > 0:
-                    current_pallets += on_hand / upp
-                if inc > 0:
-                    incoming_pallets += inc / upp
-            else:
-                if on_hand > 0:
-                    current_pallets += on_hand / 20.0
-                if inc > 0:
-                    incoming_pallets += inc / 20.0
+            if on_hand > 0:
+                current_pallets += on_hand / divisor
 
-        cursor.execute("SELECT COUNT(*) FROM purchase_orders WHERE status IN ('OPEN', 'PARTIAL')")
-        active_po_count = int(cursor.fetchone()[0])
+            if pid in po_tracked_pids:
+                inc = po_incoming_by_pid.get(pid, 0)
+            else:
+                eta = row['expected_restock_date']
+                raw_inc = int(row['quantity_incoming'] or 0)
+                if cutoff_date is None or (eta and eta <= cutoff_date):
+                    inc = raw_inc
+                else:
+                    inc = 0
+            if inc > 0:
+                incoming_units += inc
+                incoming_pallets += inc / divisor
 
         cur_pallets_round = round(current_pallets, 1)
         inc_pallets_round = round(incoming_pallets, 1)
@@ -727,6 +786,8 @@ def get_warehouse_capacity_summary():
         proj_pallet_pct = round((proj_pallets / total_pallet_cap) * 100.0, 1) if total_pallet_cap > 0 else 0.0
 
         return {
+            'horizon': key,
+            'cutoff_date': cutoff_date,
             'total_bins': total_bins,
             'occupied_bins': occupied_bins,
             'empty_bins': empty_bins,
@@ -751,6 +812,7 @@ def get_warehouse_capacity_summary():
         }
     except sqlite3.Error:
         return {
+            'horizon': key, 'cutoff_date': cutoff_date,
             'total_bins': 0, 'occupied_bins': 0, 'empty_bins': 0,
             'empty_pick_bins': 0, 'empty_storage_bins': 0, 'bin_occupancy_pct': 0.0,
             'total_pallet_capacity': 0, 'current_pallets_used': 0.0, 'current_pallet_pct': 0.0,

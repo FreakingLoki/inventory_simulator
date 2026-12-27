@@ -4,7 +4,7 @@ Unit Tests for Pluggable Category Estimator Registry (`estimators.py`).
 Verifies pure `estimate()` math without CLI mocking across all 4 built-in
 estimators, case-insensitive registry lookups, invalid registration guards,
 unknown-category fallback behavior in `quotes.py`, and dynamic registration
-of custom category estimators (e.g., Ceiling Tiles).
+of custom category estimators (e.g., Metal Roofing).
 """
 
 import math
@@ -21,7 +21,7 @@ def test_registry_builtins_and_case_insensitive_lookup():
     ]
     assert estimators.has_estimator('siding') is True
     assert estimators.has_estimator('ROOFING') is True
-    assert estimators.has_estimator('Ceiling Tiles') is False
+    assert estimators.has_estimator('Metal Roofing') is False
     assert estimators.get_estimator('unknown') is None
     assert estimators.get_estimator('') is None
 
@@ -61,34 +61,34 @@ def test_pure_estimate_methods_without_cli():
 
 def test_register_custom_estimator_and_quotes_delegation(capsys):
     """Verify registering a new category estimator works seamlessly with `quotes.calculate_site_specific()`."""
-    class CeilingTileEstimator(estimators.BaseEstimator):
-        category_name = "Ceiling Tiles"
-        factors = {'sqft_per_carton': 64.0, 'grid_sqft_per_kit': 128.0}
+    class MetalRoofingEstimator(estimators.BaseEstimator):
+        category_name = "Metal Roofing"
+        factors = {'sqft_per_panel': 64.0, 'clip_sqft_per_box': 128.0}
 
         def prompt_specs(self):
-            return {'total_sqft': float(input("Total Ceiling SqFt: ") or 0)}
+            return {'total_sqft': float(input("Total Metal Roofing SqFt: ") or 0)}
 
         def estimate(self, specs, hero_qty=None):
             total_sqft = specs.get('total_sqft', 0)
             final_qty = hero_qty if hero_qty is not None else math.ceil(total_sqft / 64.0)
             if final_qty <= 0:
                 return 0, {}
-            return final_qty, {'Grid Kit': math.ceil(total_sqft / 128.0) / final_qty}
+            return final_qty, {'Fastener Box': math.ceil(total_sqft / 128.0) / final_qty}
 
     # Unknown category returns (0, {}) with helpful message
-    assert quotes.get_site_specs('Ceiling Tiles') == {}
-    assert quotes.calculate_site_specific('Ceiling Tiles', None) == (0, {})
+    assert quotes.get_site_specs('Metal Roofing') == {}
+    assert quotes.calculate_site_specific('Metal Roofing', None) == (0, {})
     assert "No site-specific estimator is registered" in capsys.readouterr().out
 
     # Register custom estimator, test through quotes.py, then clean up registry
-    key = 'ceiling tiles'
+    key = 'metal roofing'
     try:
-        estimators.register_estimator(CeilingTileEstimator())
-        assert estimators.has_estimator('Ceiling Tiles') is True
+        estimators.register_estimator(MetalRoofingEstimator())
+        assert estimators.has_estimator('Metal Roofing') is True
         with patch('builtins.input', side_effect=['256']):
-            qty, mults = quotes.calculate_site_specific('Ceiling Tiles', None)
+            qty, mults = quotes.calculate_site_specific('Metal Roofing', None)
         assert qty == 4
-        assert mults == {'Grid Kit': 0.5}
+        assert mults == {'Fastener Box': 0.5}
     finally:
         estimators.ESTIMATOR_REGISTRY.pop(key, None)
 

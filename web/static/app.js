@@ -19,8 +19,10 @@
     activeView: null,
     cart: [],
     catalogTab: 'products',
+    catalogPage: 1,
     purchasingTab: 'low-stock',
     warehouseFilter: 'all',
+    warehouseHorizon: 'month',
     auditTab: 'books',
     dashboardPeriod: 'all',
     ordersPeriod: 'all',
@@ -45,6 +47,12 @@
   const $ = (sel, root = document) => root.querySelector(sel);
   const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const money = (v) => `$${Number(v || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  const signedMoney = (v) => {
+    const n = Number(v || 0);
+    if (n > 0) return `<span style="color:#059669;">+${money(n)}</span>`;
+    if (n < 0) return `<span style="color:#dc2626;">-${money(Math.abs(n))}</span>`;
+    return '$0.00';
+  };
   const num = (v) => Number(v || 0).toLocaleString('en-US');
 
   function hasPerm(perm) {
@@ -391,7 +399,7 @@
         <div class="kpi-card">
           <div class="kpi-label">Cycle Count Accuracy</div>
           <div class="kpi-value">${kpis.cycle_count_accuracy_pct.toFixed(1)}%</div>
-          <div class="kpi-sub">Net variance: ${money(kpis.net_audit_variance_dollars)}</div>
+          <div class="kpi-sub">Net variance: ${signedMoney(kpis.net_audit_variance_dollars)}</div>
         </div>
       </div>
 
@@ -584,7 +592,7 @@
     const soloCombo = createSearchSelect({
       container: $('#q-solo-combo'),
       items: prodItems,
-      placeholder: 'Type SKU # or product description (e.g. "ceiling tile")...',
+      placeholder: 'Type SKU # or product description (e.g. "siding")...',
       initialValue: selectedSoloProduct ? String(selectedSoloProduct.product_id) : '',
       onSelect: (val, pick) => {
         selectedSoloProduct = pick ? pick.raw : null;
@@ -959,7 +967,7 @@
           <strong>Color / Sub-Type Matching Policies:</strong>
           <strong>Required</strong> = accessories must match the main item's color/spec (or be Universal);
           <strong>Optional</strong> = shows a contrasting color dropdown in Quote &amp; Cart (e.g., white siding with black trim);
-          <strong>Ignore</strong> = color/spec doesn't apply (e.g., insulation or ceiling tiles).
+          <strong>Ignore</strong> = color/spec doesn't apply (e.g., insulation or universal fasteners).
         </div>
         <div class="grid-2">
           <div class="card">
@@ -1026,22 +1034,33 @@
       }
     } else {
       const [products, hier] = await Promise.all([api('/api/catalog/products'), api('/api/catalog/hierarchy')]);
+      const PAGE_SIZE = 50;
       $('#view-content').innerHTML = `${tabsHtml}
         <div class="card">
           <div class="flex-between mb-2">
             <input id="cat-search" type="search" placeholder="Search SKU, name, brand, category..." style="max-width:320px;" />
-            <span class="muted sm">${products.length} SKU(s) &middot; ${canPrice ? 'Pricing unlocked (Manager/Admin)' : 'Pricing read-only'}</span>
+            <span id="cat-meta" class="muted sm"></span>
           </div>
           <div class="table-wrap"><table id="cat-table">
             <thead><tr><th>SKU</th><th>Category</th><th>Brand</th><th>Product</th><th class="text-right">Price</th><th class="text-right">Landed Cost</th><th class="text-right">OnHand / Avail / Incom</th>${(canEdit || canPrice) ? '<th>Actions</th>' : ''}</tr></thead>
             <tbody></tbody>
           </table></div>
+          <div id="cat-pager" class="flex-between mt-2"></div>
         </div>`;
 
       const paint = (q = '') => {
         const ql = q.toLowerCase();
         const filtered = products.filter((p) => !ql || `${p.product_id} ${p.product_name} ${p.sub_type} ${p.brand_name} ${p.category_name}`.toLowerCase().includes(ql));
-        $('#cat-table tbody').innerHTML = filtered.slice(0, 150).map((p) => `
+        const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+        if (state.catalogPage > totalPages) state.catalogPage = totalPages;
+        if (state.catalogPage < 1) state.catalogPage = 1;
+        const start = (state.catalogPage - 1) * PAGE_SIZE;
+        const pageRows = filtered.slice(start, start + PAGE_SIZE);
+        const showFrom = filtered.length ? start + 1 : 0;
+        const showTo = start + pageRows.length;
+        $('#cat-meta').textContent = `Showing ${showFrom}-${showTo} of ${filtered.length} SKU(s) · ${canPrice ? 'Pricing unlocked (Manager/Admin)' : 'Pricing read-only'}`;
+
+        $('#cat-table tbody').innerHTML = pageRows.length ? pageRows.map((p) => `
           <tr>
             <td><strong>#${p.product_id}</strong></td>
             <td>${esc(p.category_name)}</td>
@@ -1056,7 +1075,29 @@
               <button class="btn btn-outline btn-sm" data-cc="${p.product_id}">Count</button>
               <button class="btn btn-danger btn-sm" data-del="${p.product_id}">&times;</button>` : ''}
             </td>` : ''}
-          </tr>`).join('');
+          </tr>`).join('') : '<tr><td colspan="8" class="muted">No matching products found.</td></tr>';
+
+        const pagerBtns = [];
+        for (let i = 1; i <= totalPages; i++) {
+          if (totalPages <= 9 || i === 1 || i === totalPages || Math.abs(i - state.catalogPage) <= 1) {
+            pagerBtns.push(`<button type="button" class="btn ${i === state.catalogPage ? 'btn-primary' : 'btn-outline'} btn-sm" data-cpage="${i}">${i}</button>`);
+          } else if (pagerBtns[pagerBtns.length - 1] !== '...') {
+            pagerBtns.push('...');
+          }
+        }
+        $('#cat-pager').innerHTML = totalPages > 1 ? `
+          <span class="sm muted">Page ${state.catalogPage} of ${totalPages}</span>
+          <div class="flex">
+            <button type="button" class="btn btn-outline btn-sm" data-cpage="${state.catalogPage - 1}" ${state.catalogPage === 1 ? 'disabled' : ''}>Prev</button>
+            ${pagerBtns.map((b) => b === '...' ? '<span class="muted sm">...</span>' : b).join('')}
+            <button type="button" class="btn btn-outline btn-sm" data-cpage="${state.catalogPage + 1}" ${state.catalogPage === totalPages ? 'disabled' : ''}>Next</button>
+          </div>` : '';
+        $('#cat-pager').querySelectorAll('[data-cpage]').forEach((btn) => {
+          btn.onclick = () => {
+            state.catalogPage = Number(btn.dataset.cpage);
+            paint($('#cat-search').value);
+          };
+        });
         $('#cat-table').querySelectorAll('[data-price]').forEach((b) => {
           const p = products.find((x) => x.product_id == b.dataset.price);
           b.onclick = () => {
@@ -1133,7 +1174,7 @@
         });
       };
       paint();
-      $('#cat-search').oninput = (e) => paint(e.target.value);
+      $('#cat-search').oninput = (e) => { state.catalogPage = 1; paint(e.target.value); };
 
       if (canEdit) {
         $('#cat-add-btn').onclick = () => {
@@ -1342,17 +1383,21 @@
       <button class="btn btn-outline btn-sm" id="wh-putaway-btn">+ Putaway SKU</button>
       <button class="btn btn-primary btn-sm" id="wh-add-bin">+ New Bin</button>` : '';
 
-    const cap = canKpi ? await api('/api/warehouse/capacity') : null;
+    const cap = canKpi ? await api(`/api/warehouse/capacity?horizon=${state.warehouseHorizon}`) : null;
     const capColor = (pct) => pct > 100 ? '#dc2626' : (pct >= 85 ? '#d97706' : '#059669');
+    const horizonTabs = [['day', 'Next Day'], ['week', 'Next Week'], ['month', 'Next Month'], ['all', 'All Incoming']];
     const capHtml = cap ? `
       <div class="card">
         <div class="card-header">
           <h3 class="card-title">Warehouse Capacity &amp; Post-Receiving PO Projection</h3>
-          <span class="sm muted">${cap.active_po_count} active PO(s) incoming (+${num(cap.incoming_units)} units / +${cap.incoming_pallets} pallets)</span>
+          <span class="sm muted">${cap.active_po_count} PO(s) due${cap.cutoff_date ? ` by ${esc(cap.cutoff_date)}` : ''} (+${num(cap.incoming_units)} units / +${cap.incoming_pallets} pallets)</span>
+        </div>
+        <div class="period-bar">
+          ${horizonTabs.map(([k, lbl]) => `<button type="button" class="period-btn ${state.warehouseHorizon === k ? 'active' : ''}" data-whhz="${k}">${lbl}</button>`).join('')}
         </div>
         ${(cap.over_bin_capacity || cap.over_pallet_capacity) ? `
           <div class="alert alert-danger">
-            <strong>CAPACITY WARNING:</strong> Receiving all open incoming POs projects the warehouse <strong>PAST 100% CAPACITY</strong>
+            <strong>CAPACITY WARNING:</strong> Receiving incoming POs in this window projects the warehouse <strong>PAST 100% CAPACITY</strong>
             (Bins: ${cap.projected_bin_occupancy_pct}% / +${cap.overflow_bins} overflow bins &middot; Pallets: ${cap.projected_pallet_pct}% / +${cap.overflow_pallets} overflow pallets).
           </div>` : ''}
         <div class="cap-grid">
@@ -1435,6 +1480,9 @@
     $('#view-content').querySelectorAll('[data-wf]').forEach((b) => {
       b.onclick = () => { state.warehouseFilter = b.dataset.wf; renderWarehouse(); };
     });
+    $('#view-content').querySelectorAll('[data-whhz]').forEach((b) => {
+      b.onclick = () => { state.warehouseHorizon = b.dataset.whhz; renderWarehouse(); };
+    });
 
     if (canEdit) {
       $('#wh-putaway-btn').onclick = () => {
@@ -1493,9 +1541,9 @@
     const summaryHtml = summary ? `
       ${renderPeriodBar(state.auditPeriod, 'data-aper', summary.date_range)}
       <div class="kpi-grid">
-        <div class="kpi-card"><div class="kpi-label">Books</div><div class="kpi-value">${summary.open_books} / ${summary.completed_books}</div><div class="kpi-sub">Open / Completed</div></div>
+        <div class="kpi-card"><div class="kpi-label">Cycle Count Books</div><div class="kpi-value">${summary.total_books}</div><div class="kpi-sub">Open: <strong>${summary.open_books}</strong> &middot; Completed: <strong>${summary.completed_books}</strong>${summary.cancelled_books ? ` &middot; Cancelled: ${summary.cancelled_books}` : ''}</div></div>
         <div class="kpi-card"><div class="kpi-label">Accuracy</div><div class="kpi-value">${summary.accuracy_pct.toFixed(1)}%</div><div class="kpi-sub">${summary.exact_matches}/${summary.total_counted} exact ${summary.yoy_comparison ? yoyChip(summary.yoy_comparison.accuracy_delta_pts, ' pts') : ''}</div></div>
-        <div class="kpi-card"><div class="kpi-label">Net Variance</div><div class="kpi-value">${money(summary.net_variance_dollars)}</div><div class="kpi-sub">Surplus +${summary.surplus_units} | Shrink -${summary.shrinkage_units}</div></div>
+        <div class="kpi-card"><div class="kpi-label">Net Variance</div><div class="kpi-value">${signedMoney(summary.net_variance_dollars)}</div><div class="kpi-sub">Surplus +${summary.surplus_units} (${money(summary.surplus_dollars)}) | Shrink -${summary.shrinkage_units} (-${money(summary.shrinkage_dollars)})</div></div>
       </div>` : `<div class="alert alert-info">Audit KPIs are visible to <strong>Inventory Managers</strong> and <strong>Admins</strong>.</div>`;
 
     const tabsHtml = `${summaryHtml}
@@ -1526,14 +1574,15 @@
           openModal(`Book #${data.header.book_id}: ${data.header.book_name}`, `
             <form id="bk-count-form">
               <table>
-                <thead><tr><th>Bin</th><th>SKU</th><th>Product</th><th class="text-right">Expected</th><th class="text-right">Count</th></tr></thead>
+                <thead><tr><th>Bin</th><th>SKU</th><th>Product</th><th>Unit</th><th class="text-right">Expected</th><th class="text-right">Physical Count</th></tr></thead>
                 <tbody>${data.lines.map((l) => `
                   <tr>
                     <td><code>${esc(l.bin_barcode || '[UNSLOTTED]')}</code></td>
                     <td>#${l.product_id}</td>
                     <td>${esc(l.product_name)}</td>
-                    <td class="text-right">${l.counted_qty !== null ? l.expected_qty : (blind ? '<span class="badge badge-indigo">BLIND</span>' : l.live_on_hand)}</td>
-                    <td class="text-right">${l.counted_qty !== null ? l.counted_qty : (isOpen ? `<input type="number" min="0" data-cpid="${l.product_id}" placeholder="Count" style="max-width:90px;" />` : '-')}</td>
+                    <td><span class="badge badge-slate">${esc(l.unit || 'Unit')}</span></td>
+                    <td class="text-right">${l.counted_qty !== null ? `${l.expected_qty} ${esc(l.unit || '')}` : (blind ? '<span class="badge badge-indigo">BLIND</span>' : `${l.live_on_hand} ${esc(l.unit || '')}`)}</td>
+                    <td class="text-right">${l.counted_qty !== null ? `${l.counted_qty} ${esc(l.unit || '')}` : (isOpen ? `<div class="flex" style="justify-content:flex-end;"><input type="number" min="0" data-cpid="${l.product_id}" placeholder="Qty" style="max-width:80px;" /><span class="sm muted">${esc(l.unit || '')}</span></div>` : '-')}</td>
                   </tr>`).join('')}</tbody>
               </table>
               ${isOpen ? `<div class="mt-2 text-right"><button class="btn btn-success" type="submit">Submit Counts</button></div>` : ''}
