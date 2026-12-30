@@ -95,9 +95,27 @@ def login(payload: schemas.LoginRequest):
 
 @app.get('/api/auth/me')
 def get_me(user: dict = Depends(get_authenticated_user)):
-    """Return the authenticated operator's profile and granted permission keys."""
+    """Return the authenticated operator's profile, permissions, and valid display options."""
     role_perms = sorted(auth.ROLE_PERMISSIONS.get(user['role'], set()))
-    return {'user': user, 'permissions': role_perms}
+    return {
+        'user': user,
+        'permissions': role_perms,
+        'valid_themes': list(auth.VALID_THEMES),
+        'valid_color_vision_modes': list(auth.VALID_COLOR_VISION_MODES),
+    }
+
+
+@app.patch('/api/auth/preferences')
+def api_update_display_preferences(
+    payload: schemas.UpdateDisplayPreferencesRequest,
+    user: dict = Depends(get_authenticated_user),
+):
+    """Persist theme and color-vision accessibility preferences for the authenticated user."""
+    return _raise_if_failed(auth.update_user_display_preferences(
+        user['username'],
+        theme_preference=payload.theme_preference,
+        color_vision_mode=payload.color_vision_mode,
+    ))
 
 
 @app.post('/api/auth/change-password')

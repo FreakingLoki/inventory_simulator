@@ -34,6 +34,11 @@ class ChangeOwnPasswordRequest(BaseModel):
     new_password: str
 
 
+class UpdateDisplayPreferencesRequest(BaseModel):
+    theme_preference: Optional[str] = None
+    color_vision_mode: Optional[str] = None
+
+
 # --- Catalog & Kit Rules ---
 class CreateBrandRequest(BaseModel):
     brand_name: str

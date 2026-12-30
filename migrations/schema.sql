@@ -240,5 +240,7 @@ CREATE TABLE users (
     role TEXT NOT NULL,                  -- 'ADMIN', 'SALES', 'SELECTOR', 'INVENTORY_CONTROL', 'FINANCE'
     password_hash TEXT NOT NULL,         -- Format: '<salt_hex>:<pbkdf2_sha256_hex>'
     is_active INTEGER NOT NULL DEFAULT 1,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    theme_preference TEXT NOT NULL DEFAULT 'light',
+    color_vision_mode TEXT NOT NULL DEFAULT 'default'
 );

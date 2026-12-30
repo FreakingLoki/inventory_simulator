@@ -225,7 +225,9 @@ def mock_db():
             role TEXT NOT NULL,
             password_hash TEXT NOT NULL,
             is_active INTEGER NOT NULL DEFAULT 1,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            theme_preference TEXT NOT NULL DEFAULT 'light',
+            color_vision_mode TEXT NOT NULL DEFAULT 'default'
         );
 
         -- Seed baseline hierarchy and Hero product (#100001) used across unit tests

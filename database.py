@@ -83,6 +83,7 @@ REQUIRED_TABLES_AND_COLUMNS = {
     'users': (
         'user_id', 'username', 'full_name', 'role',
         'password_hash', 'is_active', 'created_at',
+        'theme_preference', 'color_vision_mode',
     ),
 }
 
@@ -249,9 +250,17 @@ def ensure_schema_updates(connection):
             role TEXT NOT NULL,
             password_hash TEXT NOT NULL,
             is_active INTEGER NOT NULL DEFAULT 1,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            theme_preference TEXT NOT NULL DEFAULT 'light',
+            color_vision_mode TEXT NOT NULL DEFAULT 'default'
         );
     """)
+    cursor.execute("PRAGMA table_info(users);")
+    user_cols = {row[1] for row in cursor.fetchall()}
+    if 'theme_preference' not in user_cols:
+        cursor.execute("ALTER TABLE users ADD COLUMN theme_preference TEXT NOT NULL DEFAULT 'light';")
+    if 'color_vision_mode' not in user_cols:
+        cursor.execute("ALTER TABLE users ADD COLUMN color_vision_mode TEXT NOT NULL DEFAULT 'default';")
 
     attribution_upgrades = (
         ('orders', 'created_by'),

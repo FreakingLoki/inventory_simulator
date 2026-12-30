@@ -20,6 +20,11 @@ DEFAULT_ADMIN_USERNAME = 'admin'
 DEFAULT_ADMIN_PASSWORD = 'admin123'
 PBKDF2_ITERATIONS = 100_000
 
+VALID_THEMES = ('light', 'dark', 'high-contrast')
+VALID_COLOR_VISION_MODES = (
+    'default', 'deuteranopia', 'protanopia', 'tritanopia', 'achromatopsia',
+)
+
 VALID_ROLES = (
     'ADMIN',
     'SALES',
@@ -271,6 +276,7 @@ def change_own_password(username, current_password, new_password):
 
 def _sanitize_user_row(row):
     """Convert a SQLite row into a public user dict omitting `password_hash`."""
+    keys = row.keys()
     return {
         'user_id': int(row['user_id']),
         'username': row['username'],
@@ -278,7 +284,76 @@ def _sanitize_user_row(row):
         'role': row['role'],
         'is_active': int(row['is_active']),
         'created_at': row['created_at'],
+        'theme_preference': (
+            row['theme_preference'] if 'theme_preference' in keys and row['theme_preference'] else 'light'
+        ),
+        'color_vision_mode': (
+            row['color_vision_mode'] if 'color_vision_mode' in keys and row['color_vision_mode'] else 'default'
+        ),
     }
+
+
+def update_user_display_preferences(username, theme_preference=None, color_vision_mode=None):
+    """
+    Persist per-user UI theme and color-vision accessibility preferences.
+
+    Returns:
+        dict: `{'ok': bool, 'message': str, 'user': dict}` on success, or
+        `{'ok': False, 'message': str}` on validation/database error.
+    """
+    uname = (username or '').strip()
+    if not uname:
+        return {'ok': False, 'message': 'Username is required.'}
+
+    updates = []
+    params = []
+
+    if theme_preference is not None:
+        theme = str(theme_preference).strip().lower()
+        if theme not in VALID_THEMES:
+            return {
+                'ok': False,
+                'message': f"Invalid theme '{theme}'. Choose from: {', '.join(VALID_THEMES)}.",
+            }
+        updates.append('theme_preference = ?')
+        params.append(theme)
+
+    if color_vision_mode is not None:
+        mode = str(color_vision_mode).strip().lower()
+        if mode not in VALID_COLOR_VISION_MODES:
+            return {
+                'ok': False,
+                'message': f"Invalid color vision mode '{mode}'. Choose from: {', '.join(VALID_COLOR_VISION_MODES)}.",
+            }
+        updates.append('color_vision_mode = ?')
+        params.append(mode)
+
+    if not updates:
+        return {'ok': False, 'message': 'Provide at least one preference to update.'}
+
+    connection = database.get_connection(row_factory=True)
+    try:
+        cursor = connection.cursor()
+        cursor.execute("SELECT * FROM users WHERE LOWER(username) = LOWER(?)", (uname,))
+        row = cursor.fetchone()
+        if not row:
+            return {'ok': False, 'message': f"User '{uname}' not found."}
+
+        params.append(row['user_id'])
+        cursor.execute(f"UPDATE users SET {', '.join(updates)} WHERE user_id = ?", params)
+        connection.commit()
+
+        cursor.execute("SELECT * FROM users WHERE user_id = ?", (row['user_id'],))
+        updated_user = _sanitize_user_row(cursor.fetchone())
+        if _CURRENT_USER and _CURRENT_USER.get('user_id') == updated_user['user_id']:
+            _CURRENT_USER['theme_preference'] = updated_user['theme_preference']
+            _CURRENT_USER['color_vision_mode'] = updated_user['color_vision_mode']
+        return {'ok': True, 'message': 'Display preferences saved.', 'user': updated_user}
+    except sqlite3.Error as exc:
+        connection.rollback()
+        return {'ok': False, 'message': f"Database error saving preferences: {exc}"}
+    finally:
+        connection.close()
 
 
 def _count_active_admins(cursor, exclude_username=None):
