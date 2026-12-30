@@ -20,6 +20,20 @@ import auditing
 import auth
 import database
 
+EXPENSE_CATEGORIES = (
+    'Warehouse Consumables',
+    'Packaging & Pallets',
+    'Office Supplies',
+    'Safety & PPE',
+    'Equipment & Maintenance',
+    'Other Expense',
+)
+EXPENSE_DEPARTMENTS = (
+    'Warehouse', 'Fulfillment', 'Office & Admin', 'Sales', 'Finance', 'Facilities',
+)
+VALID_EXPENSE_STATUSES = ('PENDING_APPROVAL', 'APPROVED', 'RECEIVED', 'REJECTED', 'CANCELLED')
+VALID_AP_STATUSES = ('UNBILLED', 'OPEN_AP', 'PAID')
+
 
 def _validate_iso_date(date_text):
     """Validate that `date_text` is formatted as YYYY-MM-DD and return it, or None."""
@@ -99,12 +113,24 @@ def get_low_stock_products(include_incoming=True):
                 i.quantity_on_hand,
                 i.quantity_allocated,
                 i.quantity_incoming,
-                i.reorder_point
+                i.reorder_point,
+                pv.brand_id AS pref_brand_id,
+                pvb.brand_name AS pref_brand_name,
+                pv.vendor_cost AS pref_vendor_cost,
+                pv.lead_time_days AS pref_lead_time_days,
+                (
+                    SELECT COUNT(*)
+                    FROM product_vendors pv2
+                    WHERE pv2.product_id = p.product_id
+                      AND pv2.brand_id != p.brand_id
+                ) AS alt_vendor_count
             FROM products p
             JOIN brands b ON p.brand_id = b.brand_id
             JOIN sub_categories sc ON p.sub_category_id = sc.sub_category_id
             JOIN categories c ON sc.category_id = c.category_id
             JOIN inventory_status i ON p.product_id = i.product_id
+            LEFT JOIN product_vendors pv ON p.product_id = pv.product_id AND pv.is_preferred = 1
+            LEFT JOIN brands pvb ON pv.brand_id = pvb.brand_id
             ORDER BY p.product_id ASC
         """)
         rows = cursor.fetchall()
@@ -130,16 +156,27 @@ def get_low_stock_products(include_incoming=True):
                 else:
                     urgency = 'LOW STOCK'
 
+                pref_bid = row['pref_brand_id']
+                effective_brand_id = int(pref_bid) if pref_bid is not None else row['brand_id']
+                effective_brand_name = row['pref_brand_name'] if pref_bid is not None else row['brand_name']
+                effective_cost = float(row['pref_vendor_cost'] if pref_bid is not None else (row['base_cost'] or 0.0))
+                pref_lead = int(row['pref_lead_time_days']) if row['pref_lead_time_days'] is not None else 14
+
                 flagged.append({
                     'product_id': row['product_id'],
-                    'brand_id': row['brand_id'],
-                    'brand_name': row['brand_name'],
+                    'brand_id': effective_brand_id,
+                    'brand_name': effective_brand_name,
+                    'catalog_brand_id': row['brand_id'],
+                    'catalog_brand_name': row['brand_name'],
                     'category_name': row['category_name'],
                     'sub_category_name': row['sub_category_name'],
                     'product_name': row['product_name'],
                     'sub_type': row['sub_type'],
                     'unit': row['unit'],
-                    'base_cost': float(row['base_cost'] or 0.0),
+                    'base_cost': effective_cost,
+                    'preferred_lead_time_days': pref_lead,
+                    'alternate_vendor_count': int(row['alt_vendor_count'] or 0),
+                    'using_alternate_vendor': bool(pref_bid is not None and int(pref_bid) != int(row['brand_id'])),
                     'quantity_on_hand': on_hand,
                     'quantity_allocated': allocated,
                     'net_available': net_available,
@@ -282,11 +319,20 @@ def create_purchase_order(brand_id, items, expected_delivery_date, order_date=No
                 return None
 
             prod_brand_id, catalog_base_cost = prod_row
-            if prod_brand_id != int(brand_id):
-                print(f"[!] Product ID #{pid} does not belong to Brand ID #{brand_id}.")
+            cursor.execute(
+                "SELECT vendor_cost FROM product_vendors WHERE product_id = ? AND brand_id = ?",
+                (pid, int(brand_id)),
+            )
+            pv_row = cursor.fetchone()
+            if prod_brand_id != int(brand_id) and pv_row is None:
+                print(
+                    f"[!] Product ID #{pid} does not belong to Brand ID #{brand_id} "
+                    f"(and is not an approved alternate vendor)."
+                )
                 return None
 
-            unit_cost = line['unit_cost'] if line['unit_cost'] is not None else float(catalog_base_cost or 0.0)
+            default_cost = float(pv_row[0]) if pv_row is not None else float(catalog_base_cost or 0.0)
+            unit_cost = line['unit_cost'] if line['unit_cost'] is not None else default_cost
             resolved_lines.append((pid, line['quantity_ordered'], round(unit_cost, 2)))
 
         # Assign sequential PO numbers starting from 5001
@@ -382,11 +428,16 @@ def generate_po_interactive():
             if not prod:
                 print(f"[!] Product #{prod_id} not found.")
                 continue
-            if prod['brand_id'] != brand_id:
+            cursor.execute(
+                "SELECT vendor_cost FROM product_vendors WHERE product_id = ? AND brand_id = ?",
+                (prod_id, brand_id),
+            )
+            pv_row = cursor.fetchone()
+            if prod['brand_id'] != brand_id and pv_row is None:
                 print(f"[!] Product #{prod_id} belongs to a different brand than '{brand_name}'.")
                 continue
 
-            default_cost = float(prod['base_cost'] or 0.0)
+            default_cost = float(pv_row['vendor_cost'] if pv_row is not None else (prod['base_cost'] or 0.0))
             print(
                 f"  Selected: {prod['product_name']} ({prod['sub_type']}) | "
                 f"Unit: {prod['unit']} | Default Base Cost: ${default_cost:,.2f}"
@@ -1011,6 +1062,8 @@ def purchasing_menu():
         print("07: Receive Purchase Order (Dock Delivery)")
         print("08: Cancel Open Purchase Order")
         print("09: Update Product Reorder Point")
+        print("10: View / Add Approved SKU Suppliers")
+        print("11: View / Submit Expense (Non-Inventory) POs")
         print("99: Return to Main Menu")
 
         choice = input("\nEnter Selection: ").strip()
@@ -1039,6 +1092,10 @@ def purchasing_menu():
                     print("Cancellation aborted.")
             case '09':
                 update_reorder_point()
+            case '10':
+                manage_product_vendors_cli()
+            case '11':
+                expense_po_cli()
             case '99':
                 break
             case _:
@@ -1234,4 +1291,803 @@ def receive_po_lines(po_number, line_receipts, freight_bill=0.0, performed_by=No
     finally:
         if connection:
             connection.close()
+
+
+# =============================================================================
+# MULTI-SUPPLIER SOURCING MATRIX (`product_vendors`)
+# =============================================================================
+
+def get_product_vendors(product_id):
+    """
+    Return all approved suppliers for a SKU, always including its catalog primary brand.
+
+    If no explicit `product_vendors` row exists for `products.brand_id`, a baseline
+    entry is synthesized from `products.base_cost` (marked preferred when no other
+    vendor override is marked preferred).
+    """
+    try:
+        if isinstance(product_id, bool):
+            raise ValueError
+        pid = int(product_id)
+    except (TypeError, ValueError):
+        return []
+
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        cursor.execute("""
+            SELECT p.product_id, p.brand_id, b.brand_name, p.base_cost
+            FROM products p
+            JOIN brands b ON p.brand_id = b.brand_id
+            WHERE p.product_id = ?
+        """, (pid,))
+        prod = cursor.fetchone()
+        if not prod:
+            return []
+
+        cursor.execute("""
+            SELECT
+                pv.product_id,
+                pv.brand_id,
+                b.brand_name,
+                pv.vendor_sku,
+                pv.vendor_cost,
+                pv.lead_time_days,
+                pv.is_preferred,
+                pv.notes
+            FROM product_vendors pv
+            JOIN brands b ON pv.brand_id = b.brand_id
+            WHERE pv.product_id = ?
+        """, (pid,))
+        explicit_rows = cursor.fetchall()
+        has_explicit_preferred = any(int(r['is_preferred'] or 0) == 1 for r in explicit_rows)
+
+        vendors = []
+        primary_seen = False
+        primary_bid = int(prod['brand_id'])
+        for r in explicit_rows:
+            bid = int(r['brand_id'])
+            is_primary = bid == primary_bid
+            if is_primary:
+                primary_seen = True
+            vendors.append({
+                'product_id': pid,
+                'brand_id': bid,
+                'brand_name': r['brand_name'],
+                'vendor_sku': r['vendor_sku'],
+                'vendor_cost': round(float(r['vendor_cost'] or 0.0), 2),
+                'lead_time_days': int(r['lead_time_days'] if r['lead_time_days'] is not None else 14),
+                'is_preferred': 1 if int(r['is_preferred'] or 0) == 1 else 0,
+                'notes': r['notes'],
+                'is_catalog_primary': is_primary,
+                'has_explicit_override': True,
+            })
+
+        if not primary_seen:
+            vendors.append({
+                'product_id': pid,
+                'brand_id': primary_bid,
+                'brand_name': prod['brand_name'],
+                'vendor_sku': None,
+                'vendor_cost': round(float(prod['base_cost'] or 0.0), 2),
+                'lead_time_days': 14,
+                'is_preferred': 0 if has_explicit_preferred else 1,
+                'notes': 'Primary catalog manufacturer',
+                'is_catalog_primary': True,
+                'has_explicit_override': False,
+            })
+
+        vendors.sort(key=lambda v: (-v['is_preferred'], -int(v['is_catalog_primary']), v['vendor_cost'], v['brand_name']))
+        return vendors
+    except sqlite3.Error as e:
+        print(f"Database Error:\n{e}")
+        return []
+    finally:
+        if connection:
+            connection.close()
+
+
+def get_vendor_products(brand_id):
+    """
+    Return all SKUs orderable from `brand_id` (primary manufacturer + approved alternates).
+    """
+    try:
+        if isinstance(brand_id, bool):
+            raise ValueError
+        bid = int(brand_id)
+    except (TypeError, ValueError):
+        return []
+
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        cursor.execute("""
+            SELECT
+                p.product_id,
+                p.product_name,
+                p.sub_type,
+                p.unit,
+                p.brand_id AS catalog_brand_id,
+                cb.brand_name AS catalog_brand_name,
+                p.base_cost,
+                pv.vendor_cost,
+                pv.lead_time_days,
+                pv.vendor_sku,
+                pv.is_preferred
+            FROM products p
+            JOIN brands cb ON p.brand_id = cb.brand_id
+            LEFT JOIN product_vendors pv ON p.product_id = pv.product_id AND pv.brand_id = ?
+            WHERE p.brand_id = ? OR pv.brand_id IS NOT NULL
+            ORDER BY (CASE WHEN p.brand_id = ? THEN 0 ELSE 1 END), p.product_id ASC
+        """, (bid, bid, bid))
+
+        results = []
+        for r in cursor.fetchall():
+            has_pv = r['vendor_cost'] is not None
+            is_primary = int(r['catalog_brand_id']) == bid
+            results.append({
+                'product_id': int(r['product_id']),
+                'product_name': r['product_name'],
+                'sub_type': r['sub_type'],
+                'unit': r['unit'],
+                'catalog_brand_id': int(r['catalog_brand_id']),
+                'catalog_brand_name': r['catalog_brand_name'],
+                'effective_cost': round(float(r['vendor_cost'] if has_pv else (r['base_cost'] or 0.0)), 2),
+                'lead_time_days': int(r['lead_time_days'] if r['lead_time_days'] is not None else 14),
+                'vendor_sku': r['vendor_sku'],
+                'is_preferred': 1 if int(r['is_preferred'] or 0) == 1 else 0,
+                'relationship': 'Primary Manufacturer' if is_primary else 'Approved Alternate',
+            })
+        return results
+    except sqlite3.Error as e:
+        print(f"Database Error:\n{e}")
+        return []
+    finally:
+        if connection:
+            connection.close()
+
+
+def upsert_product_vendor(
+    product_id,
+    brand_id,
+    vendor_cost,
+    lead_time_days=14,
+    vendor_sku=None,
+    is_preferred=False,
+    notes=None,
+):
+    """Add or update an approved supplier entry for a product in `product_vendors`."""
+    try:
+        if isinstance(product_id, bool) or isinstance(brand_id, bool):
+            raise ValueError
+        pid = int(product_id)
+        bid = int(brand_id)
+        if isinstance(vendor_cost, bool):
+            raise ValueError
+        cost = round(float(vendor_cost), 2)
+        if isinstance(lead_time_days, bool):
+            raise ValueError
+        lead = int(lead_time_days)
+    except (TypeError, ValueError):
+        return {'ok': False, 'message': 'Invalid product, vendor, cost, or lead time values.'}
+
+    if cost < 0:
+        return {'ok': False, 'message': 'Vendor cost cannot be negative.'}
+    if lead < 0:
+        return {'ok': False, 'message': 'Lead time days cannot be negative.'}
+
+    pref_flag = 1 if is_preferred else 0
+    sku_clean = str(vendor_sku).strip() if vendor_sku is not None and str(vendor_sku).strip() else None
+    notes_clean = str(notes).strip() if notes is not None and str(notes).strip() else None
+
+    connection = None
+    try:
+        connection = database.get_connection()
+        cursor = connection.cursor()
+        cursor.execute("SELECT 1 FROM products WHERE product_id = ?", (pid,))
+        if not cursor.fetchone():
+            return {'ok': False, 'message': f"Product #{pid} not found."}
+        cursor.execute("SELECT brand_name FROM brands WHERE brand_id = ?", (bid,))
+        brand_row = cursor.fetchone()
+        if not brand_row:
+            return {'ok': False, 'message': f"Vendor Brand #{bid} not found."}
+
+        if pref_flag == 1:
+            cursor.execute("UPDATE product_vendors SET is_preferred = 0 WHERE product_id = ?", (pid,))
+
+        cursor.execute("""
+            INSERT INTO product_vendors (
+                product_id, brand_id, vendor_sku, vendor_cost, lead_time_days, is_preferred, notes
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(product_id, brand_id) DO UPDATE SET
+                vendor_sku = excluded.vendor_sku,
+                vendor_cost = excluded.vendor_cost,
+                lead_time_days = excluded.lead_time_days,
+                is_preferred = excluded.is_preferred,
+                notes = excluded.notes
+        """, (pid, bid, sku_clean, cost, lead, pref_flag, notes_clean))
+        connection.commit()
+        return {
+            'ok': True,
+            'product_id': pid,
+            'brand_id': bid,
+            'message': f"Saved supplier '{brand_row[0]}' for Product #{pid} (${cost:,.2f}, {lead}d lead).",
+        }
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+
+
+def remove_product_vendor(product_id, brand_id):
+    """Remove an explicit approved supplier mapping from `product_vendors`."""
+    try:
+        if isinstance(product_id, bool) or isinstance(brand_id, bool):
+            raise ValueError
+        pid = int(product_id)
+        bid = int(brand_id)
+    except (TypeError, ValueError):
+        return {'ok': False, 'message': 'Product ID and Brand ID must be whole numbers.'}
+
+    connection = None
+    try:
+        connection = database.get_connection()
+        cursor = connection.cursor()
+        cursor.execute(
+            "DELETE FROM product_vendors WHERE product_id = ? AND brand_id = ?",
+            (pid, bid),
+        )
+        if cursor.rowcount == 0:
+            return {'ok': False, 'message': f"No explicit supplier link found for Product #{pid} and Brand #{bid}."}
+        connection.commit()
+        return {'ok': True, 'message': f"Removed supplier Brand #{bid} link from Product #{pid}."}
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+
+
+# =============================================================================
+# NON-INVENTORY / EXPENSE PURCHASE ORDERS (`expense_purchase_orders`)
+# =============================================================================
+
+def create_expense_po(
+    vendor_name,
+    items,
+    expected_delivery_date,
+    department='Warehouse',
+    notes=None,
+    order_date=None,
+    created_by=None,
+    auto_approve=False,
+):
+    """
+    Create a Non-Inventory / Expense PO (office supplies, pallets, wrap, PPE, etc.).
+
+    Numbered sequentially from `9001` and isolated from `purchase_orders` and
+    `inventory_status` so consumables never distort stock counts or bin capacity.
+    """
+    vendor_clean = str(vendor_name or '').strip()
+    if not vendor_clean:
+        return {'ok': False, 'message': 'Vendor name is required.'}
+    dept_clean = str(department or 'Warehouse').strip() or 'Warehouse'
+    if not items:
+        return {'ok': False, 'message': 'At least one expense line item is required.'}
+    if not _validate_iso_date(expected_delivery_date):
+        return {'ok': False, 'message': 'Invalid expected delivery date. Use YYYY-MM-DD format.'}
+    resolved_order_date = order_date if order_date is not None else datetime.now().strftime("%Y-%m-%d")
+    if not _validate_iso_date(resolved_order_date):
+        return {'ok': False, 'message': 'Invalid order date. Use YYYY-MM-DD format.'}
+
+    clean_lines = []
+    for entry in items:
+        desc = str(entry.get('description') or '').strip()
+        if not desc:
+            return {'ok': False, 'message': 'Every expense line requires a description.'}
+        cat = str(entry.get('expense_category') or 'Warehouse Consumables').strip()
+        if cat not in EXPENSE_CATEGORIES:
+            return {
+                'ok': False,
+                'message': f"Invalid expense category '{cat}'. Choose from: {', '.join(EXPENSE_CATEGORIES)}.",
+            }
+        unit = str(entry.get('unit') or 'EA').strip() or 'EA'
+        try:
+            raw_qty = entry['quantity']
+            raw_cost = entry['unit_cost']
+            if isinstance(raw_qty, bool) or isinstance(raw_cost, bool):
+                raise ValueError
+            qty = float(raw_qty)
+            cost = round(float(raw_cost), 2)
+        except (KeyError, TypeError, ValueError):
+            return {'ok': False, 'message': f"Invalid quantity or unit cost for '{desc}'."}
+        if qty <= 0:
+            return {'ok': False, 'message': f"Quantity for '{desc}' must be greater than zero."}
+        if cost < 0:
+            return {'ok': False, 'message': f"Unit cost for '{desc}' cannot be negative."}
+        clean_lines.append((cat, desc, unit, qty, cost))
+
+    notes_clean = str(notes).strip() if notes is not None and str(notes).strip() else None
+    actor = created_by if created_by else auth.get_current_username()
+    now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    initial_status = 'APPROVED' if auto_approve else 'PENDING_APPROVAL'
+    approved_by = actor if auto_approve else None
+    approved_at = now_ts if auto_approve else None
+
+    connection = None
+    try:
+        connection = database.get_connection()
+        cursor = connection.cursor()
+        cursor.execute("SELECT COALESCE(MAX(epo_number), 9000) + 1 FROM expense_purchase_orders")
+        epo_number = int(cursor.fetchone()[0])
+
+        cursor.execute("""
+            INSERT INTO expense_purchase_orders (
+                epo_number, vendor_name, department, order_date, expected_delivery_date,
+                status, ap_status, shipping_tax_cost, notes, created_by, approved_by, approved_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, 'UNBILLED', 0.0, ?, ?, ?, ?)
+        """, (
+            epo_number, vendor_clean, dept_clean, resolved_order_date,
+            expected_delivery_date, initial_status, notes_clean, actor,
+            approved_by, approved_at,
+        ))
+        for cat, desc, unit, qty, cost in clean_lines:
+            cursor.execute("""
+                INSERT INTO expense_po_items (
+                    epo_number, expense_category, description, unit, quantity, unit_cost
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (epo_number, cat, desc, unit, qty, cost))
+
+        connection.commit()
+        return {
+            'ok': True,
+            'epo_number': epo_number,
+            'status': initial_status,
+            'message': f"Expense PO #{epo_number} created ({initial_status}).",
+        }
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+
+
+def get_expense_pos(status_filter='ALL', ap_filter='ALL'):
+    """List Non-Inventory / Expense PO headers with aggregated subtotal & total cost."""
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        clauses = []
+        params = []
+
+        st = str(status_filter or 'ALL').strip().upper()
+        if st == 'ACTIVE':
+            clauses.append("e.status IN ('PENDING_APPROVAL', 'APPROVED')")
+        elif st != 'ALL':
+            clauses.append("e.status = ?")
+            params.append(st)
+
+        ap = str(ap_filter or 'ALL').strip().upper()
+        if ap != 'ALL':
+            clauses.append("e.ap_status = ?")
+            params.append(ap)
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        cursor.execute(f"""
+            SELECT
+                e.*,
+                COUNT(ei.expense_item_id) AS line_count,
+                ROUND(COALESCE(SUM(ei.quantity * ei.unit_cost), 0.0), 2) AS subtotal
+            FROM expense_purchase_orders e
+            LEFT JOIN expense_po_items ei ON e.epo_number = ei.epo_number
+            {where_sql}
+            GROUP BY e.epo_number
+            ORDER BY e.epo_number DESC
+        """, params)
+        rows = []
+        for r in cursor.fetchall():
+            item = dict(r)
+            subtotal = round(float(item['subtotal'] or 0.0), 2)
+            ship_tax = round(float(item['shipping_tax_cost'] or 0.0), 2)
+            item['subtotal'] = subtotal
+            item['shipping_tax_cost'] = ship_tax
+            item['total_cost'] = round(subtotal + ship_tax, 2)
+            rows.append(item)
+        return rows
+    except sqlite3.Error as e:
+        print(f"Database Error:\n{e}")
+        return []
+    finally:
+        if connection:
+            connection.close()
+
+
+def get_expense_po_details(epo_number):
+    """Return `(header_dict, lines_list)` for a single Expense PO, or `(None, [])`."""
+    try:
+        if isinstance(epo_number, bool):
+            raise ValueError
+        epo_id = int(epo_number)
+    except (TypeError, ValueError):
+        return None, []
+
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        cursor.execute("SELECT * FROM expense_purchase_orders WHERE epo_number = ?", (epo_id,))
+        hdr = cursor.fetchone()
+        if not hdr:
+            return None, []
+
+        cursor.execute(
+            "SELECT * FROM expense_po_items WHERE epo_number = ? ORDER BY expense_item_id ASC",
+            (epo_id,),
+        )
+        lines = []
+        subtotal = 0.0
+        for row in cursor.fetchall():
+            ln = dict(row)
+            ln['line_total'] = round(float(ln['quantity']) * float(ln['unit_cost']), 2)
+            subtotal += ln['line_total']
+            lines.append(ln)
+
+        header = dict(hdr)
+        ship_tax = round(float(header['shipping_tax_cost'] or 0.0), 2)
+        header['subtotal'] = round(subtotal, 2)
+        header['shipping_tax_cost'] = ship_tax
+        header['total_cost'] = round(header['subtotal'] + ship_tax, 2)
+        return header, lines
+    except sqlite3.Error as e:
+        print(f"Database Error:\n{e}")
+        return None, []
+    finally:
+        if connection:
+            connection.close()
+
+
+def review_expense_po(epo_number, decision, reviewed_by=None):
+    """Approve or reject a `PENDING_APPROVAL` Expense PO."""
+    try:
+        if isinstance(epo_number, bool):
+            raise ValueError
+        epo_id = int(epo_number)
+    except (TypeError, ValueError):
+        return {'ok': False, 'message': 'Invalid Expense PO number.'}
+
+    norm = str(decision or '').strip().upper()
+    if norm in ('APPROVE', 'APPROVED'):
+        target_status = 'APPROVED'
+    elif norm in ('REJECT', 'REJECTED'):
+        target_status = 'REJECTED'
+    else:
+        return {'ok': False, 'message': "Decision must be 'APPROVE' or 'REJECT'."}
+
+    actor = reviewed_by if reviewed_by else auth.get_current_username()
+    now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    connection = None
+    try:
+        connection = database.get_connection()
+        cursor = connection.cursor()
+        cursor.execute("SELECT status FROM expense_purchase_orders WHERE epo_number = ?", (epo_id,))
+        row = cursor.fetchone()
+        if not row:
+            return {'ok': False, 'message': f"Expense PO #{epo_id} not found."}
+        if row[0] != 'PENDING_APPROVAL':
+            return {'ok': False, 'message': f"Expense PO #{epo_id} is '{row[0]}' and cannot be reviewed."}
+
+        cursor.execute("""
+            UPDATE expense_purchase_orders
+            SET status = ?, approved_by = ?, approved_at = ?
+            WHERE epo_number = ?
+        """, (target_status, actor, now_ts, epo_id))
+        connection.commit()
+        return {
+            'ok': True,
+            'epo_number': epo_id,
+            'status': target_status,
+            'message': f"Expense PO #{epo_id} marked {target_status}.",
+        }
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+
+
+def receive_expense_po(epo_number, shipping_tax_cost=0.0, received_by=None):
+    """Mark an `APPROVED` Expense PO as received and post it to Accounts Payable (`OPEN_AP`)."""
+    try:
+        if isinstance(epo_number, bool) or isinstance(shipping_tax_cost, bool):
+            raise ValueError
+        epo_id = int(epo_number)
+        ship_tax = round(float(shipping_tax_cost or 0.0), 2)
+    except (TypeError, ValueError):
+        return {'ok': False, 'message': 'Invalid Expense PO number or shipping/tax amount.'}
+    if ship_tax < 0:
+        return {'ok': False, 'message': 'Shipping/tax cost cannot be negative.'}
+
+    rec_date = datetime.now().strftime("%Y-%m-%d")
+    connection = None
+    try:
+        connection = database.get_connection()
+        cursor = connection.cursor()
+        cursor.execute("SELECT status FROM expense_purchase_orders WHERE epo_number = ?", (epo_id,))
+        row = cursor.fetchone()
+        if not row:
+            return {'ok': False, 'message': f"Expense PO #{epo_id} not found."}
+        if row[0] != 'APPROVED':
+            return {'ok': False, 'message': f"Expense PO #{epo_id} must be APPROVED before receiving (current: {row[0]})."}
+
+        cursor.execute("""
+            UPDATE expense_purchase_orders
+            SET status = 'RECEIVED', ap_status = 'OPEN_AP',
+                shipping_tax_cost = ?, received_date = ?
+            WHERE epo_number = ?
+        """, (ship_tax, rec_date, epo_id))
+        connection.commit()
+        return {
+            'ok': True,
+            'epo_number': epo_id,
+            'status': 'RECEIVED',
+            'ap_status': 'OPEN_AP',
+            'message': f"Expense PO #{epo_id} received and moved to OPEN_AP.",
+        }
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+
+
+def pay_expense_po(epo_number, paid_by=None):
+    """Mark a received `OPEN_AP` Expense PO as `PAID`."""
+    try:
+        if isinstance(epo_number, bool):
+            raise ValueError
+        epo_id = int(epo_number)
+    except (TypeError, ValueError):
+        return {'ok': False, 'message': 'Invalid Expense PO number.'}
+
+    paid_date = datetime.now().strftime("%Y-%m-%d")
+    connection = None
+    try:
+        connection = database.get_connection()
+        cursor = connection.cursor()
+        cursor.execute(
+            "SELECT status, ap_status FROM expense_purchase_orders WHERE epo_number = ?",
+            (epo_id,),
+        )
+        row = cursor.fetchone()
+        if not row:
+            return {'ok': False, 'message': f"Expense PO #{epo_id} not found."}
+        if row[0] != 'RECEIVED' or row[1] != 'OPEN_AP':
+            return {
+                'ok': False,
+                'message': f"Expense PO #{epo_id} cannot be paid (Status: {row[0]}, AP: {row[1]}).",
+            }
+
+        cursor.execute("""
+            UPDATE expense_purchase_orders
+            SET ap_status = 'PAID', paid_date = ?
+            WHERE epo_number = ?
+        """, (paid_date, epo_id))
+        connection.commit()
+        return {
+            'ok': True,
+            'epo_number': epo_id,
+            'ap_status': 'PAID',
+            'paid_date': paid_date,
+            'message': f"Expense PO #{epo_id} marked PAID.",
+        }
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+
+
+def cancel_expense_po(epo_number):
+    """Cancel an unreceived (`PENDING_APPROVAL` or `APPROVED`) Expense PO."""
+    try:
+        if isinstance(epo_number, bool):
+            raise ValueError
+        epo_id = int(epo_number)
+    except (TypeError, ValueError):
+        return {'ok': False, 'message': 'Invalid Expense PO number.'}
+
+    connection = None
+    try:
+        connection = database.get_connection()
+        cursor = connection.cursor()
+        cursor.execute("SELECT status FROM expense_purchase_orders WHERE epo_number = ?", (epo_id,))
+        row = cursor.fetchone()
+        if not row:
+            return {'ok': False, 'message': f"Expense PO #{epo_id} not found."}
+        if row[0] not in ('PENDING_APPROVAL', 'APPROVED'):
+            return {'ok': False, 'message': f"Cannot cancel Expense PO #{epo_id} with status '{row[0]}'."}
+
+        cursor.execute(
+            "UPDATE expense_purchase_orders SET status = 'CANCELLED' WHERE epo_number = ?",
+            (epo_id,),
+        )
+        connection.commit()
+        return {
+            'ok': True,
+            'epo_number': epo_id,
+            'status': 'CANCELLED',
+            'message': f"Expense PO #{epo_id} cancelled.",
+        }
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+
+
+def get_expense_po_summary():
+    """Return KPI totals and category spend breakdown across Expense POs."""
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        cursor.execute("""
+            SELECT
+                e.epo_number,
+                e.status,
+                e.ap_status,
+                e.shipping_tax_cost,
+                COALESCE(SUM(ei.quantity * ei.unit_cost), 0.0) AS subtotal
+            FROM expense_purchase_orders e
+            LEFT JOIN expense_po_items ei ON e.epo_number = ei.epo_number
+            GROUP BY e.epo_number
+        """)
+        pending_count = 0
+        approved_count = 0
+        open_ap_count = 0
+        open_ap_balance = 0.0
+        paid_total = 0.0
+        total_spend = 0.0
+        for r in cursor.fetchall():
+            st = r['status']
+            ap = r['ap_status']
+            total = float(r['subtotal'] or 0.0) + float(r['shipping_tax_cost'] or 0.0)
+            if st == 'PENDING_APPROVAL':
+                pending_count += 1
+            elif st == 'APPROVED':
+                approved_count += 1
+            if st not in ('CANCELLED', 'REJECTED'):
+                total_spend += total
+            if st == 'RECEIVED' and ap == 'OPEN_AP':
+                open_ap_count += 1
+                open_ap_balance += total
+            elif st == 'RECEIVED' and ap == 'PAID':
+                paid_total += total
+
+        cursor.execute("""
+            SELECT
+                ei.expense_category,
+                ROUND(COALESCE(SUM(ei.quantity * ei.unit_cost), 0.0), 2) AS category_spend
+            FROM expense_po_items ei
+            JOIN expense_purchase_orders e ON ei.epo_number = e.epo_number
+            WHERE e.status NOT IN ('CANCELLED', 'REJECTED')
+            GROUP BY ei.expense_category
+            ORDER BY category_spend DESC
+        """)
+        by_category = [
+            {'expense_category': r['expense_category'], 'spend': round(float(r['category_spend'] or 0.0), 2)}
+            for r in cursor.fetchall()
+        ]
+        return {
+            'pending_approval_count': pending_count,
+            'approved_count': approved_count,
+            'open_ap_count': open_ap_count,
+            'open_ap_balance': round(open_ap_balance, 2),
+            'paid_total': round(paid_total, 2),
+            'total_spend': round(total_spend, 2),
+            'by_category': by_category,
+        }
+    except sqlite3.Error as e:
+        print(f"Database Error:\n{e}")
+        return {
+            'pending_approval_count': 0,
+            'approved_count': 0,
+            'open_ap_count': 0,
+            'open_ap_balance': 0.0,
+            'paid_total': 0.0,
+            'total_spend': 0.0,
+            'by_category': [],
+        }
+    finally:
+        if connection:
+            connection.close()
+
+
+# =============================================================================
+# CLI WRAPPERS: MULTI-SUPPLIER & EXPENSE POS
+# =============================================================================
+
+def manage_product_vendors_cli():
+    """Interactively view or link an approved supplier for a catalog SKU."""
+    print("\n--- Approved SKU Suppliers ---")
+    sku_raw = input("Enter Product ID: ").strip()
+    vendors = get_product_vendors(sku_raw)
+    if not vendors:
+        print(f"[!] Product #{sku_raw} not found.")
+        return
+
+    print(f"\nSuppliers for Product #{sku_raw}:")
+    for v in vendors:
+        pref = " [PREFERRED]" if v['is_preferred'] else ""
+        origin = "Primary" if v['is_catalog_primary'] else "Alternate"
+        print(
+            f"  Brand #{v['brand_id']} {v['brand_name']} ({origin}){pref} | "
+            f"${v['vendor_cost']:,.2f} | {v['lead_time_days']}d lead"
+        )
+
+    action = input("\nAdd/update an approved vendor? (y/n): ").strip().lower()
+    if action != 'y':
+        return
+
+    brand_id = input("Enter Vendor Brand ID: ").strip()
+    cost = input("Enter Negotiated Unit Cost: $").strip()
+    lead = input("Enter Lead Time (days) [14]: ").strip() or '14'
+    v_sku = input("Vendor SKU (optional): ").strip() or None
+    pref = input("Mark as preferred supplier? (y/n): ").strip().lower() == 'y'
+    res = upsert_product_vendor(sku_raw, brand_id, cost, lead, vendor_sku=v_sku, is_preferred=pref)
+    print(res['message'])
+
+
+def expense_po_cli():
+    """Interactively list or submit Non-Inventory / Expense Purchase Orders."""
+    print("\n--- Expense (Non-Inventory) Purchase Orders ---")
+    items = get_expense_pos(status_filter='ALL')
+    if items:
+        for e in items:
+            print(
+                f"  EPO #{e['epo_number']} | {e['vendor_name']} ({e['department']}) | "
+                f"{e['status']} / {e['ap_status']} | ${e['total_cost']:,.2f}"
+            )
+    else:
+        print("  No expense purchase orders recorded yet.")
+
+    if input("\nSubmit a new Expense PO? (y/n): ").strip().lower() != 'y':
+        return
+
+    vendor = input("Vendor Name: ").strip()
+    dept = input(f"Department ({'/'.join(EXPENSE_DEPARTMENTS)}) [Warehouse]: ").strip() or 'Warehouse'
+    default_eta = (datetime.now() + timedelta(days=7)).strftime("%Y-%m-%d")
+    eta = input(f"Expected Delivery Date (YYYY-MM-DD) [{default_eta}]: ").strip() or default_eta
+    cat = input(f"Category ({'/'.join(EXPENSE_CATEGORIES)}) [Warehouse Consumables]: ").strip() or 'Warehouse Consumables'
+    desc = input("Item Description: ").strip()
+    qty = input("Quantity: ").strip()
+    cost = input("Unit Cost: $").strip()
+    res = create_expense_po(
+        vendor_name=vendor,
+        items=[{'expense_category': cat, 'description': desc, 'quantity': qty, 'unit_cost': cost}],
+        expected_delivery_date=eta,
+        department=dept,
+    )
+    print(res['message'])
 
