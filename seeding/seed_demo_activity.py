@@ -62,6 +62,106 @@ def _iso_days_ago(days, ref=None):
     return (base - timedelta(days=days)).strftime('%Y-%m-%d')
 
 
+def _seed_multi_vendor_and_expense_demo(cursor, ref):
+    """Idempotently populate demo multi-supplier overrides and non-inventory Expense POs."""
+    # 1. Link several catalog SKUs to alternate approved suppliers in product_vendors
+    cursor.execute("SELECT COUNT(*) FROM product_vendors")
+    if int(cursor.fetchone()[0]) == 0:
+        cursor.execute("SELECT brand_id FROM brands ORDER BY brand_id ASC")
+        all_brands = [int(r[0]) for r in cursor.fetchall()]
+        cursor.execute("SELECT product_id, brand_id, base_cost FROM products ORDER BY product_id ASC LIMIT 12")
+        skus = cursor.fetchall()
+        if len(all_brands) >= 2 and skus:
+            for idx, sku in enumerate(skus[:7]):
+                pid = int(sku[0])
+                primary_bid = int(sku[1])
+                base_cost = float(sku[2] or 25.0)
+                alt_bid = next((b for b in all_brands if b != primary_bid), None)
+                if alt_bid is None:
+                    continue
+                is_pref = 1 if idx in (0, 2) else 0
+                alt_cost = round(base_cost * (0.94 if is_pref else 1.04), 2)
+                lead_days = 7 if is_pref else 18
+                cursor.execute("""
+                    INSERT OR IGNORE INTO product_vendors (
+                        product_id, brand_id, vendor_sku, vendor_cost, lead_time_days, is_preferred, notes
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    pid, alt_bid, f"ALT-{pid}-{alt_bid}", alt_cost, lead_days, is_pref,
+                    'Negotiated alternate supply contract' if is_pref else 'Backup secondary supplier',
+                ))
+
+    # 2. Populate 5 realistic Non-Inventory / Expense POs (9001-9005)
+    cursor.execute("SELECT COUNT(*) FROM expense_purchase_orders")
+    if int(cursor.fetchone()[0]) == 0:
+        epo_specs = [
+            (
+                9001, 'Uline Packaging Supply', 'Warehouse', 28, 22, 'RECEIVED', 'PAID', 68.50,
+                'Quarterly pallet wrap and banding replenishment', 'inv_staff', 'inv_mgr', 21, 12,
+                [
+                    ('Packaging & Pallets', '80-Gauge Stretch Wrap Rolls (Case of 4)', 'CASE', 12, 54.00),
+                    ('Packaging & Pallets', 'Heat-Treated 48x40 Wooden Pallets', 'EA', 40, 14.50),
+                ],
+            ),
+            (
+                9002, 'Zebra Print Solutions', 'Fulfillment', 14, 7, 'RECEIVED', 'OPEN_AP', 22.00,
+                'RF scanner dock printer thermal labels', 'inv_staff', 'wh_mgr', 6, None,
+                [
+                    ('Warehouse Consumables', '4x6 Thermal Shipping Labels (Roll of 1000)', 'ROLL', 25, 16.80),
+                ],
+            ),
+            (
+                9003, 'Staples Business Advantage', 'Office & Admin', 5, -3, 'APPROVED', 'UNBILLED', 0.0,
+                'Front desk toner and copy paper', 'fin_staff', 'fin_mgr', None, None,
+                [
+                    ('Office Supplies', 'Laser Printer Toner Cartridge (Black)', 'EA', 4, 89.00),
+                    ('Office Supplies', '8.5x11 Copy Paper (Case)', 'CASE', 6, 42.00),
+                ],
+            ),
+            (
+                9004, 'Grainger Safety Supply', 'Warehouse', 1, -6, 'PENDING_APPROVAL', 'UNBILLED', 0.0,
+                'Seasonal PPE restock awaiting manager approval', 'inv_staff', None, None, None,
+                [
+                    ('Safety & PPE', 'High-Vis Class 2 Safety Vests', 'EA', 20, 14.25),
+                    ('Safety & PPE', 'Cut-Resistant Work Gloves (Box of 12)', 'BOX', 8, 38.50),
+                ],
+            ),
+            (
+                9005, 'Apex Dock Equipment', 'Facilities', 19, 10, 'REJECTED', 'UNBILLED', 0.0,
+                'Deferred until Q1 facilities budget refresh', 'inv_staff', 'fin_mgr', None, None,
+                [
+                    ('Equipment & Maintenance', 'Forklift Battery Watering Kit', 'KIT', 2, 315.00),
+                ],
+            ),
+        ]
+        for (epo_num, vendor, dept, ord_ago, eta_ago, st, ap, ship_tax, notes,
+             creator, reviewer, rec_ago, paid_ago, lines) in epo_specs:
+            odate = _iso_days_ago(ord_ago, ref)
+            eta = _iso_days_ago(eta_ago, ref)
+            app_at = f"{odate} 15:00:00" if reviewer else None
+            rec_date = _iso_days_ago(rec_ago, ref) if rec_ago is not None else None
+            paid_date = _iso_days_ago(paid_ago, ref) if paid_ago is not None else None
+            cursor.execute("""
+                INSERT INTO expense_purchase_orders (
+                    epo_number, vendor_name, department, order_date, expected_delivery_date,
+                    status, ap_status, shipping_tax_cost, notes, created_by,
+                    approved_by, approved_at, received_date, paid_date
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                epo_num, vendor, dept, odate, eta, st, ap, ship_tax, notes,
+                creator, reviewer, app_at, rec_date, paid_date,
+            ))
+            for cat, desc, unit, qty, cost in lines:
+                cursor.execute("""
+                    INSERT INTO expense_po_items (
+                        epo_number, expense_category, description, unit, quantity, unit_cost
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?)
+                """, (epo_num, cat, desc, unit, qty, cost))
+
+
 def seed_demo_data(as_of_date=None):
     """Populate rich multi-period demo users, customers, orders, POs, and audits idempotently."""
     database.initialize_local_database()
@@ -82,6 +182,7 @@ def seed_demo_data(as_of_date=None):
         # Marker check so re-running does not duplicate demo orders/POs/books
         cursor.execute("SELECT COUNT(*) FROM cycle_count_books WHERE book_name LIKE '[DEMO]%'")
         if cursor.fetchone()[0] > 0:
+            _seed_multi_vendor_and_expense_demo(cursor, ref)
             conn.commit()
             print(f"Demo activity already present (added {users_added} new user(s)).")
             return {'already_seeded': True, 'users_added': users_added}
@@ -299,6 +400,7 @@ def seed_demo_data(as_of_date=None):
                 VALUES (?, ?, ?, ?, ?, ?, 'Demo historical movement', ?, ?)
             """, (prod['product_id'], ttype, delta, before, after, f'DEMO-{idx+1}', ts, rng.choice(['inv_staff', 'picker1', 'inv_mgr'])))
 
+        _seed_multi_vendor_and_expense_demo(cursor, ref)
         conn.commit()
         print(
             f"[SUCCESS] Seeded demo activity: {users_added} new user(s), {len(acct_ids)} customers, "

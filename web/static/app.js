@@ -52,7 +52,7 @@
     { id: 'orders', label: 'Order History', subtitle: 'Sales ledger, invoice lookup & department KPIs', perms: ['ORDER_HISTORY'] },
     { id: 'fulfillment', label: 'Fulfillment', subtitle: 'Open allocations, pick tickets & shipping', perms: ['FULFILLMENT'] },
     { id: 'catalog', label: 'Catalog & Kits', subtitle: 'Products, manager-gated pricing, counts & BOM rules', perms: ['CATALOG_VIEW'] },
-    { id: 'purchasing', label: 'Purchasing', subtitle: 'Replenishment alerts, manual/auto POs & dock receiving', perms: ['PURCHASING', 'PURCHASING_VIEW'] },
+    { id: 'purchasing', label: 'Purchasing', subtitle: 'Multi-supplier sourcing, inventory POs & non-inventory expense POs', perms: ['PURCHASING', 'PURCHASING_VIEW', 'EXPENSE_PO_MANAGE', 'EXPENSE_PO_APPROVE'] },
     { id: 'warehouse', label: 'Warehouse Bins', subtitle: 'Capacity projection, bin search & putaway slotting', perms: ['WAREHOUSE_MANAGE', 'CATALOG_VIEW'] },
     { id: 'auditing', label: 'Auditing', subtitle: 'Cycle count books, blind counts & stock ledger', perms: ['AUDITING'] },
     { id: 'customers', label: 'Customers & AR', subtitle: 'Searchable accounts, credit limits & payment ledger', perms: ['CUSTOMER_VIEW'] },
@@ -280,6 +280,8 @@
       BACKORDERED: 'badge-rose', 'OUT OF STOCK': 'badge-rose', HIGH: 'badge-rose', '90+d': 'badge-rose',
       '61-90d': 'badge-amber', '31-60d': 'badge-amber', '0-30d': 'badge-indigo', 'NO PAYMENT': 'badge-amber',
       REQUIRED: 'badge-indigo', OPTIONAL: 'badge-emerald', IGNORE: 'badge-slate',
+      PENDING_APPROVAL: 'badge-amber', APPROVED: 'badge-indigo', REJECTED: 'badge-rose',
+      OPEN_AP: 'badge-amber', PAID: 'badge-emerald', UNBILLED: 'badge-slate', PREFERRED: 'badge-emerald',
     };
     return `<span class="badge ${map[up] || 'badge-slate'}">${esc(s)}</span>`;
   }
@@ -1203,7 +1205,7 @@
             <span id="cat-meta" class="muted sm"></span>
           </div>
           <div class="table-wrap"><table id="cat-table">
-            <thead><tr><th>SKU</th><th>Category</th><th>Brand</th><th>Product</th><th class="text-right">Price</th><th class="text-right">Landed Cost</th><th class="text-right">OnHand / Avail / Incom</th>${(canEdit || canPrice) ? '<th>Actions</th>' : ''}</tr></thead>
+            <thead><tr><th>SKU</th><th>Category</th><th>Brand</th><th>Product</th><th class="text-right">Price</th><th class="text-right">Landed Cost</th><th class="text-right">OnHand / Avail / Incom</th><th>Actions</th></tr></thead>
             <tbody></tbody>
           </table></div>
           <div id="cat-pager" class="flex-between mt-2"></div>
@@ -1230,12 +1232,13 @@
             <td class="text-right">${money(p.unit_price)}</td>
             <td class="text-right">${money(p.landed_cost)}</td>
             <td class="text-right">${p.quantity_on_hand} / <strong>${p.available}</strong> / ${p.quantity_incoming}</td>
-            ${(canEdit || canPrice) ? `<td class="flex">
+            <td class="flex">
+              <button class="btn btn-outline btn-sm" data-pv="${p.product_id}">Vendors</button>
               ${canPrice ? `<button class="btn btn-outline btn-sm" data-price="${p.product_id}">Price</button>` : ''}
               ${canEdit ? `<button class="btn btn-outline btn-sm" data-editp="${p.product_id}">Edit</button>
               <button class="btn btn-outline btn-sm" data-cc="${p.product_id}">Count</button>
               <button class="btn btn-danger btn-sm" data-del="${p.product_id}">&times;</button>` : ''}
-            </td>` : ''}
+            </td>
           </tr>`).join('') : '<tr><td colspan="8" class="muted">No matching products found.</td></tr>';
 
         const pagerBtns = [];
@@ -1258,6 +1261,10 @@
             state.catalogPage = Number(btn.dataset.cpage);
             paint($('#cat-search').value);
           };
+        });
+        $('#cat-table').querySelectorAll('[data-pv]').forEach((b) => {
+          const p = products.find((x) => x.product_id == b.dataset.pv);
+          b.onclick = () => openProductVendorsModal(p.product_id, `${p.product_name} (${p.sub_type})`, renderCatalog);
         });
         $('#cat-table').querySelectorAll('[data-price]').forEach((b) => {
           const p = products.find((x) => x.product_id == b.dataset.price);
@@ -1377,30 +1384,157 @@
     });
   }
 
+  // --- Reusable Multi-Supplier (`product_vendors`) Modal ---
+  async function openProductVendorsModal(productId, productLabel, onChanged) {
+    const canManage = hasPerm('PURCHASING') || hasPerm('INVENTORY_MANAGE');
+    const [vendors, hier] = await Promise.all([
+      api(`/api/catalog/products/${productId}/vendors`),
+      canManage ? api('/api/catalog/hierarchy') : Promise.resolve({ brands: [] }),
+    ]);
+
+    const rowsHtml = vendors.map((v) => `
+      <tr>
+        <td><strong>${esc(v.brand_name)}</strong>${v.vendor_sku ? `<div class="sm muted">Vendor SKU: ${esc(v.vendor_sku)}</div>` : ''}</td>
+        <td>${v.is_catalog_primary ? '<span class="badge badge-indigo">Primary</span>' : '<span class="badge badge-slate">Alternate</span>'}</td>
+        <td class="text-right">${money(v.vendor_cost)}</td>
+        <td class="text-right">${v.lead_time_days}d</td>
+        <td>${v.is_preferred ? statusBadge('PREFERRED') : '<span class="muted sm">—</span>'}</td>
+        ${canManage ? `<td class="flex">
+          ${!v.is_preferred ? `<button type="button" class="btn btn-outline btn-sm" data-pvpref="${v.brand_id}" data-pvcost="${v.vendor_cost}" data-pvlead="${v.lead_time_days}" data-pvsku="${esc(v.vendor_sku || '')}" data-pvnotes="${esc(v.notes || '')}">Set Preferred</button>` : ''}
+          ${v.has_explicit_override ? `<button type="button" class="btn btn-danger btn-sm" data-pvdel="${v.brand_id}">Remove</button>` : ''}
+        </td>` : ''}
+      </tr>`).join('');
+
+    const formHtml = canManage ? `
+      <hr style="border:none;border-top:1px solid var(--border);margin:16px 0;" />
+      <h4 style="margin:0 0 10px;">Add / Update Approved Supplier</h4>
+      <form id="pv-form">
+        <div class="form-row">
+          <div class="form-group"><label>Vendor Brand</label><select name="brand_id">${hier.brands.map((b) => `<option value="${b.brand_id}">${esc(b.brand_name)}</option>`).join('')}</select></div>
+          <div class="form-group"><label>Negotiated Cost ($)</label><input name="vendor_cost" type="number" step="0.01" min="0" required /></div>
+          <div class="form-group"><label>Lead Time (Days)</label><input name="lead_time_days" type="number" min="0" value="14" required /></div>
+        </div>
+        <div class="form-row">
+          <div class="form-group"><label>Vendor SKU (optional)</label><input name="vendor_sku" placeholder="e.g. SUP-1042" /></div>
+          <div class="form-group"><label>Notes (optional)</label><input name="notes" placeholder="Contract / MOQ note" /></div>
+        </div>
+        <div class="flex-between">
+          <label class="flex sm"><input type="checkbox" name="is_preferred" /> Mark as Preferred Supplier (routes auto-POs here)</label>
+          <button type="submit" class="btn btn-primary btn-sm">Save Supplier</button>
+        </div>
+      </form>` : '';
+
+    openModal(`Approved Suppliers — #${productId} ${productLabel}`, `
+      <div class="table-wrap"><table>
+        <thead><tr><th>Vendor</th><th>Type</th><th class="text-right">Cost</th><th class="text-right">Lead</th><th>Status</th>${canManage ? '<th>Actions</th>' : ''}</tr></thead>
+        <tbody>${rowsHtml || '<tr><td colspan="6" class="muted">No vendors found.</td></tr>'}</tbody>
+      </table></div>
+      ${formHtml}`);
+
+    if (!canManage) return;
+    $('#modal-body').querySelectorAll('[data-pvpref]').forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          const res = await api(`/api/catalog/products/${productId}/vendors`, {
+            method: 'POST',
+            body: JSON.stringify({
+              brand_id: Number(btn.dataset.pvpref),
+              vendor_cost: Number(btn.dataset.pvcost),
+              lead_time_days: Number(btn.dataset.pvlead),
+              vendor_sku: btn.dataset.pvsku || null,
+              notes: btn.dataset.pvnotes || null,
+              is_preferred: true,
+            }),
+          });
+          toast(res.message);
+          await openProductVendorsModal(productId, productLabel, onChanged);
+          if (onChanged) onChanged();
+        } catch (err) { toast(err.message, 'error'); }
+      };
+    });
+    $('#modal-body').querySelectorAll('[data-pvdel]').forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          const res = await api(`/api/catalog/products/${productId}/vendors/${btn.dataset.pvdel}`, { method: 'DELETE' });
+          toast(res.message);
+          await openProductVendorsModal(productId, productLabel, onChanged);
+          if (onChanged) onChanged();
+        } catch (err) { toast(err.message, 'error'); }
+      };
+    });
+    $('#pv-form').onsubmit = async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        const res = await api(`/api/catalog/products/${productId}/vendors`, {
+          method: 'POST',
+          body: JSON.stringify({
+            brand_id: Number(fd.get('brand_id')),
+            vendor_cost: Number(fd.get('vendor_cost')),
+            lead_time_days: Number(fd.get('lead_time_days')),
+            vendor_sku: fd.get('vendor_sku') || null,
+            notes: fd.get('notes') || null,
+            is_preferred: fd.get('is_preferred') === 'on',
+          }),
+        });
+        toast(res.message);
+        await openProductVendorsModal(productId, productLabel, onChanged);
+        if (onChanged) onChanged();
+      } catch (err) { toast(err.message, 'error'); }
+    };
+  }
+
   // --- 6. PURCHASING ---
   async function renderPurchasing() {
+    const canViewInvPo = hasPerm('PURCHASING') || hasPerm('PURCHASING_VIEW');
     const canEdit = hasPerm('PURCHASING');
-    $('#topbar-actions').innerHTML = canEdit ? `
-      <button class="btn btn-outline btn-sm" id="po-manual-btn">+ Manual PO</button>
-      <button class="btn btn-primary btn-sm" id="po-auto-btn">Auto-Generate POs</button>` : '';
+    const canExpenseCreate = hasPerm('EXPENSE_PO_MANAGE') || canEdit;
+    const canExpenseApprove = hasPerm('EXPENSE_PO_APPROVE');
+    const canExpensePay = hasPerm('FINANCE_MANAGE');
+
+    if (!canViewInvPo) {
+      state.purchasingTab = 'expense';
+    } else if (!['low-stock', 'active', 'all', 'expense'].includes(state.purchasingTab)) {
+      state.purchasingTab = 'low-stock';
+    }
+
+    $('#topbar-actions').innerHTML = `
+      ${canExpenseCreate ? '<button class="btn btn-outline btn-sm" id="epo-new-btn">+ Expense PO</button>' : ''}
+      ${canEdit ? '<button class="btn btn-outline btn-sm" id="po-manual-btn">+ Manual PO</button><button class="btn btn-primary btn-sm" id="po-auto-btn">Auto-Generate POs</button>' : ''}`;
+
     const tabsHtml = `
       <div class="tabs">
-        <button class="tab-btn ${state.purchasingTab === 'low-stock' ? 'active' : ''}" data-ptab="low-stock">Low-Stock Replenishment</button>
-        <button class="tab-btn ${state.purchasingTab === 'active' ? 'active' : ''}" data-ptab="active">Active POs</button>
-        <button class="tab-btn ${state.purchasingTab === 'all' ? 'active' : ''}" data-ptab="all">All POs</button>
+        ${canViewInvPo ? `
+          <button class="tab-btn ${state.purchasingTab === 'low-stock' ? 'active' : ''}" data-ptab="low-stock">Low-Stock Replenishment</button>
+          <button class="tab-btn ${state.purchasingTab === 'active' ? 'active' : ''}" data-ptab="active">Active POs</button>
+          <button class="tab-btn ${state.purchasingTab === 'all' ? 'active' : ''}" data-ptab="all">All POs</button>` : ''}
+        <button class="tab-btn ${state.purchasingTab === 'expense' ? 'active' : ''}" data-ptab="expense">Expense / Supplies POs</button>
       </div>`;
 
     if (state.purchasingTab === 'low-stock') {
       const items = await api('/api/purchasing/low-stock');
       $('#view-content').innerHTML = `${tabsHtml}
         <div class="card"><div class="table-wrap"><table>
-          <thead><tr><th>SKU</th><th>Brand</th><th>Product</th><th class="text-right">Pos / ROP</th><th class="text-right">Suggest</th><th>Urgency</th>${canEdit ? '<th></th>' : ''}</tr></thead>
+          <thead><tr><th>SKU</th><th>Preferred Vendor</th><th>Product</th><th class="text-right">Pos / ROP</th><th class="text-right">Suggest</th><th>Urgency</th><th>Actions</th></tr></thead>
           <tbody>${items.length ? items.slice(0, 120).map((i) => `
-            <tr><td>#${i.product_id}</td><td>${esc(i.brand_name)}</td><td>${esc(i.product_name)} (${esc(i.sub_type)})</td>
-            <td class="text-right">${i.inventory_position} / ${i.reorder_point}</td><td class="text-right"><strong>${i.suggested_order_qty}</strong></td><td>${statusBadge(i.urgency)}</td>
-            ${canEdit ? `<td><button class="btn btn-outline btn-sm" data-rop="${i.product_id}" data-cur="${i.reorder_point}">ROP</button></td>` : ''}</tr>`).join('')
+            <tr>
+              <td>#${i.product_id}</td>
+              <td>${esc(i.brand_name)}${i.using_alternate_vendor ? ' <span class="badge badge-indigo">Alt</span>' : ''}${i.alternate_vendor_count > 0 ? `<div class="sm muted">${i.alternate_vendor_count} alt supplier(s)</div>` : ''}</td>
+              <td>${esc(i.product_name)} (${esc(i.sub_type)})</td>
+              <td class="text-right">${i.inventory_position} / ${i.reorder_point}</td>
+              <td class="text-right"><strong>${i.suggested_order_qty}</strong></td>
+              <td>${statusBadge(i.urgency)}</td>
+              <td class="flex">
+                <button class="btn btn-outline btn-sm" data-lpv="${i.product_id}">Vendors</button>
+                ${canEdit ? `<button class="btn btn-outline btn-sm" data-rop="${i.product_id}" data-cur="${i.reorder_point}">ROP</button>` : ''}
+              </td>
+            </tr>`).join('')
             : '<tr><td colspan="7" class="muted">All SKUs are above their reorder points.</td></tr>'}</tbody>
         </table></div></div>`;
+      $('#view-content').querySelectorAll('[data-lpv]').forEach((b) => {
+        const i = items.find((x) => x.product_id == b.dataset.lpv);
+        b.onclick = () => openProductVendorsModal(i.product_id, `${i.product_name} (${i.sub_type})`, renderPurchasing);
+      });
       if (canEdit) {
         $('#view-content').querySelectorAll('[data-rop]').forEach((b) => {
           b.onclick = () => {
@@ -1419,6 +1553,134 @@
           };
         });
       }
+    } else if (state.purchasingTab === 'expense') {
+      const data = await api('/api/purchasing/expense-pos');
+      const s = data.summary || {};
+      const rows = data.items || [];
+      $('#view-content').innerHTML = `${tabsHtml}
+        <div class="kpi-grid">
+          <div class="kpi-card"><div class="kpi-label">Pending Approval</div><div class="kpi-value">${num(s.pending_approval_count)}</div><div class="kpi-sub">${num(s.approved_count)} approved awaiting delivery</div></div>
+          <div class="kpi-card"><div class="kpi-label">Open AP Balance</div><div class="kpi-value">${money(s.open_ap_balance)}</div><div class="kpi-sub">${num(s.open_ap_count)} received unpaid invoice(s)</div></div>
+          <div class="kpi-card"><div class="kpi-label">Paid AP Total</div><div class="kpi-value">${money(s.paid_total)}</div><div class="kpi-sub">Settled non-inventory spend</div></div>
+          <div class="kpi-card"><div class="kpi-label">Total Supplies Spend</div><div class="kpi-value">${money(s.total_spend)}</div><div class="kpi-sub">Excludes rejected &amp; cancelled</div></div>
+        </div>
+        <div class="card">
+          <div class="filter-bar">
+            <input id="epo-search" type="search" placeholder="Search EPO #, vendor, department..." />
+            <select id="epo-st-filter">
+              <option value="ALL">All Statuses</option>
+              <option value="PENDING_APPROVAL">Pending Approval</option>
+              <option value="APPROVED">Approved</option>
+              <option value="RECEIVED">Received</option>
+              <option value="REJECTED">Rejected</option>
+              <option value="CANCELLED">Cancelled</option>
+            </select>
+            <select id="epo-ap-filter">
+              <option value="ALL">All AP States</option>
+              <option value="UNBILLED">Unbilled</option>
+              <option value="OPEN_AP">Open AP</option>
+              <option value="PAID">Paid</option>
+            </select>
+          </div>
+          <div class="table-wrap"><table id="epo-table">
+            <thead><tr><th>EPO #</th><th>Vendor</th><th>Dept</th><th>Status</th><th>AP</th><th>ETA</th><th class="text-right">Total</th><th>Actions</th></tr></thead>
+            <tbody></tbody>
+          </table></div>
+        </div>`;
+
+      const paintEpos = () => {
+        const q = $('#epo-search').value.trim().toLowerCase();
+        const st = $('#epo-st-filter').value;
+        const ap = $('#epo-ap-filter').value;
+        const filtered = rows.filter((e) => {
+          const matchQ = !q || `${e.epo_number} ${e.vendor_name} ${e.department} ${e.notes || ''}`.toLowerCase().includes(q);
+          return matchQ && (st === 'ALL' || e.status === st) && (ap === 'ALL' || e.ap_status === ap);
+        });
+        $('#epo-table tbody').innerHTML = filtered.length ? filtered.map((e) => `
+          <tr>
+            <td><button type="button" class="btn btn-outline btn-sm" data-epodet="${e.epo_number}">#${e.epo_number}</button></td>
+            <td><strong>${esc(e.vendor_name)}</strong><div class="sm muted">${e.line_count} line(s)</div></td>
+            <td>${esc(e.department)}</td>
+            <td>${statusBadge(e.status)}</td>
+            <td>${statusBadge(e.ap_status)}</td>
+            <td>${esc(e.expected_delivery_date)}</td>
+            <td class="text-right"><strong>${money(e.total_cost)}</strong></td>
+            <td class="flex wrap">
+              ${e.status === 'PENDING_APPROVAL' && canExpenseApprove ? `
+                <button class="btn btn-success btn-sm" data-epoact="approve" data-epo="${e.epo_number}">Approve</button>
+                <button class="btn btn-danger btn-sm" data-epoact="reject" data-epo="${e.epo_number}">Reject</button>` : ''}
+              ${e.status === 'APPROVED' && canExpenseCreate ? `<button class="btn btn-success btn-sm" data-eporec="${e.epo_number}">Receive</button>` : ''}
+              ${e.status === 'RECEIVED' && e.ap_status === 'OPEN_AP' && canExpensePay ? `<button class="btn btn-primary btn-sm" data-epopay="${e.epo_number}">Pay AP</button>` : ''}
+              ${['PENDING_APPROVAL', 'APPROVED'].includes(e.status) && (canExpenseCreate || canExpenseApprove) ? `<button class="btn btn-outline btn-sm" data-epocan="${e.epo_number}">Cancel</button>` : ''}
+            </td>
+          </tr>`).join('') : '<tr><td colspan="8" class="muted">No expense purchase orders match your filters.</td></tr>';
+
+        $('#epo-table').querySelectorAll('[data-epodet]').forEach((b) => {
+          b.onclick = async () => {
+            const det = await api(`/api/purchasing/expense-pos/${b.dataset.epodet}`);
+            const h = det.header;
+            openModal(`Expense PO #${h.epo_number} — ${h.vendor_name}`, `
+              <div class="flex wrap mb-2">${statusBadge(h.status)} ${statusBadge(h.ap_status)} <span class="sm muted">${esc(h.department)} · ETA ${esc(h.expected_delivery_date)}</span></div>
+              ${h.notes ? `<div class="alert alert-info">${esc(h.notes)}</div>` : ''}
+              <div class="table-wrap"><table>
+                <thead><tr><th>Category</th><th>Description</th><th class="text-right">Qty</th><th class="text-right">Unit Cost</th><th class="text-right">Total</th></tr></thead>
+                <tbody>${det.lines.map((l) => `<tr><td>${esc(l.expense_category)}</td><td>${esc(l.description)}</td><td class="text-right">${l.quantity} ${esc(l.unit)}</td><td class="text-right">${money(l.unit_cost)}</td><td class="text-right">${money(l.line_total)}</td></tr>`).join('')}</tbody>
+              </table></div>
+              <div class="text-right mt-2">
+                <div class="sm muted">Subtotal: ${money(h.subtotal)} · Shipping/Tax: ${money(h.shipping_tax_cost)}</div>
+                <div style="font-size:16px;font-weight:700;">Total: ${money(h.total_cost)}</div>
+                <div class="sm muted mt-1">Created by ${esc(h.created_by || 'system')}${h.approved_by ? ` · Reviewed by ${esc(h.approved_by)}` : ''}${h.paid_date ? ` · Paid ${esc(h.paid_date)}` : ''}</div>
+              </div>`);
+          };
+        });
+        $('#epo-table').querySelectorAll('[data-epoact]').forEach((b) => {
+          b.onclick = async () => {
+            try {
+              const res = await api(`/api/purchasing/expense-pos/${b.dataset.epo}/review`, { method: 'POST', body: JSON.stringify({ decision: b.dataset.epoact }) });
+              toast(res.message); renderPurchasing();
+            } catch (err) { toast(err.message, 'error'); }
+          };
+        });
+        $('#epo-table').querySelectorAll('[data-eporec]').forEach((b) => {
+          b.onclick = () => {
+            openModal(`Receive Expense PO #${b.dataset.eporec}`, `
+              <form id="epo-rec-form">
+                <div class="form-group"><label>Shipping / Tax Charge ($)</label><input name="shipping_tax_cost" type="number" step="0.01" min="0" value="0" /></div>
+                <div class="sm muted mb-2">Non-inventory supplies will not change sellable stock or bin capacity; this posts directly to OPEN_AP.</div>
+                <button type="submit" class="btn btn-success">Mark Received &amp; Post AP</button>
+              </form>`);
+            $('#epo-rec-form').onsubmit = async (e) => {
+              e.preventDefault();
+              const ship = Number(new FormData(e.target).get('shipping_tax_cost') || 0);
+              try {
+                const res = await api(`/api/purchasing/expense-pos/${b.dataset.eporec}/receive`, { method: 'POST', body: JSON.stringify({ shipping_tax_cost: ship }) });
+                closeModal(); toast(res.message); renderPurchasing();
+              } catch (err) { toast(err.message, 'error'); }
+            };
+          };
+        });
+        $('#epo-table').querySelectorAll('[data-epopay]').forEach((b) => {
+          b.onclick = async () => {
+            try {
+              const res = await api(`/api/purchasing/expense-pos/${b.dataset.epopay}/pay`, { method: 'POST' });
+              toast(res.message); renderPurchasing();
+            } catch (err) { toast(err.message, 'error'); }
+          };
+        });
+        $('#epo-table').querySelectorAll('[data-epocan]').forEach((b) => {
+          b.onclick = async () => {
+            if (!confirm(`Cancel Expense PO #${b.dataset.epocan}?`)) return;
+            try {
+              const res = await api(`/api/purchasing/expense-pos/${b.dataset.epocan}/cancel`, { method: 'POST' });
+              toast(res.message); renderPurchasing();
+            } catch (err) { toast(err.message, 'error'); }
+          };
+        });
+      };
+      paintEpos();
+      $('#epo-search').oninput = paintEpos;
+      $('#epo-st-filter').onchange = paintEpos;
+      $('#epo-ap-filter').onchange = paintEpos;
     } else {
       const filter = state.purchasingTab === 'active' ? 'ACTIVE' : 'ALL';
       const pos = await api(`/api/purchasing/pos?status_filter=${filter}`);
@@ -1471,6 +1733,77 @@
     $('#view-content').querySelectorAll('[data-ptab]').forEach((b) => {
       b.onclick = () => { state.purchasingTab = b.dataset.ptab; renderPurchasing(); };
     });
+    if (canExpenseCreate && $('#epo-new-btn')) {
+      $('#epo-new-btn').onclick = async () => {
+        const meta = await api('/api/purchasing/expense-pos');
+        const defaultEta = new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10);
+        const draftLines = [];
+        openModal('Submit Non-Inventory / Expense PO', `
+          <div class="form-row">
+            <div class="form-group"><label>Vendor Name</label><input id="epo-vendor" placeholder="e.g. Uline Packaging Supply" required /></div>
+            <div class="form-group"><label>Department</label><select id="epo-dept">${meta.departments.map((d) => `<option>${esc(d)}</option>`).join('')}</select></div>
+            <div class="form-group"><label>Expected Date</label><input id="epo-eta" type="date" value="${defaultEta}" /></div>
+          </div>
+          <div class="form-group"><label>Notes (optional)</label><input id="epo-notes" placeholder="Reason or budget code" /></div>
+          <div class="form-row mb-1">
+            <div class="form-group"><label>Category</label><select id="epo-cat">${meta.categories.map((c) => `<option>${esc(c)}</option>`).join('')}</select></div>
+            <div class="form-group"><label>Description</label><input id="epo-desc" placeholder="e.g. Stretch wrap rolls" /></div>
+            <div class="form-group" style="max-width:90px;"><label>Qty</label><input id="epo-qty" type="number" step="0.01" min="0.01" value="1" /></div>
+            <div class="form-group" style="max-width:100px;"><label>Unit</label><input id="epo-unit" value="EA" /></div>
+            <div class="form-group" style="max-width:110px;"><label>Unit Cost</label><input id="epo-cost" type="number" step="0.01" min="0" value="0" /></div>
+          </div>
+          <button type="button" class="btn btn-outline btn-sm mb-2" id="epo-addline">+ Add Expense Line</button>
+          <div id="epo-lines" class="table-wrap mb-2"></div>
+          <div class="flex-between wrap">
+            <div>
+              <strong id="epo-total">Subtotal: $0.00</strong>
+              ${canExpenseApprove ? '<label class="flex sm mt-1"><input type="checkbox" id="epo-auto-app" /> Approve immediately</label>' : ''}
+            </div>
+            <button type="button" class="btn btn-primary" id="epo-submit">Submit Expense PO</button>
+          </div>`);
+        const renderDraft = () => {
+          const sum = draftLines.reduce((a, l) => a + l.quantity * l.unit_cost, 0);
+          $('#epo-total').textContent = `Subtotal: ${money(sum)}`;
+          $('#epo-lines').innerHTML = draftLines.length ? `<table><thead><tr><th>Category</th><th>Description</th><th class="text-right">Qty</th><th class="text-right">Cost</th><th></th></tr></thead>
+            <tbody>${draftLines.map((l, i) => `<tr><td>${esc(l.expense_category)}</td><td>${esc(l.description)}</td><td class="text-right">${l.quantity} ${esc(l.unit)}</td><td class="text-right">${money(l.unit_cost)}</td><td><button type="button" class="btn btn-outline btn-sm" data-erm="${i}">&times;</button></td></tr>`).join('')}</tbody></table>`
+            : '<div class="muted sm">No expense lines added yet.</div>';
+          $('#epo-lines').querySelectorAll('[data-erm]').forEach((b) => { b.onclick = () => { draftLines.splice(Number(b.dataset.erm), 1); renderDraft(); }; });
+        };
+        $('#epo-addline').onclick = () => {
+          const desc = $('#epo-desc').value.trim();
+          if (!desc) return toast('Enter an item description.', 'error');
+          draftLines.push({
+            expense_category: $('#epo-cat').value,
+            description: desc,
+            unit: $('#epo-unit').value.trim() || 'EA',
+            quantity: Number($('#epo-qty').value || 1),
+            unit_cost: Number($('#epo-cost').value || 0),
+          });
+          $('#epo-desc').value = '';
+          renderDraft();
+        };
+        $('#epo-submit').onclick = async () => {
+          const vendor = $('#epo-vendor').value.trim();
+          if (!vendor) return toast('Enter a vendor name.', 'error');
+          if (!draftLines.length) return toast('Add at least one expense line.', 'error');
+          try {
+            const res = await api('/api/purchasing/expense-pos', {
+              method: 'POST',
+              body: JSON.stringify({
+                vendor_name: vendor,
+                department: $('#epo-dept').value,
+                expected_delivery_date: $('#epo-eta').value,
+                notes: $('#epo-notes').value.trim() || null,
+                auto_approve: Boolean($('#epo-auto-app')?.checked),
+                items: draftLines,
+              }),
+            });
+            closeModal(); toast(res.message); state.purchasingTab = 'expense'; renderPurchasing();
+          } catch (err) { toast(err.message, 'error'); }
+        };
+        renderDraft();
+      };
+    }
     if (canEdit && $('#po-auto-btn')) {
       $('#po-auto-btn').onclick = async () => {
         try {
@@ -1481,7 +1814,7 @@
     }
     if (canEdit && $('#po-manual-btn')) {
       $('#po-manual-btn').onclick = async () => {
-        const [hier, products] = await Promise.all([api('/api/catalog/hierarchy'), api('/api/catalog/products')]);
+        const hier = await api('/api/catalog/hierarchy');
         const defaultEta = new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10);
         const draftLines = [];
         openModal('Create Manual Purchase Order', `
@@ -1490,7 +1823,7 @@
             <div class="form-group"><label>Expected Delivery Date</label><input id="mpo-eta" type="date" value="${defaultEta}" /></div>
           </div>
           <div class="form-row mb-1">
-            <div class="form-group"><label>Brand SKU</label><select id="mpo-sku"></select></div>
+            <div class="form-group"><label>Orderable SKU (Primary + Approved Alternates)</label><select id="mpo-sku"></select></div>
             <div class="form-group" style="max-width:100px;"><label>Qty</label><input id="mpo-qty" type="number" min="1" value="25" /></div>
             <div class="form-group" style="max-width:120px;"><label>Unit Cost ($)</label><input id="mpo-cost" type="number" step="0.01" min="0" value="0" /></div>
           </div>
@@ -1501,11 +1834,14 @@
             <button type="button" class="btn btn-primary" id="mpo-submit">Submit Manual PO</button>
           </div>`);
 
-        const refreshBrandSkus = () => {
+        const refreshBrandSkus = async () => {
           const bid = Number($('#mpo-brand').value);
-          const matching = products.filter((p) => p.brand_id === bid);
-          $('#mpo-sku').innerHTML = matching.map((p) => `<option value="${p.product_id}" data-cost="${p.base_cost}">#${p.product_id} ${esc(p.product_name)} (${esc(p.sub_type)})</option>`).join('');
-          if (matching.length) $('#mpo-cost').value = matching[0].base_cost;
+          const matching = await api(`/api/purchasing/vendors/${bid}/products`);
+          $('#mpo-sku').innerHTML = matching.map((p) => {
+            const tag = p.relationship === 'Approved Alternate' ? ' [Alt Supplier]' : '';
+            return `<option value="${p.product_id}" data-cost="${p.effective_cost}">#${p.product_id} ${esc(p.product_name)} (${esc(p.sub_type)})${tag} · ${p.lead_time_days}d</option>`;
+          }).join('');
+          if (matching.length) $('#mpo-cost').value = matching[0].effective_cost;
         };
         const renderDraft = () => {
           const sum = draftLines.reduce((a, l) => a + l.quantity_ordered * l.unit_cost, 0);
@@ -1515,7 +1851,7 @@
             : '<div class="muted sm">No lines added yet.</div>';
           $('#mpo-lines').querySelectorAll('[data-mrm]').forEach((b) => { b.onclick = () => { draftLines.splice(Number(b.dataset.mrm), 1); renderDraft(); }; });
         };
-        $('#mpo-brand').onchange = () => { draftLines.length = 0; refreshBrandSkus(); renderDraft(); };
+        $('#mpo-brand').onchange = async () => { draftLines.length = 0; await refreshBrandSkus(); renderDraft(); };
         $('#mpo-sku').onchange = () => { $('#mpo-cost').value = $('#mpo-sku').selectedOptions[0]?.dataset.cost || 0; };
         $('#mpo-addline').onclick = () => {
           const sel = $('#mpo-sku');
@@ -1530,7 +1866,7 @@
             closeModal(); toast(res.message); state.purchasingTab = 'active'; renderPurchasing();
           } catch (err) { toast(err.message, 'error'); }
         };
-        refreshBrandSkus();
+        await refreshBrandSkus();
         renderDraft();
       };
     }

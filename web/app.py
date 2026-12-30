@@ -736,6 +736,135 @@ def api_set_reorder_point(
     return _raise_if_failed(purchasing.set_reorder_point(product_id, payload.reorder_point))
 
 
+@app.get('/api/catalog/products/{product_id}/vendors')
+def api_get_product_vendors(
+    product_id: int,
+    user: dict = Depends(require_permissions('CATALOG_VIEW', 'PURCHASING', 'PURCHASING_VIEW')),
+):
+    if not catalog.get_product_detail(product_id):
+        raise HTTPException(status_code=404, detail=f"Product #{product_id} not found.")
+    return purchasing.get_product_vendors(product_id)
+
+
+@app.post('/api/catalog/products/{product_id}/vendors')
+def api_upsert_product_vendor(
+    product_id: int,
+    payload: schemas.UpsertProductVendorRequest,
+    user: dict = Depends(require_permissions('PURCHASING', 'INVENTORY_MANAGE')),
+):
+    return _raise_if_failed(purchasing.upsert_product_vendor(
+        product_id=product_id,
+        brand_id=payload.brand_id,
+        vendor_cost=payload.vendor_cost,
+        lead_time_days=payload.lead_time_days,
+        vendor_sku=payload.vendor_sku,
+        is_preferred=payload.is_preferred,
+        notes=payload.notes,
+    ))
+
+
+@app.delete('/api/catalog/products/{product_id}/vendors/{brand_id}')
+def api_delete_product_vendor(
+    product_id: int,
+    brand_id: int,
+    user: dict = Depends(require_permissions('PURCHASING', 'INVENTORY_MANAGE')),
+):
+    return _raise_if_failed(purchasing.remove_product_vendor(product_id, brand_id))
+
+
+@app.get('/api/purchasing/vendors/{brand_id}/products')
+def api_get_vendor_products(
+    brand_id: int,
+    user: dict = Depends(require_permissions('PURCHASING', 'PURCHASING_VIEW', 'CATALOG_VIEW')),
+):
+    return purchasing.get_vendor_products(brand_id)
+
+
+@app.get('/api/purchasing/expense-pos')
+def api_list_expense_pos(
+    status_filter: str = 'ALL',
+    ap_filter: str = 'ALL',
+    user: dict = Depends(require_permissions(
+        'EXPENSE_PO_MANAGE', 'EXPENSE_PO_APPROVE', 'PURCHASING', 'PURCHASING_VIEW', 'FINANCE_MANAGE'
+    )),
+):
+    return {
+        'items': purchasing.get_expense_pos(status_filter=status_filter, ap_filter=ap_filter),
+        'summary': purchasing.get_expense_po_summary(),
+        'categories': list(purchasing.EXPENSE_CATEGORIES),
+        'departments': list(purchasing.EXPENSE_DEPARTMENTS),
+    }
+
+
+@app.get('/api/purchasing/expense-pos/{epo_number}')
+def api_expense_po_detail(
+    epo_number: int,
+    user: dict = Depends(require_permissions(
+        'EXPENSE_PO_MANAGE', 'EXPENSE_PO_APPROVE', 'PURCHASING', 'PURCHASING_VIEW', 'FINANCE_MANAGE'
+    )),
+):
+    header, lines = purchasing.get_expense_po_details(epo_number)
+    if not header:
+        raise HTTPException(status_code=404, detail=f"Expense PO #{epo_number} not found.")
+    return {'header': header, 'lines': lines}
+
+
+@app.post('/api/purchasing/expense-pos', status_code=201)
+def api_create_expense_po(
+    payload: schemas.CreateExpensePORequest,
+    user: dict = Depends(require_permissions('EXPENSE_PO_MANAGE', 'PURCHASING')),
+):
+    allow_auto = bool(payload.auto_approve and auth.has_permission('EXPENSE_PO_APPROVE', user))
+    return _raise_if_failed(purchasing.create_expense_po(
+        vendor_name=payload.vendor_name,
+        items=[ln.model_dump() for ln in payload.items],
+        expected_delivery_date=payload.expected_delivery_date,
+        department=payload.department,
+        notes=payload.notes,
+        order_date=payload.order_date,
+        created_by=user['username'],
+        auto_approve=allow_auto,
+    ))
+
+
+@app.post('/api/purchasing/expense-pos/{epo_number}/review')
+def api_review_expense_po(
+    epo_number: int,
+    payload: schemas.ReviewExpensePORequest,
+    user: dict = Depends(require_permissions('EXPENSE_PO_APPROVE')),
+):
+    return _raise_if_failed(purchasing.review_expense_po(
+        epo_number, payload.decision, reviewed_by=user['username']
+    ))
+
+
+@app.post('/api/purchasing/expense-pos/{epo_number}/receive')
+def api_receive_expense_po(
+    epo_number: int,
+    payload: schemas.ReceiveExpensePORequest,
+    user: dict = Depends(require_permissions('EXPENSE_PO_MANAGE', 'PURCHASING')),
+):
+    return _raise_if_failed(purchasing.receive_expense_po(
+        epo_number, shipping_tax_cost=payload.shipping_tax_cost, received_by=user['username']
+    ))
+
+
+@app.post('/api/purchasing/expense-pos/{epo_number}/pay')
+def api_pay_expense_po(
+    epo_number: int,
+    user: dict = Depends(require_permissions('FINANCE_MANAGE')),
+):
+    return _raise_if_failed(purchasing.pay_expense_po(epo_number, paid_by=user['username']))
+
+
+@app.post('/api/purchasing/expense-pos/{epo_number}/cancel')
+def api_cancel_expense_po(
+    epo_number: int,
+    user: dict = Depends(require_permissions('EXPENSE_PO_MANAGE', 'EXPENSE_PO_APPROVE', 'PURCHASING')),
+):
+    return _raise_if_failed(purchasing.cancel_expense_po(epo_number))
+
+
 # =============================================================================
 # WAREHOUSE BINS & LOGISTICS
 # =============================================================================

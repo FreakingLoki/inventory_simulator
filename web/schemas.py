@@ -169,6 +169,41 @@ class ReorderPointRequest(BaseModel):
     reorder_point: int
 
 
+class UpsertProductVendorRequest(BaseModel):
+    brand_id: int
+    vendor_cost: float
+    lead_time_days: int = 14
+    vendor_sku: Optional[str] = None
+    is_preferred: bool = False
+    notes: Optional[str] = None
+
+
+class ExpensePOLineInput(BaseModel):
+    expense_category: str = 'Warehouse Consumables'
+    description: str
+    unit: str = 'EA'
+    quantity: float
+    unit_cost: float
+
+
+class CreateExpensePORequest(BaseModel):
+    vendor_name: str
+    department: str = 'Warehouse'
+    expected_delivery_date: str
+    order_date: Optional[str] = None
+    notes: Optional[str] = None
+    auto_approve: bool = False
+    items: List[ExpensePOLineInput] = Field(default_factory=list)
+
+
+class ReviewExpensePORequest(BaseModel):
+    decision: str
+
+
+class ReceiveExpensePORequest(BaseModel):
+    shipping_tax_cost: float = 0.0
+
+
 # --- Warehouse & Logistics ---
 class CreateLocationRequest(BaseModel):
     building: str
