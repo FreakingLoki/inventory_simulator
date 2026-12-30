@@ -186,7 +186,8 @@ count masking prevents uncounted `OPEN` blind audit books from leaking `live_on_
 inline SVG charts & CSV downloads), Multi-Line Quote & Cart Builder (type-to-search SKU/customer comboboxes, dynamic
 UOM selector flagging disallowed units, all 4 modes including Mode 3 Custom Accessories & dynamic Mode 2 site estimators),
 Order History (invoice/customer search & Sales Manager KPIs), Fulfillment & Pick Tickets, Catalog & Kit/BOM Rules (with
-manager-gated pricing and plain-English BOM guide), Purchasing (Manual & Auto POs, ROP updates & Dock Receiving),
+manager-gated pricing, multi-supplier matrices, and plain-English BOM guide), Purchasing (Multi-Supplier sourcing, Manual
+& Auto Inventory POs, Non-Inventory / Expense PO approval & AP workflow, ROP updates & Dock Receiving),
 Warehouse Bins (live search, Putaway & Post-Receiving PO Capacity Projection with `>100%` overflow alerts), Auditing
 (Manager-gated period KPIs, Blind Cycle Count Books & stock ledger), Customers & AR (search/risk filters, Payment History
 & Finance Manager KPIs), and Users & Roles / Team & Account (self-service password changes & manager team resets).
@@ -204,7 +205,7 @@ Python 3.10+ using the standard library (`sqlite3`, `csv`, `abc`, `datetime`, `h
 dependencies in runtime or seeding scripts.
 
 ### Data Model
-The project relies on a 3NF relational layout with 17 core operational tables:
+The project relies on a 3NF relational layout with 20 core operational tables (+ 2 persistent rulebook tables):
 - **Lookup Tables (`brands`, `categories`, `sub_categories`):** Independent structures defining hierarchies so
 categories can exist without products.
 - **`products`:** The core catalog containing static descriptions (`id`, `brand_id`, `sub_category_id`, `name`,
@@ -220,6 +221,10 @@ Overstock bins with calculated unit capacities.
 - **`purchase_orders` & `po_items`:** Vendor purchase order headers (`po_number`, `brand_id`, `order_date`,
 `expected_delivery_date`, `status`, `total_freight_cost`, `received_date`) and line-level receipt tracking serving as
 the relational source of truth for inbound stock and ETAs.
+- **`product_vendors`:** Multi-supplier sourcing junction table mapping catalog SKUs to one or more approved brands
+with vendor-specific SKU codes, negotiated costs, lead times, and preferred-supplier flags driving replenishment routing.
+- **`expense_purchase_orders` & `expense_po_items`:** Non-inventory / supplies POs (`PENDING_APPROVAL` → `APPROVED` →
+`RECEIVED`/`OPEN_AP` → `PAID`) decoupled from merchandise inventory so consumables never alter sellable stock or bin capacity.
 - **`inventory_transactions`, `cycle_count_books` & `cycle_count_items`:** The immutable stock movement audit ledger and
 persisted multi-SKU Cycle Count Books tracking strategy metadata, blind-mode configuration, counted variances, and
 landed-cost shrinkage snapshots.
@@ -233,13 +238,13 @@ The `data/requirements.csv` and `data/category_rules.csv` serve as initial seed 
 All runtime modules open SQLite connections through `database.get_connection()`, which anchors the database path to the
 project root and enables `PRAGMA foreign_keys = ON` on every connection. Before launching the menu loop, `check_setup()`
 verifies Python runtime compatibility (`>= 3.10`), reports virtual environment status, confirms required operational
-CSV rulebooks (`data/requirements.csv` and `data/category_rules.csv`) exist, checks that all 19 core 3NF and rulebook
+CSV rulebooks (`data/requirements.csv` and `data/category_rules.csv`) exist, checks that all 22 core 3NF and rulebook
 tables plus their required columns are present via `PRAGMA table_info`, and runs `PRAGMA integrity_check` and
 `PRAGMA foreign_key_check`. If any structural or referential problem is detected, `check_setup()` returns `False` so the
 application exits safely after warning the user.
 
 ### Automated Testing
-The application employs a comprehensive unit and API integration testing suite built with `pytest` (**176 passing tests
+The application employs a comprehensive unit and API integration testing suite built with `pytest` (**180 passing tests
 achieving 96% statement coverage** across all **15 core modules + `web/`**, with `.coveragerc` excluding the standard
 `if __name__ == "__main__":` CLI guard). To protect the integrity of live data, tests route calls from
 `database.get_connection()` through an isolated, in-memory SQLite database initialized via a shared `conftest.py`
@@ -330,7 +335,7 @@ As the application moved toward a browser interface, modules such as `catalog.py
 transactions. Duplicating queries inside FastAPI routes would have created immediate drift between the CLI and web app.
 Instead, I extracted pure, JSON-serializable service functions with explicit actor parameters (`created_by`, `performed_by`,
 `recorded_by`) across every core module while leaving existing CLI menus as thin wrappers—preserving 100% backward
-compatibility across all 176 automated tests.
+compatibility across all 180 automated tests.
 
 ### Server-Side RBAC, Token Revocation & Blind Count Masking Over HTTP
 Moving an internal WMS to a REST API introduces risks that do not exist in a single-user terminal session. Deactivated
@@ -348,6 +353,14 @@ records without double-counting stock arriving on the same SKU. By identifying P
 PO remainders to **Next Day**, **Next Week**, **Next Month**, or **All Incoming** cutoffs, managers get accurate
 post-receiving bin and pallet utilization—explicitly allowing projections past 100% to surface overflow risks before
 trucks arrive at the dock.
+
+### Decoupling Non-Inventory Expense POs & Multi-Supplier Sourcing
+Building-products warehouses buy both sellable stock and operational consumables (stretch wrap, wooden pallets, thermal
+labels, PPE, office toner). Mixing consumables into `purchase_orders` would pollute sellable inventory valuation,
+distort bin capacity projections, and allow unapproved supply spend. Separating `expense_purchase_orders` /
+`expense_po_items` (with role-gated approval and AP payment states) keeps merchandise accounting pure, while the
+`product_vendors` junction table lets a single SKU carry multiple approved suppliers with negotiated costs and lead
+times that feed directly into Manual and Auto-PO replenishment routing.
 
 ## Planned Future Features
 
@@ -368,12 +381,6 @@ such as `numpy`, `scipy`, or `statsmodels` purposefully when implemented):
 ### Customer Service & CRM Profile Module
 A dedicated Customer Service tab managing delivery/billing addresses, contact names, phone/fax numbers, email addresses,
 and **tokenized** payment methods on file (credit card / ACH payment processor tokens — never raw card or account numbers).
-
-### Multi-Supplier & Non-Inventory Purchasing
-Adding a `product_vendors` junction table so a single catalog SKU can have multiple approved suppliers (making vendor
-switching and cost comparisons seamless), plus a dedicated **Non-Inventory / Expense PO flow** for office and warehouse
-supplies (pallets, shrink wrap, labels, consumables) that require approval and AP tracking without entering sellable
-stock.
 
 ### Enterprise Data Security, Encryption, IT Backups & Password Lifecycle
 Zero-cost, portfolio-ready production security architecture keeping local SQLite as the quick-start default while

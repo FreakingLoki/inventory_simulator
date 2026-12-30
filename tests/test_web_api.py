@@ -381,3 +381,75 @@ def test_display_preferences_api_and_static_theme_assets(mock_db):
 
     js = client.get('/static/app.js').text
     assert '/api/auth/preferences' in js
+
+
+def test_multi_supplier_and_expense_po_api_rbac(mock_db):
+    """Verify multi-supplier sourcing APIs and role-gated Expense PO approval/AP workflow."""
+    auth.ensure_default_admin()
+    client = TestClient(app)
+    admin_hdr, _ = _auth_headers(client, 'admin', auth.DEFAULT_ADMIN_PASSWORD)
+
+    for uname, role in (
+        ('ic_staff', 'INVENTORY_CONTROL'),
+        ('ic_mgr', 'INVENTORY_MANAGER'),
+        ('fin_staff', 'FINANCE'),
+        ('sales_rep', 'SALES'),
+    ):
+        assert client.post('/api/users', headers=admin_hdr, json={
+            'username': uname, 'full_name': uname, 'role': role, 'password': 'password1',
+        }).status_code == 201
+
+    ic_hdr, _ = _auth_headers(client, 'ic_staff', 'password1')
+    im_hdr, _ = _auth_headers(client, 'ic_mgr', 'password1')
+    fin_hdr, _ = _auth_headers(client, 'fin_staff', 'password1')
+    sales_hdr, _ = _auth_headers(client, 'sales_rep', 'password1')
+
+    # Multi-supplier APIs
+    alt_bid = client.post('/api/catalog/brands', headers=admin_hdr, json={'brand_name': 'Alt Supply Co'}).json()['id']
+    assert client.get('/api/catalog/products/999999/vendors', headers=ic_hdr).status_code == 404
+    assert client.post('/api/catalog/products/100001/vendors', headers=sales_hdr, json={
+        'brand_id': alt_bid, 'vendor_cost': 140.0, 'lead_time_days': 7, 'is_preferred': True,
+    }).status_code == 403
+    assert client.post('/api/catalog/products/100001/vendors', headers=ic_hdr, json={
+        'brand_id': alt_bid, 'vendor_cost': 140.0, 'lead_time_days': 7, 'vendor_sku': 'ALT-100001', 'is_preferred': True,
+    }).status_code == 200
+    v_list = client.get('/api/catalog/products/100001/vendors', headers=sales_hdr).json()
+    assert v_list[0]['brand_id'] == alt_bid
+    assert v_list[0]['is_preferred'] == 1
+    assert any(p['product_id'] == 100001 for p in client.get(f'/api/purchasing/vendors/{alt_bid}/products', headers=ic_hdr).json())
+    assert client.delete(f'/api/catalog/products/100001/vendors/{alt_bid}', headers=ic_hdr).status_code == 200
+
+    # Expense PO RBAC lifecycle: Staff submits -> Manager approves -> Staff receives -> Finance pays
+    assert client.get('/api/purchasing/expense-pos', headers=sales_hdr).status_code == 403
+    assert client.get('/api/purchasing/expense-pos/9999', headers=ic_hdr).status_code == 404
+
+    created = client.post('/api/purchasing/expense-pos', headers=ic_hdr, json={
+        'vendor_name': 'Uline',
+        'department': 'Warehouse',
+        'expected_delivery_date': '2030-05-15',
+        'auto_approve': True,  # Ignored for non-approver role!
+        'items': [{'expense_category': 'Packaging & Pallets', 'description': 'Stretch Wrap', 'unit': 'CASE', 'quantity': 3, 'unit_cost': 40.0}],
+    })
+    assert created.status_code == 201
+    epo_num = created.json()['epo_number']
+    assert created.json()['status'] == 'PENDING_APPROVAL'
+
+    # Staff cannot approve or pay AP
+    assert client.post(f'/api/purchasing/expense-pos/{epo_num}/review', headers=ic_hdr, json={'decision': 'approve'}).status_code == 403
+    assert client.post(f'/api/purchasing/expense-pos/{epo_num}/pay', headers=ic_hdr).status_code == 403
+
+    # Manager approves -> Staff receives -> Finance pays
+    assert client.post(f'/api/purchasing/expense-pos/{epo_num}/review', headers=im_hdr, json={'decision': 'approve'}).status_code == 200
+    assert client.post(f'/api/purchasing/expense-pos/{epo_num}/receive', headers=ic_hdr, json={'shipping_tax_cost': 15.0}).status_code == 200
+    assert client.get(f'/api/purchasing/expense-pos/{epo_num}', headers=fin_hdr).json()['header']['ap_status'] == 'OPEN_AP'
+    assert client.post(f'/api/purchasing/expense-pos/{epo_num}/pay', headers=fin_hdr).status_code == 200
+    assert client.get(f'/api/purchasing/expense-pos/{epo_num}', headers=fin_hdr).json()['header']['total_cost'] == 135.0
+
+    # Cancel flow on a fresh EPO
+    epo2 = client.post('/api/purchasing/expense-pos', headers=im_hdr, json={
+        'vendor_name': 'Staples', 'department': 'Office & Admin', 'expected_delivery_date': '2030-05-20',
+        'auto_approve': True,
+        'items': [{'expense_category': 'Office Supplies', 'description': 'Paper', 'quantity': 2, 'unit_cost': 30.0}],
+    })
+    assert epo2.json()['status'] == 'APPROVED'
+    assert client.post(f"/api/purchasing/expense-pos/{epo2.json()['epo_number']}/cancel", headers=im_hdr).status_code == 200

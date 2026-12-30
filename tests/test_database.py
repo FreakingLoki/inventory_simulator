@@ -73,6 +73,7 @@ def test_ensure_schema_updates_upgrades_legacy_db_idempotently(tmp_path):
     tables = {row[0] for row in cursor.execute("SELECT name FROM sqlite_master WHERE type='table';")}
     assert {
         'purchase_orders', 'po_items',
+        'product_vendors', 'expense_purchase_orders', 'expense_po_items',
         'inventory_transactions', 'cycle_count_books', 'cycle_count_items',
         'requirements', 'rules', 'users',
     }.issubset(tables)

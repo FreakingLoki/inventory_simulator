@@ -462,3 +462,218 @@ def test_purchasing_db_error_rollbacks(monkeypatch, failing_db_factory, capsys):
     assert "Receiving rolled back." in out
 
 
+def test_multi_supplier_product_vendors_and_preferred_routing(mock_db, capsys):
+    """Verify multi-supplier matrix CRUD, alternate vendor PO ordering, and preferred auto-PO routing."""
+    _seed_extra_skus(mock_db)
+
+    # Validation guards & missing records
+    assert purchasing.get_product_vendors('bad') == []
+    assert purchasing.get_product_vendors(True) == []
+    assert purchasing.get_product_vendors(999999) == []
+    assert purchasing.get_vendor_products('bad') == []
+    assert purchasing.upsert_product_vendor(True, 2, 10.0)['ok'] is False
+    assert purchasing.upsert_product_vendor(100002, 2, -5.0)['ok'] is False
+    assert purchasing.upsert_product_vendor(100002, 2, 10.0, lead_time_days=-1)['ok'] is False
+    assert purchasing.upsert_product_vendor(999999, 2, 10.0)['ok'] is False
+    assert purchasing.upsert_product_vendor(100002, 999, 10.0)['ok'] is False
+    assert purchasing.remove_product_vendor('bad', 2)['ok'] is False
+    assert purchasing.remove_product_vendor(100002, 2)['ok'] is False
+
+    # Synthesized primary manufacturer before any explicit override
+    baseline = purchasing.get_product_vendors(100002)
+    assert len(baseline) == 1
+    assert baseline[0]['brand_id'] == 1
+    assert baseline[0]['is_catalog_primary'] is True
+    assert baseline[0]['is_preferred'] == 1
+    assert baseline[0]['has_explicit_override'] is False
+
+    # Add Brand 2 as preferred alternate for #100002 (catalog brand 1) at lower negotiated cost $8.75
+    add_res = purchasing.upsert_product_vendor(
+        100002, 2, 8.75, lead_time_days=5, vendor_sku='APEX-JC-02', is_preferred=True, notes='Q1 contract'
+    )
+    assert add_res['ok'] is True
+
+    # Add explicit primary override & flip preferred to test single-preferred enforcement
+    assert purchasing.upsert_product_vendor(100002, 1, 9.90, lead_time_days=10, is_preferred=True)['ok'] is True
+    after_flip = purchasing.get_product_vendors(100002)
+    assert sum(v['is_preferred'] for v in after_flip) == 1
+    assert after_flip[0]['brand_id'] == 1
+
+    # Flip preferred back to alternate Brand 2
+    assert purchasing.upsert_product_vendor(
+        100002, 2, 8.75, lead_time_days=5, vendor_sku='APEX-JC-02', is_preferred=True
+    )['ok'] is True
+    vendors = purchasing.get_product_vendors(100002)
+    assert vendors[0]['brand_id'] == 2
+    assert vendors[0]['is_catalog_primary'] is False
+    assert vendors[0]['vendor_cost'] == 8.75
+
+    # Brand 2's orderable SKUs now include cross-brand alternate #100002
+    v2_prods = purchasing.get_vendor_products(2)
+    alt_entry = next(p for p in v2_prods if p['product_id'] == 100002)
+    assert alt_entry['relationship'] == 'Approved Alternate'
+    assert alt_entry['effective_cost'] == 8.75
+    assert alt_entry['lead_time_days'] == 5
+
+    # Manual PO for Brand 2 can now order #100002 using negotiated $8.75 default cost
+    po_alt = purchasing.create_purchase_order(
+        2, [{'product_id': 100002, 'quantity_ordered': 20}], '2030-07-01'
+    )
+    assert po_alt is not None
+    hdr, lines = purchasing.get_po_details(po_alt)
+    assert hdr['brand_id'] == 2
+    assert lines[0]['unit_cost'] == 8.75
+
+    # Cancel so #100002 stays low-stock, then verify low-stock & auto-replenish route to preferred Brand 2
+    assert purchasing.cancel_purchase_order(po_alt) is True
+    low = purchasing.get_low_stock_products(include_incoming=True)
+    sku_100002 = next(i for i in low if i['product_id'] == 100002)
+    assert sku_100002['brand_id'] == 2
+    assert sku_100002['base_cost'] == 8.75
+    assert sku_100002['using_alternate_vendor'] is True
+    assert sku_100002['alternate_vendor_count'] == 1
+
+    auto = purchasing.auto_create_replenishment_pos(lead_days=5, created_by='buyer')
+    assert auto['ok'] is True
+    assert len(auto['po_numbers']) == 1  # All 3 low-stock SKUs route to Brand 2!
+
+    # Interactive CLI wrapper: view missing, then view #100002 & upsert, then remove
+    with patch('builtins.input', side_effect=['999999']):
+        purchasing.manage_product_vendors_cli()
+    with patch('builtins.input', side_effect=['100002', 'n']):
+        purchasing.manage_product_vendors_cli()
+    with patch('builtins.input', side_effect=['100002', 'y', '2', '8.50', '6', 'ALT-SKU', 'y']):
+        purchasing.manage_product_vendors_cli()
+    assert purchasing.remove_product_vendor(100002, 2)['ok'] is True
+    assert "Saved supplier" in capsys.readouterr().out
+
+
+def test_expense_po_lifecycle_and_cli(mock_db, capsys):
+    """Verify full Non-Inventory / Expense PO lifecycle leaves sellable inventory untouched."""
+    cursor = mock_db.cursor()
+    before_inv = cursor.execute("SELECT quantity_on_hand, quantity_incoming FROM inventory_status WHERE product_id = 100001").fetchone()
+
+    # Empty state & validation guards
+    assert purchasing.get_expense_pos() == []
+    assert purchasing.get_expense_po_details('bad') == (None, [])
+    assert purchasing.get_expense_po_details(9999) == (None, [])
+    assert purchasing.create_expense_po('', [{'description': 'x', 'quantity': 1, 'unit_cost': 1}], '2030-05-01')['ok'] is False
+    assert purchasing.create_expense_po('Uline', [], '2030-05-01')['ok'] is False
+    assert purchasing.create_expense_po('Uline', [{'description': 'x', 'quantity': 1, 'unit_cost': 1}], 'bad')['ok'] is False
+    assert purchasing.create_expense_po('Uline', [{'description': 'x', 'quantity': 1, 'unit_cost': 1}], '2030-05-01', order_date='bad')['ok'] is False
+    assert purchasing.create_expense_po('Uline', [{'description': '', 'quantity': 1, 'unit_cost': 1}], '2030-05-01')['ok'] is False
+    assert purchasing.create_expense_po('Uline', [{'description': 'x', 'expense_category': 'Bogus', 'quantity': 1, 'unit_cost': 1}], '2030-05-01')['ok'] is False
+    assert purchasing.create_expense_po('Uline', [{'description': 'x', 'quantity': True, 'unit_cost': 1}], '2030-05-01')['ok'] is False
+    assert purchasing.create_expense_po('Uline', [{'description': 'x', 'quantity': 0, 'unit_cost': 1}], '2030-05-01')['ok'] is False
+    assert purchasing.create_expense_po('Uline', [{'description': 'x', 'quantity': 1, 'unit_cost': -1}], '2030-05-01')['ok'] is False
+
+    # Create PENDING_APPROVAL Expense PO #9001
+    res = purchasing.create_expense_po(
+        vendor_name='Uline Supply',
+        department='Warehouse',
+        expected_delivery_date='2030-05-10',
+        notes='Wrap & pallets',
+        created_by='inv_staff',
+        items=[
+            {'expense_category': 'Packaging & Pallets', 'description': 'Stretch Wrap', 'unit': 'CASE', 'quantity': 4, 'unit_cost': 50.0},
+            {'expense_category': 'Office Supplies', 'description': 'Labels', 'unit': 'ROLL', 'quantity': 2, 'unit_cost': 15.0},
+        ],
+    )
+    assert res['ok'] is True
+    assert res['epo_number'] == 9001
+    assert res['status'] == 'PENDING_APPROVAL'
+
+    # Invalid transitions before approval
+    assert purchasing.review_expense_po('bad', 'approve')['ok'] is False
+    assert purchasing.review_expense_po(9001, 'maybe')['ok'] is False
+    assert purchasing.review_expense_po(9999, 'approve')['ok'] is False
+    assert purchasing.receive_expense_po(9001, 10.0)['ok'] is False
+    assert purchasing.pay_expense_po(9001)['ok'] is False
+
+    # Approve -> Receive -> Pay AP
+    assert purchasing.review_expense_po(9001, 'APPROVE', reviewed_by='inv_mgr')['ok'] is True
+    assert purchasing.review_expense_po(9001, 'REJECT')['ok'] is False  # Already approved
+    assert purchasing.receive_expense_po('bad')['ok'] is False
+    assert purchasing.receive_expense_po(9001, -5.0)['ok'] is False
+    assert purchasing.receive_expense_po(9999, 0.0)['ok'] is False
+    assert purchasing.receive_expense_po(9001, shipping_tax_cost=20.0, received_by='inv_staff')['ok'] is True
+    assert purchasing.cancel_expense_po(9001)['ok'] is False  # Cannot cancel received
+    assert purchasing.pay_expense_po('bad')['ok'] is False
+    assert purchasing.pay_expense_po(9999)['ok'] is False
+    assert purchasing.pay_expense_po(9001, paid_by='fin_staff')['ok'] is True
+    assert purchasing.pay_expense_po(9001)['ok'] is False  # Already paid
+
+    hdr, lines = purchasing.get_expense_po_details(9001)
+    assert hdr['status'] == 'RECEIVED'
+    assert hdr['ap_status'] == 'PAID'
+    assert hdr['subtotal'] == 230.0
+    assert hdr['shipping_tax_cost'] == 20.0
+    assert hdr['total_cost'] == 250.0
+    assert len(lines) == 2
+
+    # Second EPO: auto_approve -> cancel; Third EPO: reject
+    epo2 = purchasing.create_expense_po(
+        vendor_name='Grainger',
+        expected_delivery_date='2030-05-12',
+        items=[{'expense_category': 'Safety & PPE', 'description': 'Vests', 'quantity': 5, 'unit_cost': 12.0}],
+        auto_approve=True,
+        created_by='inv_mgr',
+    )
+    assert epo2['status'] == 'APPROVED'
+    assert purchasing.cancel_expense_po('bad')['ok'] is False
+    assert purchasing.cancel_expense_po(9999)['ok'] is False
+    assert purchasing.cancel_expense_po(epo2['epo_number'])['ok'] is True
+
+    epo3 = purchasing.create_expense_po(
+        vendor_name='Staples',
+        expected_delivery_date='2030-05-15',
+        items=[{'expense_category': 'Office Supplies', 'description': 'Toner', 'quantity': 1, 'unit_cost': 80.0}],
+    )
+    assert purchasing.review_expense_po(epo3['epo_number'], 'REJECT', reviewed_by='fin_mgr')['ok'] is True
+
+    # Verify filters & summary KPIs
+    assert len(purchasing.get_expense_pos(status_filter='ALL')) == 3
+    assert len(purchasing.get_expense_pos(status_filter='ACTIVE')) == 0
+    assert len(purchasing.get_expense_pos(status_filter='RECEIVED', ap_filter='PAID')) == 1
+    summary = purchasing.get_expense_po_summary()
+    assert summary['paid_total'] == 250.0
+    assert summary['total_spend'] == 250.0
+    assert len(summary['by_category']) == 2
+
+    # Verify sellable inventory is completely untouched
+    after_inv = cursor.execute("SELECT quantity_on_hand, quantity_incoming FROM inventory_status WHERE product_id = 100001").fetchone()
+    assert after_inv == before_inv
+
+    # CLI wrapper smoke test
+    with patch('builtins.input', side_effect=['n']):
+        purchasing.expense_po_cli()
+    with patch('builtins.input', side_effect=['y', 'Uline', 'Warehouse', '2030-06-01', 'Office Supplies', 'Pens', '3', '4.50']):
+        purchasing.expense_po_cli()
+    assert "PENDING_APPROVAL" in capsys.readouterr().out
+
+
+def test_multi_vendor_and_expense_po_db_errors(monkeypatch, failing_db_factory):
+    """Verify `sqlite3.Error` triggers clean rollback/defaults on new multi-vendor & expense PO functions."""
+    import database
+
+    def _fail(fn):
+        conn = failing_db_factory()
+        monkeypatch.setattr(database, 'get_connection', lambda row_factory=False: conn)
+        res = fn()
+        assert conn.closed is True
+        return res, conn
+
+    assert _fail(lambda: purchasing.get_product_vendors(100001))[0] == []
+    assert _fail(lambda: purchasing.get_vendor_products(1))[0] == []
+    assert _fail(lambda: purchasing.upsert_product_vendor(100001, 1, 10.0))[1].rollback_calls == 1
+    assert _fail(lambda: purchasing.remove_product_vendor(100001, 1))[1].rollback_calls == 1
+    assert _fail(lambda: purchasing.create_expense_po('Uline', [{'description': 'Wrap', 'quantity': 1, 'unit_cost': 10}], '2030-05-01'))[1].rollback_calls == 1
+    assert _fail(lambda: purchasing.get_expense_pos())[0] == []
+    assert _fail(lambda: purchasing.get_expense_po_details(9001))[0] == (None, [])
+    assert _fail(lambda: purchasing.review_expense_po(9001, 'approve'))[1].rollback_calls == 1
+    assert _fail(lambda: purchasing.receive_expense_po(9001, 5.0))[1].rollback_calls == 1
+    assert _fail(lambda: purchasing.pay_expense_po(9001))[1].rollback_calls == 1
+    assert _fail(lambda: purchasing.cancel_expense_po(9001))[1].rollback_calls == 1
+    assert _fail(lambda: purchasing.get_expense_po_summary())[0]['total_spend'] == 0.0
+
+
