@@ -42,6 +42,7 @@
     ordersPeriod: 'all',
     auditPeriod: 'all',
     customersPeriod: 'all',
+    selectedCrmAccount: null,
     theme: localStorage.getItem('wms_theme') || 'light',
     colorVision: localStorage.getItem('wms_color_vision') || 'default',
   };
@@ -56,6 +57,7 @@
     { id: 'warehouse', label: 'Warehouse Bins', subtitle: 'Capacity projection, bin search & putaway slotting', perms: ['WAREHOUSE_MANAGE', 'CATALOG_VIEW'] },
     { id: 'auditing', label: 'Auditing', subtitle: 'Cycle count books, blind counts & stock ledger', perms: ['AUDITING'] },
     { id: 'customers', label: 'Customers & AR', subtitle: 'Searchable accounts, credit limits & payment ledger', perms: ['CUSTOMER_VIEW'] },
+    { id: 'crm', label: 'Customer Service', subtitle: '360° CRM profiles, delivery/billing addresses & tokenized payment vault', perms: ['CRM_VIEW', 'CUSTOMER_VIEW'] },
     { id: 'users', label: 'Users & Roles', subtitle: 'Account security, team password resets & RBAC', perms: ['*ANY*'] },
   ];
 
@@ -282,6 +284,7 @@
       REQUIRED: 'badge-indigo', OPTIONAL: 'badge-emerald', IGNORE: 'badge-slate',
       PENDING_APPROVAL: 'badge-amber', APPROVED: 'badge-indigo', REJECTED: 'badge-rose',
       OPEN_AP: 'badge-amber', PAID: 'badge-emerald', UNBILLED: 'badge-slate', PREFERRED: 'badge-emerald',
+      DELIVERY: 'badge-indigo', BILLING: 'badge-slate', CREDIT_CARD: 'badge-indigo', ACH: 'badge-emerald',
     };
     return `<span class="badge ${map[up] || 'badge-slate'}">${esc(s)}</span>`;
   }
@@ -440,6 +443,7 @@
         warehouse: renderWarehouse,
         auditing: renderAuditing,
         customers: renderCustomers,
+        crm: renderCustomerService,
         users: renderUsers,
       };
       await views[viewId]();
@@ -712,6 +716,12 @@
             <label>Customer Account # or Name</label>
             <div id="q-cust-combo"></div>
           </div>
+          <div class="form-group">
+            <label for="q-ship-addr">Delivery / Job-Site Address</label>
+            <select id="q-ship-addr">
+              <option value="">Will-Call / Counter Pickup</option>
+            </select>
+          </div>
           <div id="q-cart-warnings"></div>
           <div class="table-wrap" id="q-cart-table"></div>
           <div class="flex-between mt-2">
@@ -778,6 +788,22 @@
       items: custItems,
       placeholder: 'Type account # or customer name (blank for Guest)...',
       initialValue: '',
+      onSelect: async (val) => {
+        const sel = $('#q-ship-addr');
+        if (!sel) return;
+        sel.innerHTML = '<option value="">Will-Call / Counter Pickup</option>';
+        if (!val) return;
+        try {
+          const addrs = await api(`/api/customers/${val}/addresses?address_type=DELIVERY`);
+          addrs.forEach((a) => {
+            const opt = document.createElement('option');
+            opt.value = String(a.address_id);
+            opt.textContent = `${a.formatted}${a.is_default ? ' [Default]' : ''}`;
+            if (a.is_default) opt.selected = true;
+            sel.appendChild(opt);
+          });
+        } catch {}
+      },
     });
 
     $('#q-solo-qty').oninput = renderSoloUom;
@@ -930,12 +956,14 @@
 
     async function doCheckout(allowPush) {
       const acctVal = custCombo.getValue();
+      const addrVal = $('#q-ship-addr')?.value || '';
       const res = await api('/api/orders', {
         method: 'POST',
         body: JSON.stringify({
           items: state.cart.map((l) => ({ product_id: l.product_id, quantity: l.quantity, package_label: l.package_label })),
           account_number: acctVal ? Number(acctVal) : null,
           allow_push_date: allowPush,
+          ship_to_address_id: addrVal ? Number(addrVal) : null,
         }),
       });
       state.cart = [];
@@ -971,6 +999,7 @@
       <div class="flex-between mb-2">
         <div>
           <div><strong>Customer:</strong> ${esc(h.customer_name || 'GUEST')}</div>
+          ${h.ship_to_address ? `<div class="sm"><strong>Ship To:</strong> ${esc(h.ship_to_address)}</div>` : ''}
           <div class="sm muted">Date: ${esc(h.date)} ${h.shipped_date ? `| Shipped: ${esc(h.shipped_date)}` : ''} | Entered By: ${esc(h.created_by || 'system')}</div>
         </div>
         <div>${statusBadge(h.order_status)}</div>
@@ -1079,7 +1108,8 @@
       b.onclick = async () => {
         const data = await api(`/api/fulfillment/${b.dataset.pick}/pick-ticket`);
         openModal(`Pick Ticket — INV #${data.header.invoice_number}`, `
-          <div class="mb-2 sm muted">Customer: <strong>${esc(data.header.customer_name)}</strong> | Target Date: ${esc(data.header.order_date)}</div>
+          <div class="mb-2 sm muted">Customer: <strong>${esc(data.header.customer_name)}</strong> | Target Date: ${esc(data.header.order_date)}${data.header.customer_phone ? ` | Phone: ${esc(data.header.customer_phone)}` : ''}</div>
+          ${data.header.ship_to_address ? `<div class="alert alert-info"><strong>Ship To:</strong> ${esc(data.header.ship_to_address)}</div>` : ''}
           <table>
             <thead><tr><th>Bin Barcode</th><th>SKU</th><th>Item</th><th class="text-right">Pick Qty</th><th>Check</th></tr></thead>
             <tbody>${data.lines.map((l) => `
@@ -2174,7 +2204,7 @@
           <span id="cust-count" class="muted sm"></span>
         </div>
         <div class="table-wrap"><table id="cust-table">
-          <thead><tr><th>Acct #</th><th>Customer</th><th class="text-right">Balance</th><th class="text-right">Limit</th><th>Utilization</th><th>Last Payment</th>${canFin ? '<th>Actions</th>' : ''}</tr></thead>
+          <thead><tr><th>Acct #</th><th>Customer &amp; Contact</th><th class="text-right">Balance</th><th class="text-right">Limit</th><th>Utilization</th><th>Last Payment</th><th>Actions</th></tr></thead>
           <tbody></tbody>
         </table></div>
       </div>`;
@@ -2183,7 +2213,7 @@
       const q = $('#cust-search').value.trim().toLowerCase();
       const mode = $('#cust-filter').value;
       const filtered = rows.filter((c) => {
-        const matchQ = !q || String(c.account_number).includes(q) || c.customer_name.toLowerCase().includes(q);
+        const matchQ = !q || `${c.account_number} ${c.customer_name} ${c.primary_contact_name || ''} ${c.email || ''} ${c.phone || ''}`.toLowerCase().includes(q);
         const util = c.credit_limit > 0 ? (c.unpaid_balance / c.credit_limit) * 100 : 0;
         const matchM = mode === 'ALL'
           || (mode === 'HIGH_RISK' && util >= 80)
@@ -2195,31 +2225,54 @@
       $('#cust-table tbody').innerHTML = filtered.length ? filtered.map((c) => {
         const pct = c.credit_limit > 0 ? Math.min(100, Math.round((c.unpaid_balance / c.credit_limit) * 100)) : 0;
         const color = pct >= 80 ? 'var(--rose)' : (pct >= 50 ? 'var(--amber)' : 'var(--emerald)');
+        const subMeta = [c.primary_contact_name, c.phone, c.billing_terms].filter(Boolean).join(' · ');
         return `<tr>
-          <td><strong>#${c.account_number}</strong></td><td>${esc(c.customer_name)}</td>
+          <td><strong>#${c.account_number}</strong></td>
+          <td><strong>${esc(c.customer_name)}</strong>${subMeta ? `<div class="sm muted">${esc(subMeta)}</div>` : ''}</td>
           <td class="text-right">${money(c.unpaid_balance)}</td><td class="text-right">${money(c.credit_limit)}</td>
           <td><div class="progress-track"><div class="progress-fill" style="width:${pct}%;background:${color};"></div></div><div class="sm muted">${pct}%</div></td>
           <td>${esc(c.last_payment_date || 'N/A')}</td>
-          ${canFin ? `<td class="flex">
-            <button class="btn btn-success btn-sm" data-pay="${c.account_number}">Pay</button>
-            <button class="btn btn-outline btn-sm" data-hist="${c.account_number}">History</button>
-            <button class="btn btn-outline btn-sm" data-lim="${c.account_number}">Limit</button>
-          </td>` : ''}
+          <td class="flex wrap">
+            <button class="btn btn-outline btn-sm" data-crm="${c.account_number}">CRM Profile</button>
+            ${canFin ? `
+              <button class="btn btn-success btn-sm" data-pay="${c.account_number}">Pay</button>
+              <button class="btn btn-outline btn-sm" data-hist="${c.account_number}">History</button>
+              <button class="btn btn-outline btn-sm" data-lim="${c.account_number}">Limit</button>` : ''}
+          </td>
         </tr>`;
       }).join('') : '<tr><td colspan="7" class="muted">No matching customers found.</td></tr>';
 
+      $('#cust-table').querySelectorAll('[data-crm]').forEach((b) => {
+        b.onclick = () => { state.selectedCrmAccount = Number(b.dataset.crm); navigate('crm'); };
+      });
+
       if (canFin) {
         $('#cust-table').querySelectorAll('[data-pay]').forEach((b) => {
-          b.onclick = () => {
+          b.onclick = async () => {
+            let pms = [];
+            try { pms = await api(`/api/customers/${b.dataset.pay}/payment-methods`); } catch {}
             openModal(`Record Payment — Acct #${b.dataset.pay}`, `
               <form id="pay-form">
                 <div class="form-group"><label>Payment Amount ($)</label><input name="amount" type="number" step="0.01" min="0.01" required /></div>
+                <div class="form-group"><label>Payment Method</label>
+                  <select name="method_choice">
+                    ${pms.map((m) => `<option value="id:${m.method_id}" ${m.is_default ? 'selected' : ''}>${esc(m.display_label)}</option>`).join('')}
+                    <option value="sum:Check">Check</option>
+                    <option value="sum:Wire Transfer">Wire Transfer</option>
+                    <option value="sum:Cash">Cash</option>
+                  </select>
+                </div>
                 <button class="btn btn-success" type="submit">Apply Payment</button>
               </form>`);
             $('#pay-form').onsubmit = async (e) => {
               e.preventDefault();
+              const fd = new FormData(e.target);
+              const choice = String(fd.get('method_choice') || '');
+              const body = { payment_amount: Number(fd.get('amount')) };
+              if (choice.startsWith('id:')) body.payment_method_id = Number(choice.slice(3));
+              else if (choice.startsWith('sum:')) body.payment_method_summary = choice.slice(4);
               try {
-                const res = await api(`/api/customers/${b.dataset.pay}/payments`, { method: 'POST', body: JSON.stringify({ payment_amount: Number(new FormData(e.target).get('amount')) }) });
+                const res = await api(`/api/customers/${b.dataset.pay}/payments`, { method: 'POST', body: JSON.stringify(body) });
                 closeModal(); toast(res.message); renderCustomers();
               } catch (err) { toast(err.message, 'error'); }
             };
@@ -2229,8 +2282,8 @@
           b.onclick = async () => {
             const hist = await api(`/api/customers/${b.dataset.hist}/payments`);
             openModal(`Payment History — Acct #${b.dataset.hist}`, hist.length ? `
-              <table><thead><tr><th>ID</th><th>Date</th><th class="text-right">Amount</th><th>Recorded By</th></tr></thead>
-              <tbody>${hist.map((p) => `<tr><td>${p.payment_id}</td><td>${esc(p.payment_date)}</td><td class="text-right">${money(p.payment_amount)}</td><td>${esc(p.recorded_by)}</td></tr>`).join('')}</tbody></table>`
+              <table><thead><tr><th>ID</th><th>Date</th><th>Method</th><th class="text-right">Amount</th><th>Recorded By</th></tr></thead>
+              <tbody>${hist.map((p) => `<tr><td>${p.payment_id}</td><td>${esc(p.payment_date)}</td><td>${esc(p.payment_method_summary || '—')}</td><td class="text-right">${money(p.payment_amount)}</td><td>${esc(p.recorded_by)}</td></tr>`).join('')}</tbody></table>`
               : '<div class="muted">No payments recorded for this account.</div>');
           };
         });
@@ -2276,6 +2329,357 @@
           } catch (err) { toast(err.message, 'error'); }
         };
       };
+    }
+  }
+
+  // --- 9B. CUSTOMER SERVICE & CRM PROFILE ---
+  async function renderCustomerService() {
+    const canManage = hasPerm('CRM_MANAGE') || hasPerm('CUSTOMER_MANAGE');
+    const canVault = hasPerm('PAYMENT_METHODS_MANAGE') || hasPerm('FINANCE_MANAGE');
+    const canSeeVault = hasPerm('CRM_VIEW') || hasPerm('FINANCE_MANAGE');
+    $('#topbar-actions').innerHTML = canManage ? `<button class="btn btn-primary btn-sm" id="crm-new-cust">+ New Customer</button>` : '';
+
+    const customersList = await api('/api/customers');
+    if (!customersList.length) {
+      $('#view-content').innerHTML = `<div class="card muted">No customer accounts exist yet. Create one to manage CRM profiles.</div>`;
+      return;
+    }
+    if (!state.selectedCrmAccount || !customersList.some((c) => c.account_number === state.selectedCrmAccount)) {
+      state.selectedCrmAccount = customersList[0].account_number;
+    }
+
+    const acct = state.selectedCrmAccount;
+    const p = await api(`/api/customers/${acct}/crm`);
+    const custItems = customersList.map((c) => ({
+      value: String(c.account_number),
+      label: `#${c.account_number} — ${c.customer_name}`,
+      meta: c.primary_contact_name || c.billing_terms || '',
+      searchText: `${c.account_number} ${c.customer_name} ${c.primary_contact_name || ''} ${c.email || ''}`.toLowerCase(),
+    }));
+
+    const billingTerms = p.valid_billing_terms || ['Net 30', 'Net 15', 'Net 60', 'Due on Receipt', 'COD'];
+    $('#view-content').innerHTML = `
+      <div class="card">
+        <div class="flex-between wrap">
+          <div style="flex:1;min-width:260px;max-width:460px;">
+            <label class="sm muted" style="display:block;margin-bottom:4px;">Select Customer Account</label>
+            <div id="crm-switcher"></div>
+          </div>
+          <div class="flex wrap">
+            <div class="badge badge-slate">Terms: ${esc(p.billing_terms)}</div>
+            <div class="badge badge-indigo">Limit: ${money(p.credit_limit)}</div>
+            <div class="badge ${p.unpaid_balance > 0 ? 'badge-amber' : 'badge-emerald'}">Balance: ${money(p.unpaid_balance)}</div>
+            <div class="badge badge-emerald">Avail: ${money(p.available_credit)}</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header"><h3 class="card-title">Contact &amp; Account Profile</h3><span class="sm muted">Account #${p.account_number}</span></div>
+          <form id="crm-profile-form">
+            <div class="form-row">
+              <div class="form-group"><label>Customer Name</label><input name="customer_name" value="${esc(p.customer_name)}" ${canManage ? 'required' : 'disabled'} /></div>
+              <div class="form-group"><label>Primary Contact</label><input name="primary_contact_name" value="${esc(p.primary_contact_name || '')}" ${canManage ? '' : 'disabled'} /></div>
+            </div>
+            <div class="form-row">
+              <div class="form-group"><label>Phone</label><input name="phone" value="${esc(p.phone || '')}" ${canManage ? '' : 'disabled'} /></div>
+              <div class="form-group"><label>Fax</label><input name="fax" value="${esc(p.fax || '')}" ${canManage ? '' : 'disabled'} /></div>
+            </div>
+            <div class="form-row">
+              <div class="form-group"><label>Email</label><input name="email" type="email" value="${esc(p.email || '')}" ${canManage ? '' : 'disabled'} /></div>
+              <div class="form-group"><label>Billing Terms</label>
+                <select name="billing_terms" ${canManage ? '' : 'disabled'}>
+                  ${billingTerms.map((t) => `<option value="${esc(t)}" ${p.billing_terms === t ? 'selected' : ''}>${esc(t)}</option>`).join('')}
+                </select>
+              </div>
+            </div>
+            <div class="form-group"><label>Internal Service Notes</label><textarea name="crm_notes" rows="2" ${canManage ? '' : 'disabled'}>${esc(p.crm_notes || '')}</textarea></div>
+            ${canManage ? `<button type="submit" class="btn btn-primary btn-sm">Save Profile</button>` : ''}
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3 class="card-title">Delivery &amp; Billing Addresses</h3>
+            ${canManage ? `<button type="button" class="btn btn-outline btn-sm" id="crm-add-addr">+ Add Address</button>` : ''}
+          </div>
+          ${p.addresses.length ? p.addresses.map((a) => `
+            <div class="cap-meter mb-1">
+              <div class="flex-between">
+                <div>${statusBadge(a.address_type)} ${a.is_default ? '<span class="badge badge-emerald">DEFAULT</span>' : ''} <strong>${esc(a.label)}</strong></div>
+                ${canManage ? `<div class="flex">
+                  ${!a.is_default ? `<button type="button" class="btn btn-outline btn-sm" data-adef="${a.address_id}">Set Default</button>` : ''}
+                  <button type="button" class="btn btn-outline btn-sm" data-aedit="${a.address_id}">Edit</button>
+                  <button type="button" class="btn btn-danger btn-sm" data-adel="${a.address_id}">&times;</button>
+                </div>` : ''}
+              </div>
+              <div class="sm mt-1">${a.recipient_name ? `<strong>${esc(a.recipient_name)}</strong> · ` : ''}${esc(a.street_line1)}${a.street_line2 ? `, ${esc(a.street_line2)}` : ''}, ${esc(a.city)}, ${esc(a.state)} ${esc(a.postal_code)}</div>
+              ${a.delivery_instructions ? `<div class="sm muted mt-1">Note: ${esc(a.delivery_instructions)}</div>` : ''}
+            </div>`).join('') : '<div class="muted sm">No addresses on file yet.</div>'}
+        </div>
+      </div>
+
+      ${canSeeVault ? `
+      <div class="card">
+        <div class="card-header">
+          <h3 class="card-title">Tokenized Payment Methods Vault</h3>
+          ${canVault ? `<button type="button" class="btn btn-outline btn-sm" id="crm-add-pm">+ Add Tokenized Method</button>` : ''}
+        </div>
+        <div class="explainer-box">
+          <strong>PCI-DSS &amp; NACHA Safe Storage:</strong> This vault stores <strong>opaque processor tokens</strong> and 4-digit last4 masks only.
+          Raw credit card PANs and bank account/routing numbers are actively rejected by the API.
+        </div>
+        <div class="table-wrap"><table>
+          <thead><tr><th>Type</th><th>Brand / Bank</th><th>Last 4</th><th>Processor Token</th><th>Expires</th><th>Status</th>${canVault ? '<th>Actions</th>' : ''}</tr></thead>
+          <tbody>${p.payment_methods.length ? p.payment_methods.map((m) => `
+            <tr>
+              <td>${statusBadge(m.method_type)}</td>
+              <td><strong>${esc(m.provider_brand)}</strong>${m.billing_name ? `<div class="sm muted">${esc(m.billing_name)}</div>` : ''}</td>
+              <td>•••• ${esc(m.masked_last4)}</td>
+              <td><code>${esc(m.processor_token)}</code></td>
+              <td>${m.exp_month && m.exp_year ? `${String(m.exp_month).padStart(2, '0')}/${m.exp_year}` : '—'}</td>
+              <td>${m.is_default ? '<span class="badge badge-emerald">DEFAULT</span>' : '<span class="muted sm">—</span>'}</td>
+              ${canVault ? `<td class="flex">
+                ${!m.is_default ? `<button type="button" class="btn btn-outline btn-sm" data-pmdef="${m.method_id}">Default</button>` : ''}
+                <button type="button" class="btn btn-danger btn-sm" data-pmdel="${m.method_id}">Revoke</button>
+              </td>` : ''}
+            </tr>`).join('') : '<tr><td colspan="7" class="muted">No tokenized payment methods stored for this account.</td></tr>'}</tbody>
+        </table></div>
+      </div>` : ''}
+
+      <div class="grid-2">
+        <div class="card">
+          <h3 class="card-title mb-1">Recent Orders</h3>
+          <div class="table-wrap"><table>
+            <thead><tr><th>INV #</th><th>Date</th><th>Status</th><th class="text-right">Total</th></tr></thead>
+            <tbody>${p.recent_orders.length ? p.recent_orders.map((o) => `
+              <tr>
+                <td><button type="button" class="btn btn-outline btn-sm" data-crm-inv="${o.invoice_number}">#${o.invoice_number}</button></td>
+                <td>${esc(o.order_date)}${o.ship_to_address ? `<div class="sm muted">${esc(o.ship_to_address.slice(0, 42))}</div>` : ''}</td>
+                <td>${statusBadge(o.order_status)}</td>
+                <td class="text-right">${money(o.order_total)}</td>
+              </tr>`).join('') : '<tr><td colspan="4" class="muted">No orders yet.</td></tr>'}</tbody>
+          </table></div>
+        </div>
+        <div class="card">
+          <h3 class="card-title mb-1">Recent Payments</h3>
+          <div class="table-wrap"><table>
+            <thead><tr><th>Date</th><th>Method</th><th class="text-right">Amount</th><th>By</th></tr></thead>
+            <tbody>${p.recent_payments.length ? p.recent_payments.map((py) => `
+              <tr>
+                <td>${esc(py.payment_date)}</td>
+                <td>${esc(py.payment_method_summary || '—')}</td>
+                <td class="text-right">${money(py.payment_amount)}</td>
+                <td>${esc(py.recorded_by)}</td>
+              </tr>`).join('') : '<tr><td colspan="4" class="muted">No payments yet.</td></tr>'}</tbody>
+          </table></div>
+        </div>
+      </div>`;
+
+    createSearchSelect({
+      container: $('#crm-switcher'),
+      items: custItems,
+      placeholder: 'Search account # or customer name...',
+      initialValue: String(acct),
+      onSelect: (val) => {
+        if (val) {
+          state.selectedCrmAccount = Number(val);
+          renderCustomerService();
+        }
+      },
+    });
+
+    $('#view-content').querySelectorAll('[data-crm-inv]').forEach((b) => {
+      b.onclick = () => showInvoiceModal(b.dataset.crmInv);
+    });
+
+    if (canManage) {
+      if ($('#crm-new-cust')) {
+        $('#crm-new-cust').onclick = () => {
+          openModal('Add Customer Account', `
+            <form id="crm-newcust-form">
+              <div class="form-row">
+                <div class="form-group"><label>Customer Name</label><input name="customer_name" required /></div>
+                <div class="form-group"><label>Credit Limit ($)</label><input name="credit_limit" type="number" min="0" step="1" value="10000" required /></div>
+              </div>
+              <div class="form-row">
+                <div class="form-group"><label>Primary Contact</label><input name="primary_contact_name" /></div>
+                <div class="form-group"><label>Phone</label><input name="phone" /></div>
+                <div class="form-group"><label>Email</label><input name="email" type="email" /></div>
+              </div>
+              <button class="btn btn-primary" type="submit">Create Account</button>
+            </form>`);
+          $('#crm-newcust-form').onsubmit = async (e) => {
+            e.preventDefault();
+            const fd = new FormData(e.target);
+            try {
+              const res = await api('/api/customers', {
+                method: 'POST',
+                body: JSON.stringify({
+                  customer_name: fd.get('customer_name'),
+                  credit_limit: Number(fd.get('credit_limit')),
+                  primary_contact_name: fd.get('primary_contact_name') || null,
+                  phone: fd.get('phone') || null,
+                  email: fd.get('email') || null,
+                }),
+              });
+              state.selectedCrmAccount = res.customer.account_number;
+              closeModal(); toast(res.message); renderCustomerService();
+            } catch (err) { toast(err.message, 'error'); }
+          };
+        };
+      }
+      $('#crm-profile-form').onsubmit = async (e) => {
+        e.preventDefault();
+        const fd = new FormData(e.target);
+        try {
+          const res = await api(`/api/customers/${acct}/crm`, {
+            method: 'PATCH',
+            body: JSON.stringify(Object.fromEntries(fd.entries())),
+          });
+          toast(res.message); renderCustomerService();
+        } catch (err) { toast(err.message, 'error'); }
+      };
+
+      const openAddrModal = (existing = null) => {
+        openModal(existing ? `Edit Address — ${existing.label}` : 'Add Customer Address', `
+          <form id="crm-addr-form">
+            <div class="form-row">
+              <div class="form-group"><label>Type</label>
+                <select name="address_type">
+                  <option value="DELIVERY" ${!existing || existing.address_type === 'DELIVERY' ? 'selected' : ''}>DELIVERY</option>
+                  <option value="BILLING" ${existing && existing.address_type === 'BILLING' ? 'selected' : ''}>BILLING</option>
+                </select>
+              </div>
+              <div class="form-group"><label>Label</label><input name="label" value="${esc(existing?.label || '')}" placeholder="e.g. Main Yard, HQ Office" required /></div>
+              <div class="form-group"><label>Recipient / Attention</label><input name="recipient_name" value="${esc(existing?.recipient_name || '')}" /></div>
+            </div>
+            <div class="form-row">
+              <div class="form-group"><label>Street Line 1</label><input name="street_line1" value="${esc(existing?.street_line1 || '')}" required /></div>
+              <div class="form-group"><label>Street Line 2</label><input name="street_line2" value="${esc(existing?.street_line2 || '')}" /></div>
+            </div>
+            <div class="form-row">
+              <div class="form-group"><label>City</label><input name="city" value="${esc(existing?.city || '')}" required /></div>
+              <div class="form-group"><label>State</label><input name="state" value="${esc(existing?.state || '')}" required /></div>
+              <div class="form-group"><label>Postal Code</label><input name="postal_code" value="${esc(existing?.postal_code || '')}" required /></div>
+            </div>
+            <div class="form-group"><label>Delivery Instructions</label><input name="delivery_instructions" value="${esc(existing?.delivery_instructions || '')}" placeholder="Gate code, forklift note, hours..." /></div>
+            <label class="flex sm mb-2"><input type="checkbox" name="is_default" ${existing?.is_default ? 'checked' : ''} /> Set as default for this address type</label>
+            <button type="submit" class="btn btn-primary">${existing ? 'Save Address' : 'Add Address'}</button>
+          </form>`);
+        $('#crm-addr-form').onsubmit = async (e) => {
+          e.preventDefault();
+          const fd = new FormData(e.target);
+          const body = {
+            address_type: fd.get('address_type'),
+            label: fd.get('label'),
+            recipient_name: fd.get('recipient_name') || null,
+            street_line1: fd.get('street_line1'),
+            street_line2: fd.get('street_line2') || null,
+            city: fd.get('city'),
+            state: fd.get('state'),
+            postal_code: fd.get('postal_code'),
+            delivery_instructions: fd.get('delivery_instructions') || null,
+            is_default: fd.get('is_default') === 'on',
+          };
+          try {
+            const res = await api(
+              existing ? `/api/customers/${acct}/addresses/${existing.address_id}` : `/api/customers/${acct}/addresses`,
+              { method: existing ? 'PUT' : 'POST', body: JSON.stringify(body) }
+            );
+            closeModal(); toast(res.message); renderCustomerService();
+          } catch (err) { toast(err.message, 'error'); }
+        };
+      };
+      $('#crm-add-addr').onclick = () => openAddrModal(null);
+      $('#view-content').querySelectorAll('[data-aedit]').forEach((b) => {
+        b.onclick = () => openAddrModal(p.addresses.find((a) => a.address_id == b.dataset.aedit));
+      });
+      $('#view-content').querySelectorAll('[data-adef]').forEach((b) => {
+        b.onclick = async () => {
+          try {
+            const res = await api(`/api/customers/${acct}/addresses/${b.dataset.adef}`, { method: 'PUT', body: JSON.stringify({ is_default: true }) });
+            toast(res.message); renderCustomerService();
+          } catch (err) { toast(err.message, 'error'); }
+        };
+      });
+      $('#view-content').querySelectorAll('[data-adel]').forEach((b) => {
+        b.onclick = async () => {
+          if (!confirm('Delete this address?')) return;
+          try {
+            const res = await api(`/api/customers/${acct}/addresses/${b.dataset.adel}`, { method: 'DELETE' });
+            toast(res.message); renderCustomerService();
+          } catch (err) { toast(err.message, 'error'); }
+        };
+      });
+    }
+
+    if (canVault && $('#crm-add-pm')) {
+      $('#crm-add-pm').onclick = () => {
+        openModal('Add Tokenized Payment Method', `
+          <form id="crm-pm-form">
+            <div class="alert alert-info sm">Enter ONLY the 4-digit last4 mask. Processor token auto-generates if left blank.</div>
+            <div class="form-row">
+              <div class="form-group"><label>Method Type</label>
+                <select name="method_type" id="pm-type-sel"><option value="CREDIT_CARD">CREDIT_CARD</option><option value="ACH">ACH</option></select>
+              </div>
+              <div class="form-group"><label>Brand / Bank</label><input name="provider_brand" placeholder="Visa, Mastercard, Chase ACH" required /></div>
+              <div class="form-group"><label>Last 4 Digits Only</label><input name="masked_last4" maxlength="4" pattern="[0-9]{4}" placeholder="4242" required /></div>
+            </div>
+            <div class="form-row" id="pm-exp-row">
+              <div class="form-group"><label>Exp Month</label><input name="exp_month" type="number" min="1" max="12" value="12" /></div>
+              <div class="form-group"><label>Exp Year</label><input name="exp_year" type="number" min="2024" max="2100" value="2028" /></div>
+            </div>
+            <div class="form-row">
+              <div class="form-group"><label>Billing Name</label><input name="billing_name" value="${esc(p.customer_name)}" /></div>
+              <div class="form-group"><label>Processor Token (optional)</label><input name="processor_token" placeholder="Auto-generated if blank" /></div>
+            </div>
+            <label class="flex sm mb-2"><input type="checkbox" name="is_default" /> Set as default payment method</label>
+            <button type="submit" class="btn btn-primary">Save Tokenized Method</button>
+          </form>`);
+        $('#pm-type-sel').onchange = (e) => {
+          $('#pm-exp-row').classList.toggle('hidden', e.target.value !== 'CREDIT_CARD');
+        };
+        $('#crm-pm-form').onsubmit = async (e) => {
+          e.preventDefault();
+          const fd = new FormData(e.target);
+          const mtype = fd.get('method_type');
+          try {
+            const res = await api(`/api/customers/${acct}/payment-methods`, {
+              method: 'POST',
+              body: JSON.stringify({
+                method_type: mtype,
+                provider_brand: fd.get('provider_brand'),
+                masked_last4: fd.get('masked_last4'),
+                processor_token: fd.get('processor_token') || null,
+                exp_month: mtype === 'CREDIT_CARD' ? Number(fd.get('exp_month')) : null,
+                exp_year: mtype === 'CREDIT_CARD' ? Number(fd.get('exp_year')) : null,
+                billing_name: fd.get('billing_name') || null,
+                is_default: fd.get('is_default') === 'on',
+              }),
+            });
+            closeModal(); toast(res.message); renderCustomerService();
+          } catch (err) { toast(err.message, 'error'); }
+        };
+      };
+      $('#view-content').querySelectorAll('[data-pmdef]').forEach((b) => {
+        b.onclick = async () => {
+          try {
+            const res = await api(`/api/customers/${acct}/payment-methods/${b.dataset.pmdef}/default`, { method: 'PATCH' });
+            toast(res.message); renderCustomerService();
+          } catch (err) { toast(err.message, 'error'); }
+        };
+      });
+      $('#view-content').querySelectorAll('[data-pmdel]').forEach((b) => {
+        b.onclick = async () => {
+          if (!confirm('Revoke this tokenized payment method?')) return;
+          try {
+            const res = await api(`/api/customers/${acct}/payment-methods/${b.dataset.pmdel}`, { method: 'DELETE' });
+            toast(res.message); renderCustomerService();
+          } catch (err) { toast(err.message, 'error'); }
+        };
+      });
     }
   }
 

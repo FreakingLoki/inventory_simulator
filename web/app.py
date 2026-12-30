@@ -520,6 +520,8 @@ def api_place_order(
         account_number=payload.account_number,
         allow_push_date=payload.allow_push_date,
         created_by=user['username'],
+        ship_to_address_id=payload.ship_to_address_id,
+        ship_to_address=payload.ship_to_address,
     )
     if not result['ok']:
         code = 409 if result.get('requires_delay') else 400
@@ -612,7 +614,16 @@ def api_create_customer(
     payload: schemas.CreateCustomerRequest,
     user: dict = Depends(require_permissions('CUSTOMER_MANAGE')),
 ):
-    return _raise_if_failed(customers.create_customer(payload.customer_name, payload.credit_limit))
+    return _raise_if_failed(customers.create_customer(
+        payload.customer_name,
+        payload.credit_limit,
+        primary_contact_name=payload.primary_contact_name,
+        phone=payload.phone,
+        fax=payload.fax,
+        email=payload.email,
+        billing_terms=payload.billing_terms,
+        crm_notes=payload.crm_notes,
+    ))
 
 
 @app.post('/api/customers/{account_number}/payments')
@@ -622,7 +633,11 @@ def api_record_payment(
     user: dict = Depends(require_permissions('FINANCE_MANAGE')),
 ):
     return _raise_if_failed(customers.apply_customer_payment(
-        account_number, payload.payment_amount, recorded_by=user['username']
+        account_number,
+        payload.payment_amount,
+        recorded_by=user['username'],
+        payment_method_id=payload.payment_method_id,
+        payment_method_summary=payload.payment_method_summary,
     ))
 
 
@@ -643,6 +658,152 @@ def api_update_credit_limit(
     user: dict = Depends(require_permissions('FINANCE_MANAGE')),
 ):
     return _raise_if_failed(customers.set_customer_credit_limit(account_number, payload.credit_limit))
+
+
+@app.get('/api/customers/{account_number}/crm')
+def api_get_customer_crm(
+    account_number: int,
+    user: dict = Depends(require_permissions('CRM_VIEW', 'CUSTOMER_VIEW', 'QUOTE_ORDER')),
+):
+    profile = customers.get_customer_crm_profile(account_number)
+    if not profile:
+        raise HTTPException(status_code=404, detail=f"Customer #{account_number} not found.")
+    # Restrict tokenized payment metadata visibility to CRM_VIEW / FINANCE_MANAGE
+    if not (auth.has_permission('CRM_VIEW', user) or auth.has_permission('FINANCE_MANAGE', user)):
+        profile['payment_methods'] = []
+    profile['valid_billing_terms'] = list(customers.VALID_BILLING_TERMS)
+    profile['valid_address_types'] = list(customers.VALID_ADDRESS_TYPES)
+    profile['valid_payment_method_types'] = list(customers.VALID_PAYMENT_METHOD_TYPES)
+    return profile
+
+
+@app.patch('/api/customers/{account_number}/crm')
+def api_update_customer_crm(
+    account_number: int,
+    payload: schemas.UpdateCustomerCrmRequest,
+    user: dict = Depends(require_permissions('CRM_MANAGE', 'CUSTOMER_MANAGE')),
+):
+    return _raise_if_failed(customers.update_customer_crm_profile(
+        account_number,
+        customer_name=payload.customer_name,
+        primary_contact_name=payload.primary_contact_name,
+        phone=payload.phone,
+        fax=payload.fax,
+        email=payload.email,
+        billing_terms=payload.billing_terms,
+        crm_notes=payload.crm_notes,
+    ))
+
+
+@app.get('/api/customers/{account_number}/addresses')
+def api_get_customer_addresses(
+    account_number: int,
+    address_type: Optional[str] = None,
+    user: dict = Depends(require_permissions('CRM_VIEW', 'CUSTOMER_VIEW', 'QUOTE_ORDER')),
+):
+    if not customers.find_customer(account_number):
+        raise HTTPException(status_code=404, detail=f"Customer #{account_number} not found.")
+    return customers.get_customer_addresses(account_number, address_type=address_type)
+
+
+@app.post('/api/customers/{account_number}/addresses', status_code=201)
+def api_add_customer_address(
+    account_number: int,
+    payload: schemas.CustomerAddressRequest,
+    user: dict = Depends(require_permissions('CRM_MANAGE', 'CUSTOMER_MANAGE')),
+):
+    return _raise_if_failed(customers.add_customer_address(
+        account_number=account_number,
+        address_type=payload.address_type,
+        label=payload.label,
+        street_line1=payload.street_line1,
+        city=payload.city,
+        state=payload.state,
+        postal_code=payload.postal_code,
+        recipient_name=payload.recipient_name,
+        street_line2=payload.street_line2,
+        delivery_instructions=payload.delivery_instructions,
+        is_default=payload.is_default,
+    ))
+
+
+@app.put('/api/customers/{account_number}/addresses/{address_id}')
+def api_update_customer_address(
+    account_number: int,
+    address_id: int,
+    payload: schemas.UpdateCustomerAddressRequest,
+    user: dict = Depends(require_permissions('CRM_MANAGE', 'CUSTOMER_MANAGE')),
+):
+    return _raise_if_failed(customers.update_customer_address(
+        account_number=account_number,
+        address_id=address_id,
+        address_type=payload.address_type,
+        label=payload.label,
+        recipient_name=payload.recipient_name,
+        street_line1=payload.street_line1,
+        street_line2=payload.street_line2,
+        city=payload.city,
+        state=payload.state,
+        postal_code=payload.postal_code,
+        delivery_instructions=payload.delivery_instructions,
+        is_default=payload.is_default,
+    ))
+
+
+@app.delete('/api/customers/{account_number}/addresses/{address_id}')
+def api_delete_customer_address(
+    account_number: int,
+    address_id: int,
+    user: dict = Depends(require_permissions('CRM_MANAGE', 'CUSTOMER_MANAGE')),
+):
+    return _raise_if_failed(customers.delete_customer_address(account_number, address_id))
+
+
+@app.get('/api/customers/{account_number}/payment-methods')
+def api_get_customer_payment_methods(
+    account_number: int,
+    user: dict = Depends(require_permissions('CRM_VIEW', 'FINANCE_MANAGE')),
+):
+    if not customers.find_customer(account_number):
+        raise HTTPException(status_code=404, detail=f"Customer #{account_number} not found.")
+    return customers.get_customer_payment_methods(account_number)
+
+
+@app.post('/api/customers/{account_number}/payment-methods', status_code=201)
+def api_add_customer_payment_method(
+    account_number: int,
+    payload: schemas.CreatePaymentMethodRequest,
+    user: dict = Depends(require_permissions('PAYMENT_METHODS_MANAGE', 'FINANCE_MANAGE')),
+):
+    return _raise_if_failed(customers.add_customer_payment_method(
+        account_number=account_number,
+        method_type=payload.method_type,
+        provider_brand=payload.provider_brand,
+        masked_last4=payload.masked_last4,
+        processor_token=payload.processor_token,
+        exp_month=payload.exp_month,
+        exp_year=payload.exp_year,
+        billing_name=payload.billing_name,
+        is_default=payload.is_default,
+    ))
+
+
+@app.patch('/api/customers/{account_number}/payment-methods/{method_id}/default')
+def api_set_default_payment_method(
+    account_number: int,
+    method_id: int,
+    user: dict = Depends(require_permissions('PAYMENT_METHODS_MANAGE', 'FINANCE_MANAGE')),
+):
+    return _raise_if_failed(customers.set_default_customer_payment_method(account_number, method_id))
+
+
+@app.delete('/api/customers/{account_number}/payment-methods/{method_id}')
+def api_delete_customer_payment_method(
+    account_number: int,
+    method_id: int,
+    user: dict = Depends(require_permissions('PAYMENT_METHODS_MANAGE', 'FINANCE_MANAGE')),
+):
+    return _raise_if_failed(customers.delete_customer_payment_method(account_number, method_id))
 
 
 # =============================================================================

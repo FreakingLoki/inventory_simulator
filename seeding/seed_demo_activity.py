@@ -30,6 +30,8 @@ import database
 DEMO_USERS = [
     ('sales_mgr', 'Morgan Vance', 'SALES_MANAGER', 'demo1234'),
     ('sales_rep', 'Sam Rivera', 'SALES', 'demo1234'),
+    ('cs_mgr', 'Elena Rostova', 'CUSTOMER_SERVICE_MANAGER', 'demo1234'),
+    ('cs_rep', 'Marcus Bell', 'CUSTOMER_SERVICE', 'demo1234'),
     ('wh_mgr', 'Dana Brooks', 'FULFILLMENT_MANAGER', 'demo1234'),
     ('picker1', 'Taylor Nguyen', 'SELECTOR', 'demo1234'),
     ('inv_mgr', 'Jordan Ellis', 'INVENTORY_MANAGER', 'demo1234'),
@@ -162,6 +164,151 @@ def _seed_multi_vendor_and_expense_demo(cursor, ref):
                 """, (epo_num, cat, desc, unit, qty, cost))
 
 
+def _seed_crm_profiles_demo(cursor):
+    """Idempotently backfill CRM contact details, addresses, tokenized vaults, and ship-to snapshots."""
+    cursor.execute("SELECT account_number, customer_name FROM customers WHERE account_number != 0 ORDER BY account_number ASC")
+    cust_rows = cursor.fetchall()
+    if not cust_rows:
+        return
+
+    contacts = [
+        ('David Kowalski', 'Net 30', 'Prefers morning flatbed drops before 9:30 AM.'),
+        ('Hannah Morales', 'Net 15', 'Call site super 30 mins prior to arrival.'),
+        ('Trevor Bennett', 'Net 30', 'Key account — tax-exempt certificate on file.'),
+        ('Priya Nair', 'Net 60', 'High-volume seasonal contractor; credit review quarterly.'),
+        ('Owen Gallagher', 'Net 30', 'Authorized buyers: Owen G. and Lisa P.'),
+        ('Maya Lin', 'Due on Receipt', 'Always pays via ACH on invoice release.'),
+        ('Caleb Brooks', 'Net 30', 'Yard access via North gate keypad.'),
+        ('Rachel Foster', 'COD', 'Collect payment confirmation before dispatch.'),
+    ]
+    cities = [
+        ('Columbus', 'OH', '43215'),
+        ('Cleveland', 'OH', '44114'),
+        ('Cincinnati', 'OH', '45202'),
+        ('Pittsburgh', 'PA', '15222'),
+        ('Indianapolis', 'IN', '46204'),
+        ('Louisville', 'KY', '40202'),
+    ]
+
+    for idx, row in enumerate(cust_rows):
+        acct = int(row[0])
+        cname = str(row[1])
+        contact, terms, notes = contacts[idx % len(contacts)]
+        slug = ''.join(ch for ch in cname.lower() if ch.isalnum())[:16] or f'acct{acct}'
+        phone = f"(614) 555-{1100 + (idx * 17) % 800:04d}"
+        fax = f"(614) 555-{2100 + (idx * 13) % 800:04d}"
+        email = f"ap@{slug}.example.com"
+        cursor.execute("""
+            UPDATE customers
+            SET primary_contact_name = COALESCE(primary_contact_name, ?),
+                phone = COALESCE(phone, ?),
+                fax = COALESCE(fax, ?),
+                email = COALESCE(email, ?),
+                billing_terms = COALESCE(NULLIF(billing_terms, ''), ?),
+                crm_notes = COALESCE(crm_notes, ?)
+            WHERE account_number = ?
+              AND primary_contact_name IS NULL
+        """, (contact, phone, fax, email, terms, notes, acct))
+
+    # Billing & Delivery addresses
+    cursor.execute("SELECT COUNT(*) FROM customer_addresses")
+    if int(cursor.fetchone()[0]) == 0:
+        for idx, row in enumerate(cust_rows[:12]):
+            acct = int(row[0])
+            cname = str(row[1])
+            contact, _, _ = contacts[idx % len(contacts)]
+            city, st, zipc = cities[idx % len(cities)]
+            cursor.execute("""
+                INSERT INTO customer_addresses (
+                    account_number, address_type, label, recipient_name, street_line1, street_line2,
+                    city, state, postal_code, delivery_instructions, is_default
+                )
+                VALUES (?, 'BILLING', 'HQ Office', ?, ?, 'Suite 200', ?, ?, ?, NULL, 1)
+            """, (acct, f"{cname} AP Dept", f"{100 + idx * 10} Commerce Blvd", city, st, zipc))
+            cursor.execute("""
+                INSERT INTO customer_addresses (
+                    account_number, address_type, label, recipient_name, street_line1, street_line2,
+                    city, state, postal_code, delivery_instructions, is_default
+                )
+                VALUES (?, 'DELIVERY', 'Main Lumber Yard', ?, ?, 'Dock Gate B', ?, ?, ?, ?, 1)
+            """, (
+                acct, contact, f"{450 + idx * 25} Industrial Pkwy", city, st, zipc,
+                'Forklift available on site; call 30 mins before arrival.',
+            ))
+            if idx < 4:
+                cursor.execute("""
+                    INSERT INTO customer_addresses (
+                        account_number, address_type, label, recipient_name, street_line1, street_line2,
+                        city, state, postal_code, delivery_instructions, is_default
+                    )
+                    VALUES (?, 'DELIVERY', 'Job Site — Phase 2', ?, ?, NULL, ?, ?, ?, ?, 0)
+                """, (
+                    acct, contact, f"{820 + idx * 14} Oakwood Ridge Rd", city, st, zipc,
+                    'No semi access after 4 PM; drop behind silt fence.',
+                ))
+
+    # Strictly tokenized payment method placeholders
+    cursor.execute("SELECT COUNT(*) FROM customer_payment_methods")
+    if int(cursor.fetchone()[0]) == 0:
+        for idx, row in enumerate(cust_rows[:10]):
+            acct = int(row[0])
+            cname = str(row[1])
+            card_brand = ['Visa', 'Mastercard', 'Amex'][idx % 3]
+            last4 = f"{4100 + idx * 37:04d}"[-4:]
+            cursor.execute("""
+                INSERT OR IGNORE INTO customer_payment_methods (
+                    account_number, method_type, provider_brand, masked_last4,
+                    processor_token, exp_month, exp_year, billing_name, is_default, created_at
+                )
+                VALUES (?, 'CREDIT_CARD', ?, ?, ?, ?, ?, ?, 1, '2026-01-15 09:00:00')
+            """, (
+                acct, card_brand, last4, f"tok_cc_demo_{acct}_{last4}",
+                ((idx % 12) + 1), 2028 + (idx % 3), cname,
+            ))
+            if idx % 2 == 0:
+                ach4 = f"{8200 + idx * 29:04d}"[-4:]
+                cursor.execute("""
+                    INSERT OR IGNORE INTO customer_payment_methods (
+                        account_number, method_type, provider_brand, masked_last4,
+                        processor_token, exp_month, exp_year, billing_name, is_default, created_at
+                    )
+                    VALUES (?, 'ACH', 'Huntington ACH', ?, ?, NULL, NULL, ?, 0, '2026-02-01 10:30:00')
+                """, (acct, ach4, f"tok_ach_demo_{acct}_{ach4}", cname))
+
+    # Backfill ship_to_address on open ALLOCATED demo orders for pick-ticket realism
+    cursor.execute("""
+        SELECT o.invoice_number, ca.label, ca.street_line1, ca.street_line2,
+               ca.city, ca.state, ca.postal_code, ca.delivery_instructions
+        FROM orders o
+        JOIN customer_addresses ca
+          ON o.account_number = ca.account_number
+         AND ca.address_type = 'DELIVERY'
+         AND ca.is_default = 1
+        WHERE o.order_status = 'ALLOCATED' AND o.ship_to_address IS NULL
+    """)
+    for inv, lbl, s1, s2, city, st, zipc, instr in cursor.fetchall():
+        street = f"{s1}, {s2}" if s2 else s1
+        snap = f"{lbl}: {street}, {city}, {st} {zipc}"
+        if instr:
+            snap = f"{snap} ({instr})"
+        cursor.execute("UPDATE orders SET ship_to_address = ? WHERE invoice_number = ?", (snap, inv))
+
+    # Backfill masked payment_method_summary on recent demo payments where NULL
+    cursor.execute("""
+        SELECT p.payment_id, pm.provider_brand, pm.masked_last4
+        FROM payments p
+        JOIN customer_payment_methods pm
+          ON p.account_number = pm.account_number
+         AND pm.is_default = 1
+        WHERE p.payment_method_summary IS NULL
+    """)
+    for pid, brand, last4 in cursor.fetchall():
+        cursor.execute(
+            "UPDATE payments SET payment_method_summary = ? WHERE payment_id = ?",
+            (f"{brand} •••• {last4}", pid),
+        )
+
+
 def seed_demo_data(as_of_date=None):
     """Populate rich multi-period demo users, customers, orders, POs, and audits idempotently."""
     database.initialize_local_database()
@@ -183,6 +330,7 @@ def seed_demo_data(as_of_date=None):
         cursor.execute("SELECT COUNT(*) FROM cycle_count_books WHERE book_name LIKE '[DEMO]%'")
         if cursor.fetchone()[0] > 0:
             _seed_multi_vendor_and_expense_demo(cursor, ref)
+            _seed_crm_profiles_demo(cursor)
             conn.commit()
             print(f"Demo activity already present (added {users_added} new user(s)).")
             return {'already_seeded': True, 'users_added': users_added}
@@ -401,6 +549,7 @@ def seed_demo_data(as_of_date=None):
             """, (prod['product_id'], ttype, delta, before, after, f'DEMO-{idx+1}', ts, rng.choice(['inv_staff', 'picker1', 'inv_mgr'])))
 
         _seed_multi_vendor_and_expense_demo(cursor, ref)
+        _seed_crm_profiles_demo(cursor)
         conn.commit()
         print(
             f"[SUCCESS] Seeded demo activity: {users_added} new user(s), {len(acct_ids)} customers, "

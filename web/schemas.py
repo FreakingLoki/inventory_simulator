@@ -117,20 +117,77 @@ class PlaceOrderRequest(BaseModel):
     items: List[OrderLineInput] = Field(default_factory=list)
     account_number: Optional[int] = None
     allow_push_date: bool = False
+    ship_to_address_id: Optional[int] = None
+    ship_to_address: Optional[str] = None
 
 
 class FeasibilityRequest(BaseModel):
     items: List[OrderLineInput] = Field(default_factory=list)
 
 
-# --- Customers ---
+# --- Customers & CRM ---
 class CreateCustomerRequest(BaseModel):
     customer_name: str
     credit_limit: float
+    primary_contact_name: Optional[str] = None
+    phone: Optional[str] = None
+    fax: Optional[str] = None
+    email: Optional[str] = None
+    billing_terms: str = 'Net 30'
+    crm_notes: Optional[str] = None
+
+
+class UpdateCustomerCrmRequest(BaseModel):
+    customer_name: Optional[str] = None
+    primary_contact_name: Optional[str] = None
+    phone: Optional[str] = None
+    fax: Optional[str] = None
+    email: Optional[str] = None
+    billing_terms: Optional[str] = None
+    crm_notes: Optional[str] = None
+
+
+class CustomerAddressRequest(BaseModel):
+    address_type: str = 'DELIVERY'
+    label: str
+    recipient_name: Optional[str] = None
+    street_line1: str
+    street_line2: Optional[str] = None
+    city: str
+    state: str
+    postal_code: str
+    delivery_instructions: Optional[str] = None
+    is_default: bool = False
+
+
+class UpdateCustomerAddressRequest(BaseModel):
+    address_type: Optional[str] = None
+    label: Optional[str] = None
+    recipient_name: Optional[str] = None
+    street_line1: Optional[str] = None
+    street_line2: Optional[str] = None
+    city: Optional[str] = None
+    state: Optional[str] = None
+    postal_code: Optional[str] = None
+    delivery_instructions: Optional[str] = None
+    is_default: Optional[bool] = None
+
+
+class CreatePaymentMethodRequest(BaseModel):
+    method_type: str
+    provider_brand: str
+    masked_last4: str
+    processor_token: Optional[str] = None
+    exp_month: Optional[int] = None
+    exp_year: Optional[int] = None
+    billing_name: Optional[str] = None
+    is_default: bool = False
 
 
 class RecordPaymentRequest(BaseModel):
     payment_amount: float
+    payment_method_id: Optional[int] = None
+    payment_method_summary: Optional[str] = None
 
 
 class UpdateCreditLimitRequest(BaseModel):
