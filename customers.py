@@ -6,10 +6,53 @@ order submission, new account onboarding, payment recording, and the
 interactive Customer Management CLI menu.
 """
 
+import re
+import secrets
 import sqlite3
 from datetime import datetime
 import auth
 import database
+
+VALID_BILLING_TERMS = ('Net 30', 'Net 15', 'Net 60', 'Due on Receipt', 'COD')
+VALID_ADDRESS_TYPES = ('BILLING', 'DELIVERY')
+VALID_PAYMENT_METHOD_TYPES = ('CREDIT_CARD', 'ACH')
+
+
+def _format_address_line(row):
+    """Format a customer address row into a concise single-line delivery/billing string."""
+    street = row['street_line1'] or ''
+    if row['street_line2']:
+        street = f"{street}, {row['street_line2']}"
+    return f"{row['label']}: {street}, {row['city']}, {row['state']} {row['postal_code']}"
+
+
+def _format_payment_method_label(row):
+    """Format a tokenized payment method safely for UI and payment ledger summaries."""
+    base = f"{row['provider_brand']} •••• {row['masked_last4']}"
+    if row['method_type'] == 'CREDIT_CARD' and row['exp_month'] and row['exp_year']:
+        return f"{base} (Exp {int(row['exp_month']):02d}/{row['exp_year']})"
+    return base
+
+
+def _clean_optional_text(value):
+    """Return stripped text or None when blank."""
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    return cleaned if cleaned else None
+
+
+def _validate_optional_email(email_text):
+    """Validate basic email format when a non-empty value is supplied."""
+    cleaned = _clean_optional_text(email_text)
+    if cleaned is None:
+        return True, None
+    if '@' not in cleaned:
+        return False, None
+    local, domain = cleaned.split('@', 1)
+    if not local or '.' not in domain or domain.startswith('.') or domain.endswith('.'):
+        return False, None
+    return True, cleaned
 
 
 def find_customer(account_number):
@@ -354,6 +397,7 @@ def customer_management_menu():
             print("04: Record a Payment")
             print("05: View Payment History")
             print("06: Update Credit Limit")
+        print("07: Customer Service & CRM Profile")
         print("99: Return to Main Menu")
 
         choice = input("\nEnter Selection: ")
@@ -382,6 +426,8 @@ def customer_management_menu():
                 view_payment_history()
             case '06':
                 update_credit_limit()
+            case '07':
+                customer_crm_cli()
             case '99':
                 break
             case _:
@@ -393,17 +439,21 @@ def customer_management_menu():
 # =============================================================================
 
 def get_all_customers(include_guest=False):
-    """Return customer accounts ordered by account number with computed `available_credit`."""
+    """Return customer accounts ordered by account number with CRM summary counts."""
     connection = None
     try:
         connection = database.get_connection(row_factory=True)
         cursor = connection.cursor()
-        where_sql = "" if include_guest else "WHERE account_number != 0"
+        where_sql = "" if include_guest else "WHERE c.account_number != 0"
         cursor.execute(f"""
-            SELECT account_number, customer_name, credit_limit, unpaid_balance, last_payment_date
-            FROM customers
+            SELECT c.account_number, c.customer_name, c.credit_limit, c.unpaid_balance,
+                   c.last_payment_date, c.primary_contact_name, c.phone, c.fax, c.email,
+                   COALESCE(c.billing_terms, 'Net 30') AS billing_terms, c.crm_notes,
+                   (SELECT COUNT(*) FROM customer_addresses ca WHERE ca.account_number = c.account_number) AS address_count,
+                   (SELECT COUNT(*) FROM customer_payment_methods pm WHERE pm.account_number = c.account_number) AS payment_method_count
+            FROM customers c
             {where_sql}
-            ORDER BY account_number ASC
+            ORDER BY c.account_number ASC
         """)
         rows = []
         for r in cursor.fetchall():
@@ -418,7 +468,16 @@ def get_all_customers(include_guest=False):
             connection.close()
 
 
-def create_customer(customer_name, credit_limit):
+def create_customer(
+    customer_name,
+    credit_limit,
+    primary_contact_name=None,
+    phone=None,
+    fax=None,
+    email=None,
+    billing_terms='Net 30',
+    crm_notes=None,
+):
     """Validate and create a new unique customer account starting at #1001."""
     clean_name = (customer_name or '').strip()
     if not clean_name:
@@ -429,6 +488,21 @@ def create_customer(customer_name, credit_limit):
         return {'ok': False, 'customer': None, 'message': 'Credit limit must be numeric.'}
     if limit < 0:
         return {'ok': False, 'customer': None, 'message': 'Credit limit cannot be negative.'}
+
+    terms_clean = (billing_terms or 'Net 30').strip()
+    if terms_clean not in VALID_BILLING_TERMS:
+        return {
+            'ok': False, 'customer': None,
+            'message': f"Invalid billing terms '{terms_clean}'. Choose from: {', '.join(VALID_BILLING_TERMS)}.",
+        }
+    email_ok, email_clean = _validate_optional_email(email)
+    if not email_ok:
+        return {'ok': False, 'customer': None, 'message': 'Invalid email address format.'}
+
+    contact_clean = _clean_optional_text(primary_contact_name)
+    phone_clean = _clean_optional_text(phone)
+    fax_clean = _clean_optional_text(fax)
+    notes_clean = _clean_optional_text(crm_notes)
 
     connection = None
     try:
@@ -442,10 +516,13 @@ def create_customer(customer_name, credit_limit):
         max_acct = cursor.fetchone()[0]
         new_acct = (int(max_acct) + 1) if max_acct else 1001
 
-        cursor.execute(
-            "INSERT INTO customers (account_number, customer_name, credit_limit, unpaid_balance) VALUES (?, ?, ?, 0.0)",
-            (new_acct, clean_name, limit),
-        )
+        cursor.execute("""
+            INSERT INTO customers (
+                account_number, customer_name, credit_limit, unpaid_balance,
+                primary_contact_name, phone, fax, email, billing_terms, crm_notes
+            )
+            VALUES (?, ?, ?, 0.0, ?, ?, ?, ?, ?, ?)
+        """, (new_acct, clean_name, limit, contact_clean, phone_clean, fax_clean, email_clean, terms_clean, notes_clean))
         connection.commit()
         return {
             'ok': True,
@@ -456,6 +533,12 @@ def create_customer(customer_name, credit_limit):
                 'unpaid_balance': 0.0,
                 'available_credit': limit,
                 'last_payment_date': None,
+                'primary_contact_name': contact_clean,
+                'phone': phone_clean,
+                'fax': fax_clean,
+                'email': email_clean,
+                'billing_terms': terms_clean,
+                'crm_notes': notes_clean,
             },
             'message': f"{clean_name} added as Account #{new_acct}.",
         }
@@ -468,7 +551,13 @@ def create_customer(customer_name, credit_limit):
             connection.close()
 
 
-def apply_customer_payment(account_number, payment_amount, recorded_by=None):
+def apply_customer_payment(
+    account_number,
+    payment_amount,
+    recorded_by=None,
+    payment_method_id=None,
+    payment_method_summary=None,
+):
     """Record a payment and deduct from the customer's unpaid balance atomically."""
     try:
         acct = int(account_number)
@@ -487,12 +576,25 @@ def apply_customer_payment(account_number, payment_amount, recorded_by=None):
         if not cust:
             return {'ok': False, 'new_balance': None, 'message': f"Customer #{acct} not found."}
 
+        summary = None
+        if payment_method_id is not None:
+            cursor.execute(
+                "SELECT provider_brand, masked_last4 FROM customer_payment_methods WHERE method_id = ? AND account_number = ?",
+                (int(payment_method_id), acct),
+            )
+            pm = cursor.fetchone()
+            if not pm:
+                return {'ok': False, 'new_balance': None, 'message': f"Payment method #{payment_method_id} not found for Account #{acct}."}
+            summary = f"{pm['provider_brand']} •••• {pm['masked_last4']}"
+        else:
+            summary = _clean_optional_text(payment_method_summary)
+
         payment_date = datetime.now().strftime('%Y-%m-%d')
         actor = recorded_by if recorded_by else auth.get_current_username()
-        cursor.execute(
-            "INSERT INTO payments (account_number, payment_amount, payment_date, recorded_by) VALUES (?, ?, ?, ?)",
-            (acct, amount, payment_date, actor),
-        )
+        cursor.execute("""
+            INSERT INTO payments (account_number, payment_amount, payment_date, recorded_by, payment_method_summary)
+            VALUES (?, ?, ?, ?, ?)
+        """, (acct, amount, payment_date, actor, summary))
         cursor.execute(
             "UPDATE customers SET unpaid_balance = unpaid_balance - ?, last_payment_date = ? WHERE account_number = ?",
             (amount, payment_date, acct),
@@ -504,6 +606,7 @@ def apply_customer_payment(account_number, payment_amount, recorded_by=None):
             'account_number': acct,
             'payment_amount': round(amount, 2),
             'payment_date': payment_date,
+            'payment_method_summary': summary,
             'new_balance': new_balance,
             'message': f"${amount:,.2f} applied to {cust['customer_name']}.",
         }
@@ -529,7 +632,8 @@ def get_customer_payments(account_number):
         cursor = connection.cursor()
         cursor.execute("""
             SELECT payment_id, account_number, payment_amount, payment_date,
-                   COALESCE(recorded_by, 'system') AS recorded_by
+                   COALESCE(recorded_by, 'system') AS recorded_by,
+                   payment_method_summary
             FROM payments
             WHERE account_number = ?
             ORDER BY payment_date DESC, payment_id DESC
@@ -651,5 +755,693 @@ def get_ar_kpis(period='all', as_of_date=None):
     finally:
         if connection:
             connection.close()
+
+
+# =============================================================================
+# CUSTOMER SERVICE & CRM PROFILE LAYER (ADDRESSES & TOKENIZED PAYMENT VAULT)
+# =============================================================================
+
+def update_customer_crm_profile(
+    account_number,
+    customer_name=None,
+    primary_contact_name=None,
+    phone=None,
+    fax=None,
+    email=None,
+    billing_terms=None,
+    crm_notes=None,
+):
+    """Update a customer's CRM contact details, billing terms, or internal notes."""
+    try:
+        if isinstance(account_number, bool):
+            raise ValueError
+        acct = int(account_number)
+    except (TypeError, ValueError):
+        return {'ok': False, 'customer': None, 'message': 'Invalid account number.'}
+    if acct == 0:
+        return {'ok': False, 'customer': None, 'message': 'Guest account #0 cannot be edited.'}
+
+    updates = []
+    params = []
+
+    if customer_name is not None:
+        clean_name = str(customer_name).strip()
+        if not clean_name:
+            return {'ok': False, 'customer': None, 'message': 'Customer name cannot be empty.'}
+        updates.append('customer_name = ?')
+        params.append(clean_name)
+
+    if primary_contact_name is not None:
+        updates.append('primary_contact_name = ?')
+        params.append(_clean_optional_text(primary_contact_name))
+    if phone is not None:
+        updates.append('phone = ?')
+        params.append(_clean_optional_text(phone))
+    if fax is not None:
+        updates.append('fax = ?')
+        params.append(_clean_optional_text(fax))
+    if email is not None:
+        email_ok, email_clean = _validate_optional_email(email)
+        if not email_ok:
+            return {'ok': False, 'customer': None, 'message': 'Invalid email address format.'}
+        updates.append('email = ?')
+        params.append(email_clean)
+    if billing_terms is not None:
+        terms_clean = str(billing_terms).strip()
+        if terms_clean not in VALID_BILLING_TERMS:
+            return {
+                'ok': False, 'customer': None,
+                'message': f"Invalid billing terms '{terms_clean}'. Choose from: {', '.join(VALID_BILLING_TERMS)}.",
+            }
+        updates.append('billing_terms = ?')
+        params.append(terms_clean)
+    if crm_notes is not None:
+        updates.append('crm_notes = ?')
+        params.append(_clean_optional_text(crm_notes))
+
+    if not updates:
+        return {'ok': False, 'customer': None, 'message': 'No profile fields provided to update.'}
+
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        cursor.execute("SELECT account_number FROM customers WHERE account_number = ?", (acct,))
+        if not cursor.fetchone():
+            return {'ok': False, 'customer': None, 'message': f"Customer #{acct} not found."}
+
+        if customer_name is not None:
+            cursor.execute(
+                "SELECT 1 FROM customers WHERE LOWER(customer_name) = LOWER(?) AND account_number != ?",
+                (str(customer_name).strip(), acct),
+            )
+            if cursor.fetchone():
+                return {'ok': False, 'customer': None, 'message': 'Another customer already uses that name.'}
+
+        params.append(acct)
+        cursor.execute(f"UPDATE customers SET {', '.join(updates)} WHERE account_number = ?", tuple(params))
+        connection.commit()
+
+        cursor.execute("SELECT * FROM customers WHERE account_number = ?", (acct,))
+        updated = dict(cursor.fetchone())
+        updated['available_credit'] = round(
+            max(0.0, float(updated['credit_limit'] or 0.0) - float(updated['unpaid_balance'] or 0.0)), 2
+        )
+        return {'ok': True, 'customer': updated, 'message': f"CRM profile updated for {updated['customer_name']}."}
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'customer': None, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+
+
+def get_customer_addresses(account_number, address_type=None):
+    """List billing and/or delivery addresses for `account_number`, defaults first."""
+    try:
+        if isinstance(account_number, bool):
+            raise ValueError
+        acct = int(account_number)
+    except (TypeError, ValueError):
+        return []
+
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        if address_type:
+            atype = str(address_type).strip().upper()
+            cursor.execute("""
+                SELECT * FROM customer_addresses
+                WHERE account_number = ? AND address_type = ?
+                ORDER BY is_default DESC, address_id ASC
+            """, (acct, atype))
+        else:
+            cursor.execute("""
+                SELECT * FROM customer_addresses
+                WHERE account_number = ?
+                ORDER BY address_type ASC, is_default DESC, address_id ASC
+            """, (acct,))
+        rows = []
+        for r in cursor.fetchall():
+            item = dict(r)
+            item['formatted'] = _format_address_line(item)
+            rows.append(item)
+        return rows
+    except sqlite3.Error:
+        return []
+    finally:
+        if connection:
+            connection.close()
+
+
+def add_customer_address(
+    account_number,
+    address_type,
+    label,
+    street_line1,
+    city,
+    state,
+    postal_code,
+    recipient_name=None,
+    street_line2=None,
+    delivery_instructions=None,
+    is_default=False,
+):
+    """Create a billing or delivery address and enforce a single default per type."""
+    try:
+        if isinstance(account_number, bool):
+            raise ValueError
+        acct = int(account_number)
+    except (TypeError, ValueError):
+        return {'ok': False, 'message': 'Invalid account number.'}
+    if acct == 0:
+        return {'ok': False, 'message': 'Cannot attach addresses to Guest account #0.'}
+
+    atype = str(address_type or '').strip().upper()
+    if atype not in VALID_ADDRESS_TYPES:
+        return {'ok': False, 'message': f"Address type must be one of: {', '.join(VALID_ADDRESS_TYPES)}."}
+
+    required = {
+        'label': label, 'street_line1': street_line1,
+        'city': city, 'state': state, 'postal_code': postal_code,
+    }
+    cleaned = {}
+    for key, val in required.items():
+        c = _clean_optional_text(val)
+        if not c:
+            return {'ok': False, 'message': f"Field '{key}' is required."}
+        cleaned[key] = c
+
+    recip_clean = _clean_optional_text(recipient_name)
+    line2_clean = _clean_optional_text(street_line2)
+    instr_clean = _clean_optional_text(delivery_instructions)
+
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        cursor.execute("SELECT 1 FROM customers WHERE account_number = ?", (acct,))
+        if not cursor.fetchone():
+            return {'ok': False, 'message': f"Customer #{acct} not found."}
+
+        cursor.execute(
+            "SELECT COUNT(*) FROM customer_addresses WHERE account_number = ? AND address_type = ?",
+            (acct, atype),
+        )
+        existing_count = int(cursor.fetchone()[0])
+        default_flag = 1 if (is_default or existing_count == 0) else 0
+        if default_flag == 1:
+            cursor.execute(
+                "UPDATE customer_addresses SET is_default = 0 WHERE account_number = ? AND address_type = ?",
+                (acct, atype),
+            )
+
+        cursor.execute("""
+            INSERT INTO customer_addresses (
+                account_number, address_type, label, recipient_name, street_line1, street_line2,
+                city, state, postal_code, delivery_instructions, is_default
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            acct, atype, cleaned['label'], recip_clean, cleaned['street_line1'], line2_clean,
+            cleaned['city'], cleaned['state'], cleaned['postal_code'], instr_clean, default_flag,
+        ))
+        new_id = int(cursor.lastrowid)
+        connection.commit()
+
+        cursor.execute("SELECT * FROM customer_addresses WHERE address_id = ?", (new_id,))
+        addr = dict(cursor.fetchone())
+        addr['formatted'] = _format_address_line(addr)
+        return {'ok': True, 'address_id': new_id, 'address': addr, 'message': f"Added {atype.lower()} address '{cleaned['label']}'."}
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+
+
+def update_customer_address(
+    account_number,
+    address_id,
+    address_type=None,
+    label=None,
+    recipient_name=None,
+    street_line1=None,
+    street_line2=None,
+    city=None,
+    state=None,
+    postal_code=None,
+    delivery_instructions=None,
+    is_default=None,
+):
+    """Update an existing customer address and keep per-type default flags consistent."""
+    try:
+        if isinstance(account_number, bool) or isinstance(address_id, bool):
+            raise ValueError
+        acct = int(account_number)
+        addr_id = int(address_id)
+    except (TypeError, ValueError):
+        return {'ok': False, 'message': 'Invalid account number or address ID.'}
+
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        cursor.execute(
+            "SELECT * FROM customer_addresses WHERE address_id = ? AND account_number = ?",
+            (addr_id, acct),
+        )
+        existing = cursor.fetchone()
+        if not existing:
+            return {'ok': False, 'message': f"Address #{addr_id} not found for Account #{acct}."}
+
+        eff_type = str(address_type).strip().upper() if address_type is not None else existing['address_type']
+        if eff_type not in VALID_ADDRESS_TYPES:
+            return {'ok': False, 'message': f"Address type must be one of: {', '.join(VALID_ADDRESS_TYPES)}."}
+
+        updates = ['address_type = ?']
+        params = [eff_type]
+        for col, val in (
+            ('label', label), ('street_line1', street_line1),
+            ('city', city), ('state', state), ('postal_code', postal_code),
+        ):
+            if val is not None:
+                c = _clean_optional_text(val)
+                if not c:
+                    return {'ok': False, 'message': f"Field '{col}' cannot be empty."}
+                updates.append(f"{col} = ?")
+                params.append(c)
+
+        for col, val in (
+            ('recipient_name', recipient_name),
+            ('street_line2', street_line2),
+            ('delivery_instructions', delivery_instructions),
+        ):
+            if val is not None:
+                updates.append(f"{col} = ?")
+                params.append(_clean_optional_text(val))
+
+        if is_default is not None:
+            flag = 1 if is_default else 0
+            if flag == 1:
+                cursor.execute(
+                    "UPDATE customer_addresses SET is_default = 0 WHERE account_number = ? AND address_type = ?",
+                    (acct, eff_type),
+                )
+            updates.append('is_default = ?')
+            params.append(flag)
+
+        params.extend([addr_id, acct])
+        cursor.execute(
+            f"UPDATE customer_addresses SET {', '.join(updates)} WHERE address_id = ? AND account_number = ?",
+            tuple(params),
+        )
+        connection.commit()
+
+        cursor.execute("SELECT * FROM customer_addresses WHERE address_id = ?", (addr_id,))
+        addr = dict(cursor.fetchone())
+        addr['formatted'] = _format_address_line(addr)
+        return {'ok': True, 'address': addr, 'message': f"Updated address '{addr['label']}'."}
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+
+
+def delete_customer_address(account_number, address_id):
+    """Delete a customer address and promote a sibling address if it was the default."""
+    try:
+        if isinstance(account_number, bool) or isinstance(address_id, bool):
+            raise ValueError
+        acct = int(account_number)
+        addr_id = int(address_id)
+    except (TypeError, ValueError):
+        return {'ok': False, 'message': 'Invalid account number or address ID.'}
+
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        cursor.execute(
+            "SELECT address_type, is_default FROM customer_addresses WHERE address_id = ? AND account_number = ?",
+            (addr_id, acct),
+        )
+        row = cursor.fetchone()
+        if not row:
+            return {'ok': False, 'message': f"Address #{addr_id} not found for Account #{acct}."}
+
+        atype = row['address_type']
+        was_default = int(row['is_default'] or 0) == 1
+        cursor.execute(
+            "DELETE FROM customer_addresses WHERE address_id = ? AND account_number = ?",
+            (addr_id, acct),
+        )
+        if was_default:
+            cursor.execute("""
+                SELECT address_id FROM customer_addresses
+                WHERE account_number = ? AND address_type = ?
+                ORDER BY address_id ASC LIMIT 1
+            """, (acct, atype))
+            nxt = cursor.fetchone()
+            if nxt:
+                cursor.execute("UPDATE customer_addresses SET is_default = 1 WHERE address_id = ?", (nxt['address_id'],))
+        connection.commit()
+        return {'ok': True, 'message': f"Deleted address #{addr_id}."}
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+
+
+def get_customer_payment_methods(account_number):
+    """Return tokenized payment methods on file for `account_number` (defaults first)."""
+    try:
+        if isinstance(account_number, bool):
+            raise ValueError
+        acct = int(account_number)
+    except (TypeError, ValueError):
+        return []
+
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        cursor.execute("""
+            SELECT * FROM customer_payment_methods
+            WHERE account_number = ?
+            ORDER BY is_default DESC, method_id ASC
+        """, (acct,))
+        rows = []
+        for r in cursor.fetchall():
+            item = dict(r)
+            item['display_label'] = _format_payment_method_label(item)
+            rows.append(item)
+        return rows
+    except sqlite3.Error:
+        return []
+    finally:
+        if connection:
+            connection.close()
+
+
+def add_customer_payment_method(
+    account_number,
+    method_type,
+    provider_brand,
+    masked_last4,
+    processor_token=None,
+    exp_month=None,
+    exp_year=None,
+    billing_name=None,
+    is_default=False,
+):
+    """
+    Store a strictly tokenized payment method placeholder (PCI-DSS / NACHA safe).
+
+    Rejects raw card PANs or bank account numbers in both `masked_last4` and
+    `processor_token`. Generates an opaque `tok_cc_...` / `tok_ach_...` token
+    when `processor_token` is omitted.
+    """
+    try:
+        if isinstance(account_number, bool):
+            raise ValueError
+        acct = int(account_number)
+    except (TypeError, ValueError):
+        return {'ok': False, 'message': 'Invalid account number.'}
+    if acct == 0:
+        return {'ok': False, 'message': 'Cannot store payment methods for Guest account #0.'}
+
+    mtype = str(method_type or '').strip().upper()
+    if mtype not in VALID_PAYMENT_METHOD_TYPES:
+        return {'ok': False, 'message': f"Method type must be one of: {', '.join(VALID_PAYMENT_METHOD_TYPES)}."}
+
+    brand_clean = _clean_optional_text(provider_brand)
+    if not brand_clean:
+        return {'ok': False, 'message': 'Provider brand (e.g., Visa, Chase ACH) is required.'}
+
+    last4 = str(masked_last4 or '').strip()
+    if not (len(last4) == 4 and last4.isdigit()):
+        return {
+            'ok': False,
+            'message': 'Raw card or bank account numbers are prohibited. Provide strictly the 4-digit last4 mask.',
+        }
+
+    tok_clean = _clean_optional_text(processor_token)
+    if tok_clean is None:
+        prefix = 'cc' if mtype == 'CREDIT_CARD' else 'ach'
+        tok_clean = f"tok_{prefix}_{secrets.token_hex(8)}"
+    else:
+        if re.search(r'\d{8,}', tok_clean):
+            return {
+                'ok': False,
+                'message': 'Processor token rejected: looks like a raw card/account number (8+ consecutive digits).',
+            }
+        if len(tok_clean) < 6:
+            return {'ok': False, 'message': 'Processor token must be at least 6 characters.'}
+
+    norm_exp_m = None
+    norm_exp_y = None
+    if mtype == 'CREDIT_CARD':
+        try:
+            if isinstance(exp_month, bool) or isinstance(exp_year, bool):
+                raise ValueError
+            norm_exp_m = int(exp_month)
+            norm_exp_y = int(exp_year)
+        except (TypeError, ValueError):
+            return {'ok': False, 'message': 'Credit card entries require numeric expiration month and year.'}
+        if not (1 <= norm_exp_m <= 12) or not (2024 <= norm_exp_y <= 2100):
+            return {'ok': False, 'message': 'Expiration month must be 1-12 and year must be 2024-2100.'}
+
+    billing_clean = _clean_optional_text(billing_name)
+    created_at = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        cursor.execute("SELECT 1 FROM customers WHERE account_number = ?", (acct,))
+        if not cursor.fetchone():
+            return {'ok': False, 'message': f"Customer #{acct} not found."}
+
+        cursor.execute("SELECT COUNT(*) FROM customer_payment_methods WHERE account_number = ?", (acct,))
+        existing_count = int(cursor.fetchone()[0])
+        default_flag = 1 if (is_default or existing_count == 0) else 0
+        if default_flag == 1:
+            cursor.execute("UPDATE customer_payment_methods SET is_default = 0 WHERE account_number = ?", (acct,))
+
+        cursor.execute("""
+            INSERT INTO customer_payment_methods (
+                account_number, method_type, provider_brand, masked_last4,
+                processor_token, exp_month, exp_year, billing_name, is_default, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            acct, mtype, brand_clean, last4, tok_clean,
+            norm_exp_m, norm_exp_y, billing_clean, default_flag, created_at,
+        ))
+        new_id = int(cursor.lastrowid)
+        connection.commit()
+
+        cursor.execute("SELECT * FROM customer_payment_methods WHERE method_id = ?", (new_id,))
+        method = dict(cursor.fetchone())
+        method['display_label'] = _format_payment_method_label(method)
+        return {
+            'ok': True,
+            'method_id': new_id,
+            'payment_method': method,
+            'message': f"Saved tokenized method {method['display_label']}.",
+        }
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+
+
+def set_default_customer_payment_method(account_number, method_id):
+    """Mark one tokenized payment method as the default for `account_number`."""
+    try:
+        if isinstance(account_number, bool) or isinstance(method_id, bool):
+            raise ValueError
+        acct = int(account_number)
+        mid = int(method_id)
+    except (TypeError, ValueError):
+        return {'ok': False, 'message': 'Invalid account number or payment method ID.'}
+
+    connection = None
+    try:
+        connection = database.get_connection()
+        cursor = connection.cursor()
+        cursor.execute(
+            "SELECT 1 FROM customer_payment_methods WHERE method_id = ? AND account_number = ?",
+            (mid, acct),
+        )
+        if not cursor.fetchone():
+            return {'ok': False, 'message': f"Payment method #{mid} not found for Account #{acct}."}
+
+        cursor.execute("UPDATE customer_payment_methods SET is_default = 0 WHERE account_number = ?", (acct,))
+        cursor.execute("UPDATE customer_payment_methods SET is_default = 1 WHERE method_id = ? AND account_number = ?", (mid, acct))
+        connection.commit()
+        return {'ok': True, 'message': f"Payment method #{mid} set as default."}
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+
+
+def delete_customer_payment_method(account_number, method_id):
+    """Revoke a tokenized payment method and promote the earliest remaining one if needed."""
+    try:
+        if isinstance(account_number, bool) or isinstance(method_id, bool):
+            raise ValueError
+        acct = int(account_number)
+        mid = int(method_id)
+    except (TypeError, ValueError):
+        return {'ok': False, 'message': 'Invalid account number or payment method ID.'}
+
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        cursor.execute(
+            "SELECT is_default FROM customer_payment_methods WHERE method_id = ? AND account_number = ?",
+            (mid, acct),
+        )
+        row = cursor.fetchone()
+        if not row:
+            return {'ok': False, 'message': f"Payment method #{mid} not found for Account #{acct}."}
+
+        was_default = int(row['is_default'] or 0) == 1
+        cursor.execute(
+            "DELETE FROM customer_payment_methods WHERE method_id = ? AND account_number = ?",
+            (mid, acct),
+        )
+        if was_default:
+            cursor.execute("""
+                SELECT method_id FROM customer_payment_methods
+                WHERE account_number = ? ORDER BY method_id ASC LIMIT 1
+            """, (acct,))
+            nxt = cursor.fetchone()
+            if nxt:
+                cursor.execute("UPDATE customer_payment_methods SET is_default = 1 WHERE method_id = ?", (nxt['method_id'],))
+        connection.commit()
+        return {'ok': True, 'message': f"Removed tokenized payment method #{mid}."}
+    except sqlite3.Error as e:
+        if connection:
+            connection.rollback()
+        return {'ok': False, 'message': f"Database error: {e}"}
+    finally:
+        if connection:
+            connection.close()
+
+
+def get_customer_crm_profile(account_number):
+    """Return a 360-degree CRM payload combining profile, addresses, tokens, orders, and payments."""
+    try:
+        if isinstance(account_number, bool):
+            raise ValueError
+        acct = int(account_number)
+    except (TypeError, ValueError):
+        return None
+
+    cust = find_customer(acct)
+    if not cust:
+        return None
+
+    cust['available_credit'] = round(
+        max(0.0, float(cust['credit_limit'] or 0.0) - float(cust['unpaid_balance'] or 0.0)), 2
+    )
+    cust['billing_terms'] = cust.get('billing_terms') or 'Net 30'
+    addresses = get_customer_addresses(acct)
+    payment_methods = get_customer_payment_methods(acct)
+    recent_payments = get_customer_payments(acct)[:10]
+
+    recent_orders = []
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        cursor.execute("""
+            SELECT o.invoice_number, o.order_date, o.order_status, o.shipped_date,
+                   o.ship_to_address,
+                   ROUND(COALESCE(SUM(oi.quantity * oi.price_at_sale), 0.0), 2) AS order_total
+            FROM orders o
+            LEFT JOIN order_items oi ON o.invoice_number = oi.invoice_number
+            WHERE o.account_number = ?
+            GROUP BY o.invoice_number
+            ORDER BY o.invoice_number DESC
+            LIMIT 10
+        """, (acct,))
+        recent_orders = [dict(r) for r in cursor.fetchall()]
+    except sqlite3.Error:
+        recent_orders = []
+    finally:
+        if connection:
+            connection.close()
+
+    cust['addresses'] = addresses
+    cust['payment_methods'] = payment_methods
+    cust['recent_payments'] = recent_payments
+    cust['recent_orders'] = recent_orders
+    return cust
+
+
+def customer_crm_cli():
+    """Interactively view and optionally update a customer's CRM profile from the CLI."""
+    print("\n--- Customer Service & CRM Profile ---")
+    acct = input("Enter Customer Account Number: ").strip()
+    profile = get_customer_crm_profile(acct)
+    if not profile:
+        print(f"[!] Customer #{acct} not found.")
+        return
+
+    print(f"\nAccount #{profile['account_number']}: {profile['customer_name']} ({profile['billing_terms']})")
+    print(f"  Contact : {profile.get('primary_contact_name') or 'N/A'}")
+    print(f"  Phone   : {profile.get('phone') or 'N/A'} | Fax: {profile.get('fax') or 'N/A'}")
+    print(f"  Email   : {profile.get('email') or 'N/A'}")
+    print(f"  Notes   : {profile.get('crm_notes') or 'None'}")
+
+    print("\nAddresses:")
+    if profile['addresses']:
+        for a in profile['addresses']:
+            dflag = " [DEFAULT]" if a['is_default'] else ""
+            print(f"  [{a['address_type']}]{dflag} {a['formatted']}")
+    else:
+        print("  None on file.")
+
+    print("\nTokenized Payment Methods:")
+    if profile['payment_methods']:
+        for pm in profile['payment_methods']:
+            dflag = " [DEFAULT]" if pm['is_default'] else ""
+            print(f"  [{pm['method_type']}]{dflag} {pm['display_label']} ({pm['processor_token']})")
+    else:
+        print("  None on file.")
+
+    if input("\nUpdate contact details? (y/n): ").strip().lower() == 'y':
+        contact = input("Primary Contact Name [blank to skip]: ")
+        phone = input("Phone [blank to skip]: ")
+        email = input("Email [blank to skip]: ")
+        res = update_customer_crm_profile(
+            profile['account_number'],
+            primary_contact_name=contact if contact.strip() else None,
+            phone=phone if phone.strip() else None,
+            email=email if email.strip() else None,
+        )
+        print(res['message'])
 
 

@@ -108,7 +108,9 @@ def get_pick_ticket_data(invoice_number):
         # Fetch invoice header and customer display name
         cursor.execute("""
             SELECT o.invoice_number, o.order_date, o.order_status, o.shipped_date,
-                   COALESCE(c.customer_name, 'GUEST') AS customer_name
+                   o.ship_to_address,
+                   COALESCE(c.customer_name, 'GUEST') AS customer_name,
+                   c.primary_contact_name, c.phone AS customer_phone
             FROM orders o
             LEFT JOIN customers c ON o.account_number = c.account_number
             WHERE o.invoice_number = ?
@@ -165,6 +167,8 @@ def display_pick_ticket(invoice_number):
     print("\n" + "=" * 96)
     print(f"{'WAREHOUSE PICK TICKET: INV #' + str(header['invoice_number']):^96}")
     print(f"{'Customer: ' + header['customer_name'] + ' | Target Date: ' + header['order_date'] + ' | Status: ' + header['order_status']:^96}")
+    if header.get('ship_to_address'):
+        print(f"Ship To: {header['ship_to_address']}")
     print("=" * 96)
     print(f"{'Bin Barcode':<22} | {'SKU':<8} | {'Item':<34} | {'Pick Qty':<14} | {'Stock Check'}")
     print("-" * 96)

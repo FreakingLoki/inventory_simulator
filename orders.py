@@ -125,7 +125,7 @@ def check_order_feasibility(quote_data):
     return True, datetime.now().strftime('%Y-%m-%d'), "READY NOW"
 
 
-def submit_order(quote_data, customer, grand_total, order_date, created_by=None):
+def submit_order(quote_data, customer, grand_total, order_date, created_by=None, ship_to_address=None):
     """
     Atomically persist an allocated order, soft-reserve stock, and bill the customer.
 
@@ -165,8 +165,8 @@ def submit_order(quote_data, customer, grand_total, order_date, created_by=None)
         # 1. Insert the order header record in ALLOCATED status (awaiting truck loading)
         actor = created_by if created_by else auth.get_current_username()
         cursor.execute(
-            "INSERT INTO orders (invoice_number, account_number, order_date, order_status, created_by) VALUES (?, ?, ?, 'ALLOCATED', ?)",
-            (invoice_nbr, acct_num, order_date, actor)
+            "INSERT INTO orders (invoice_number, account_number, order_date, order_status, created_by, ship_to_address) VALUES (?, ?, ?, 'ALLOCATED', ?, ?)",
+            (invoice_nbr, acct_num, order_date, actor, ship_to_address)
         )
 
         # 2. Log every normalized line item with locked POS price/landed cost and soft-allocate stock
@@ -541,6 +541,7 @@ def get_invoice_data(invoice_number):
         sql_query = """
             SELECT o.invoice_number, o.order_date as date, o.order_status, o.shipped_date,
                    o.account_number, COALESCE(o.created_by, 'system') as created_by,
+                   o.ship_to_address,
                    b.brand_name as brand, p.product_name as name, 
                    oi.quantity, p.unit, (oi.quantity * oi.price_at_sale) as line_total,
                    c.customer_name
@@ -586,6 +587,8 @@ def display_invoice(invoice_data):
     if shipped_date:
         print(f"{'Shipped: ' + shipped_date:^60}")
     print(f"{'Customer: ' + customer:^60}")
+    if header.get('ship_to_address'):
+        print(f"Ship To: {header['ship_to_address']}")
     if header.get('created_by'):
         print(f"{'Entered By: ' + str(header['created_by']):^60}")
     print("=" * 60)
@@ -688,7 +691,14 @@ def order_history_manager():
 # PURE JSON-SERIALIZABLE SERVICE LAYER (ZERO CLI I/O)
 # =============================================================================
 
-def place_order(items, account_number=None, allow_push_date=False, created_by=None):
+def place_order(
+    items,
+    account_number=None,
+    allow_push_date=False,
+    created_by=None,
+    ship_to_address_id=None,
+    ship_to_address=None,
+):
     """
     Validate credit, ATP stock feasibility, and atomically submit a multi-line order.
 
@@ -760,7 +770,32 @@ def place_order(items, account_number=None, allow_push_date=False, created_by=No
             'message': f"Order exceeds current on-hand stock. Earliest ship date is {order_date}. Confirm push date to reserve.",
         }
 
-    invoice_nbr = submit_order(cart, customer, grand_total, order_date, created_by=created_by)
+    resolved_ship_to = None
+    if ship_to_address_id is not None:
+        if not customer:
+            return {
+                'ok': False, 'invoice_number': None, 'order_date': None, 'grand_total': 0.0,
+                'requires_delay': False, 'warnings': [],
+                'message': 'A registered customer account is required to use a saved delivery address.',
+            }
+        addrs = customers.get_customer_addresses(customer['account_number'])
+        match = next((a for a in addrs if int(a['address_id']) == int(ship_to_address_id)), None)
+        if not match:
+            return {
+                'ok': False, 'invoice_number': None, 'order_date': None, 'grand_total': 0.0,
+                'requires_delay': False, 'warnings': [],
+                'message': f"Delivery address #{ship_to_address_id} not found for Account #{customer['account_number']}.",
+            }
+        resolved_ship_to = match['formatted']
+        if match.get('delivery_instructions'):
+            resolved_ship_to = f"{resolved_ship_to} ({match['delivery_instructions']})"
+    elif ship_to_address and str(ship_to_address).strip():
+        resolved_ship_to = str(ship_to_address).strip()
+
+    invoice_nbr = submit_order(
+        cart, customer, grand_total, order_date,
+        created_by=created_by, ship_to_address=resolved_ship_to,
+    )
     if invoice_nbr is None:
         return {
             'ok': False, 'invoice_number': None, 'order_date': order_date, 'grand_total': grand_total,
@@ -770,6 +805,7 @@ def place_order(items, account_number=None, allow_push_date=False, created_by=No
     return {
         'ok': True, 'invoice_number': int(invoice_nbr), 'order_date': order_date,
         'grand_total': grand_total, 'requires_delay': requires_delay,
+        'ship_to_address': resolved_ship_to,
         'warnings': cart['warnings'], 'message': f"Invoice #{invoice_nbr} created for {order_date}.",
     }
 
