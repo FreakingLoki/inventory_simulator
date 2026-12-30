@@ -5,10 +5,21 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>WMS Simulator — Operations & Analytics Console</title>
   <link rel="stylesheet" href="/static/styles.css" />
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem('wms_theme') || 'light';
+        var cv = localStorage.getItem('wms_color_vision') || 'default';
+        document.documentElement.dataset.theme = t;
+        document.documentElement.dataset.colorVision = cv;
+      } catch (e) {}
+    })();
+  </script>
 </head>
 <body>
   <!-- LOGIN VIEW -->
   <div id="login-view" class="login-screen">
+    <button type="button" id="login-display-btn" class="btn btn-ghost btn-sm login-display-btn">Display &amp; Themes</button>
     <div class="login-card">
       <div class="login-brand">
         <div class="brand-mark">WMS</div>
@@ -54,6 +65,7 @@
             <span class="badge badge-indigo" id="user-role-badge">ADMIN</span>
           </div>
         </div>
+        <button type="button" id="display-settings-btn" class="btn btn-ghost btn-sm btn-block">Display &amp; Accessibility</button>
         <div class="sidebar-actions">
           <a href="/docs" target="_blank" class="btn btn-ghost btn-sm">API Docs</a>
           <button id="logout-btn" class="btn btn-ghost btn-sm">Sign Out</button>

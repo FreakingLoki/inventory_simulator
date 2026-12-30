@@ -12,6 +12,20 @@
     ['yoy', 'YoY'],
   ];
 
+  const THEME_OPTIONS = [
+    { id: 'light', label: 'Light', desc: 'Clean daytime workspace', swatches: ['#f4f6f9', '#2563eb', '#059669', '#dc2626'] },
+    { id: 'dark', label: 'Dark', desc: 'Low-glare night mode', swatches: ['#0b1120', '#3b82f6', '#34d399', '#f87171'] },
+    { id: 'high-contrast', label: 'High Contrast', desc: 'WCAG AAA bold outlines', swatches: ['#000000', '#38bdf8', '#4ade80', '#ff6b6b'] },
+  ];
+
+  const COLOR_VISION_OPTIONS = [
+    { id: 'default', label: 'Standard', desc: 'Default palette', swatches: ['#2563eb', '#059669', '#d97706', '#dc2626'] },
+    { id: 'deuteranopia', label: 'Deuteranopia', desc: 'Red-green safe (Okabe-Ito)', swatches: ['#0072b2', '#0284c7', '#e69f00', '#c2410c'] },
+    { id: 'protanopia', label: 'Protanopia', desc: 'Red-weak safe (Blue/Magenta)', swatches: ['#0066cc', '#008080', '#d97706', '#a21caf'] },
+    { id: 'tritanopia', label: 'Tritanopia', desc: 'Blue-yellow safe (Teal/Crimson)', swatches: ['#0f766e', '#0d9488', '#7e22ce', '#be123c'] },
+    { id: 'achromatopsia', label: 'Achromatopsia', desc: 'Monochrome + border patterns', swatches: ['#111827', '#4b5563', '#9ca3af', '#e5e7eb'] },
+  ];
+
   const state = {
     token: localStorage.getItem('wms_token') || null,
     user: null,
@@ -28,6 +42,8 @@
     ordersPeriod: 'all',
     auditPeriod: 'all',
     customersPeriod: 'all',
+    theme: localStorage.getItem('wms_theme') || 'light',
+    colorVision: localStorage.getItem('wms_color_vision') || 'default',
   };
 
   const NAV_DEFS = [
@@ -49,8 +65,8 @@
   const money = (v) => `$${Number(v || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
   const signedMoney = (v) => {
     const n = Number(v || 0);
-    if (n > 0) return `<span style="color:#059669;">+${money(n)}</span>`;
-    if (n < 0) return `<span style="color:#dc2626;">-${money(Math.abs(n))}</span>`;
+    if (n > 0) return `<span class="val-pos">+${money(n)}</span>`;
+    if (n < 0) return `<span class="val-neg">-${money(Math.abs(n))}</span>`;
     return '$0.00';
   };
   const num = (v) => Number(v || 0).toLocaleString('en-US');
@@ -85,6 +101,139 @@
   function closeModal() { $('#modal-overlay').classList.add('hidden'); }
   $('#modal-close').onclick = closeModal;
   $('#modal-overlay').addEventListener('click', (e) => { if (e.target.id === 'modal-overlay') closeModal(); });
+
+  // --- Display Themes & Color Vision Accessibility ---
+  function applyDisplaySettings(theme, colorVision, { persistLocal = true } = {}) {
+    const validT = THEME_OPTIONS.some((o) => o.id === theme) ? theme : 'light';
+    const validCV = COLOR_VISION_OPTIONS.some((o) => o.id === colorVision) ? colorVision : 'default';
+    state.theme = validT;
+    state.colorVision = validCV;
+    document.documentElement.dataset.theme = validT;
+    document.documentElement.dataset.colorVision = validCV;
+    if (persistLocal) {
+      try {
+        localStorage.setItem('wms_theme', validT);
+        localStorage.setItem('wms_color_vision', validCV);
+      } catch {}
+    }
+  }
+
+  async function saveDisplaySettings(theme, colorVision) {
+    applyDisplaySettings(theme, colorVision);
+    if (state.activeView === 'dashboard') {
+      renderDashboard().catch(() => {});
+    }
+    if (!state.token) {
+      toast('Display preview updated (sign in to save to your profile).', 'info');
+      return;
+    }
+    try {
+      const res = await api('/api/auth/preferences', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          theme_preference: state.theme,
+          color_vision_mode: state.colorVision,
+        }),
+      });
+      if (res.user) state.user = res.user;
+      toast('Display preferences saved.');
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  function buildDisplaySettingsMarkup() {
+    return `
+      <div class="display-settings-panel">
+        <div class="display-section-title">Appearance Theme</div>
+        <div class="display-grid mb-2">
+          ${THEME_OPTIONS.map((t) => `
+            <button type="button" class="theme-option ${state.theme === t.id ? 'active' : ''}" data-theme-choice="${t.id}">
+              <span class="swatch-row">${t.swatches.map((c) => `<span class="swatch" style="background:${c};"></span>`).join('')}</span>
+              <span class="theme-option-title">${esc(t.label)}</span>
+              <span class="theme-option-sub">${esc(t.desc)}</span>
+            </button>`).join('')}
+        </div>
+
+        <div class="display-section-title">Color Vision Mode</div>
+        <div class="display-grid">
+          ${COLOR_VISION_OPTIONS.map((m) => `
+            <button type="button" class="theme-option ${state.colorVision === m.id ? 'active' : ''}" data-cv-choice="${m.id}">
+              <span class="swatch-row">${m.swatches.map((c) => `<span class="swatch" style="background:${c};"></span>`).join('')}</span>
+              <span class="theme-option-title">${esc(m.label)}</span>
+              <span class="theme-option-sub">${esc(m.desc)}</span>
+            </button>`).join('')}
+        </div>
+
+        <div class="preview-strip">
+          <div class="flex-between">
+            <span class="display-section-title" style="margin:0;">Live Semantic Preview</span>
+            <button type="button" class="btn btn-outline btn-sm" data-display-reset="1">Reset to Default</button>
+          </div>
+          <div class="flex wrap">
+            ${statusBadge('SHIPPED')}
+            ${statusBadge('PARTIAL')}
+            ${statusBadge('BACKORDERED')}
+            ${statusBadge('OPEN')}
+            <span class="sm">Variance: ${signedMoney(1250)} / ${signedMoney(-420)}</span>
+          </div>
+          <div class="preview-bars">
+            <div>
+              <div class="sm muted">Normal (45%)</div>
+              <div class="progress-track"><div class="progress-fill" style="width:45%;background:var(--emerald);"></div></div>
+            </div>
+            <div>
+              <div class="sm muted">Warning (85%)</div>
+              <div class="progress-track"><div class="progress-fill" style="width:85%;background:var(--amber);"></div></div>
+            </div>
+            <div>
+              <div class="sm muted">Overflow (100%+)</div>
+              <div class="progress-track"><div class="progress-fill" style="width:100%;background:var(--rose);"></div></div>
+            </div>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  function bindDisplaySettingsHandlers(rootEl) {
+    if (!rootEl) return;
+    const syncActive = () => {
+      rootEl.querySelectorAll('[data-theme-choice]').forEach((b) => {
+        b.classList.toggle('active', b.dataset.themeChoice === state.theme);
+      });
+      rootEl.querySelectorAll('[data-cv-choice]').forEach((b) => {
+        b.classList.toggle('active', b.dataset.cvChoice === state.colorVision);
+      });
+    };
+    rootEl.querySelectorAll('[data-theme-choice]').forEach((btn) => {
+      btn.onclick = () => {
+        saveDisplaySettings(btn.dataset.themeChoice, state.colorVision);
+        syncActive();
+      };
+    });
+    rootEl.querySelectorAll('[data-cv-choice]').forEach((btn) => {
+      btn.onclick = () => {
+        saveDisplaySettings(state.theme, btn.dataset.cvChoice);
+        syncActive();
+      };
+    });
+    const resetBtn = rootEl.querySelector('[data-display-reset]');
+    if (resetBtn) {
+      resetBtn.onclick = () => {
+        saveDisplaySettings('light', 'default');
+        syncActive();
+      };
+    }
+  }
+
+  function openDisplaySettingsModal() {
+    openModal('Display & Accessibility Settings', buildDisplaySettingsMarkup());
+    bindDisplaySettingsHandlers($('#modal-body'));
+  }
+  if ($('#login-display-btn')) $('#login-display-btn').onclick = openDisplaySettingsModal;
+  if ($('#display-settings-btn')) $('#display-settings-btn').onclick = openDisplaySettingsModal;
+
+  applyDisplaySettings(state.theme, state.colorVision, { persistLocal: false });
 
   async function api(path, opts = {}) {
     const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
@@ -257,6 +406,10 @@
   async function enterApp(userData, perms) {
     state.user = userData;
     state.permissions = perms || [];
+    applyDisplaySettings(
+      userData.theme_preference || state.theme || 'light',
+      userData.color_vision_mode || state.colorVision || 'default'
+    );
     $('#user-fullname').textContent = userData.full_name || userData.username;
     $('#user-avatar').textContent = (userData.full_name || userData.username || 'U')[0].toUpperCase();
     $('#user-role-badge').textContent = userData.role;
@@ -325,30 +478,38 @@
     const groupW = plotW / rows.length;
     const barW = Math.max(4, Math.min(22, groupW * 0.36));
     const skipLabel = Math.max(1, Math.ceil(rows.length / 10));
+    const useHatch = state.colorVision !== 'default' || state.theme === 'high-contrast';
+    const profitFill = useHatch ? 'url(#svg-profit-hatch)' : 'var(--chart-secondary)';
     const bars = rows.map((r, i) => {
       const x = padL + i * groupW + groupW / 2;
       const revH = (r.revenue / maxVal) * plotH;
       const profH = Math.max(0, (r.gross_profit / maxVal) * plotH);
       return `
-        <rect x="${x - barW - 1}" y="${padT + plotH - revH}" width="${barW}" height="${revH}" rx="2" fill="#2563eb">
+        <rect x="${x - barW - 1}" y="${padT + plotH - revH}" width="${barW}" height="${revH}" rx="2" fill="var(--chart-primary)">
           <title>${esc(r.month)} Revenue: ${money(r.revenue)}</title>
         </rect>
-        <rect x="${x + 1}" y="${padT + plotH - profH}" width="${barW}" height="${profH}" rx="2" fill="#059669">
+        <rect x="${x + 1}" y="${padT + plotH - profH}" width="${barW}" height="${profH}" rx="2" fill="${profitFill}">
           <title>${esc(r.month)} Profit: ${money(r.gross_profit)}</title>
         </rect>
-        ${i % skipLabel === 0 ? `<text x="${x}" y="${h - 12}" text-anchor="middle" font-size="9.5" fill="#64748b">${esc(r.month.slice(2))}</text>` : ''}`;
+        ${i % skipLabel === 0 ? `<text x="${x}" y="${h - 12}" text-anchor="middle" font-size="9.5" fill="var(--chart-label)">${esc(r.month.slice(2))}</text>` : ''}`;
     }).join('');
     return `
       <svg class="svg-chart" viewBox="0 0 ${w} ${h}">
-        <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${padT + plotH}" stroke="#cbd5e1" />
-        <line x1="${padL}" y1="${padT + plotH}" x2="${w - padR}" y2="${padT + plotH}" stroke="#cbd5e1" />
-        <text x="${padL - 6}" y="${padT + 8}" text-anchor="end" font-size="10" fill="#64748b">${money(maxVal).replace('.00', '')}</text>
-        <text x="${padL - 6}" y="${padT + plotH}" text-anchor="end" font-size="10" fill="#64748b">$0</text>
+        <defs>
+          <pattern id="svg-profit-hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+            <rect width="6" height="6" fill="var(--chart-secondary)" />
+            <line x1="0" y1="0" x2="0" y2="6" stroke="rgba(255,255,255,0.6)" stroke-width="2" />
+          </pattern>
+        </defs>
+        <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${padT + plotH}" stroke="var(--chart-axis)" />
+        <line x1="${padL}" y1="${padT + plotH}" x2="${w - padR}" y2="${padT + plotH}" stroke="var(--chart-axis)" />
+        <text x="${padL - 6}" y="${padT + 8}" text-anchor="end" font-size="10" fill="var(--chart-label)">${money(maxVal).replace('.00', '')}</text>
+        <text x="${padL - 6}" y="${padT + plotH}" text-anchor="end" font-size="10" fill="var(--chart-label)">$0</text>
         ${bars}
       </svg>
       <div class="flex sm muted mt-1">
-        <span><span style="display:inline-block;width:10px;height:10px;background:#2563eb;border-radius:2px;margin-right:4px;"></span>Revenue</span>
-        <span><span style="display:inline-block;width:10px;height:10px;background:#059669;border-radius:2px;margin-right:4px;"></span>Gross Profit</span>
+        <span><span class="legend-swatch primary"></span>Revenue</span>
+        <span><span class="legend-swatch secondary ${useHatch ? 'hatched' : ''}"></span>Gross Profit</span>
       </div>`;
   }
 
@@ -579,7 +740,7 @@
       const disallowedMsgs = options.filter((o) => !o.allowed).map((o) => `${o.unit}: ${o.reason}`).join(' | ');
       note.innerHTML = (selectedSoloUom.conversion_to_base !== 1
         ? `Converts to <strong>${baseQty}</strong> base unit(s) of ${esc(selectedSoloProduct.unit)}. `
-        : '') + (disallowedMsgs ? `<span style="color:#94a3b8;">Unavailable — ${esc(disallowedMsgs)}</span>` : '');
+        : '') + (disallowedMsgs ? `<span class="muted">Unavailable — ${esc(disallowedMsgs)}</span>` : '');
 
       strip.querySelectorAll('.uom-pill:not(.disabled)').forEach((btn) => {
         btn.onclick = () => {
@@ -1384,7 +1545,7 @@
       <button class="btn btn-primary btn-sm" id="wh-add-bin">+ New Bin</button>` : '';
 
     const cap = canKpi ? await api(`/api/warehouse/capacity?horizon=${state.warehouseHorizon}`) : null;
-    const capColor = (pct) => pct > 100 ? '#dc2626' : (pct >= 85 ? '#d97706' : '#059669');
+    const capColor = (pct) => pct > 100 ? 'var(--rose)' : (pct >= 85 ? 'var(--amber)' : 'var(--emerald)');
     const horizonTabs = [['day', 'Next Day'], ['week', 'Next Week'], ['month', 'Next Month'], ['all', 'All Incoming']];
     const capHtml = cap ? `
       <div class="card">
@@ -1697,7 +1858,7 @@
       $('#cust-count').textContent = `${filtered.length} of ${rows.length} customer(s)`;
       $('#cust-table tbody').innerHTML = filtered.length ? filtered.map((c) => {
         const pct = c.credit_limit > 0 ? Math.min(100, Math.round((c.unpaid_balance / c.credit_limit) * 100)) : 0;
-        const color = pct >= 80 ? '#dc2626' : (pct >= 50 ? '#d97706' : '#059669');
+        const color = pct >= 80 ? 'var(--rose)' : (pct >= 50 ? 'var(--amber)' : 'var(--emerald)');
         return `<tr>
           <td><strong>#${c.account_number}</strong></td><td>${esc(c.customer_name)}</td>
           <td class="text-right">${money(c.unpaid_balance)}</td><td class="text-right">${money(c.credit_limit)}</td>
@@ -1824,7 +1985,17 @@
         </table></div>
       </div>` : '';
 
-    $('#view-content').innerHTML = `${ownPwCard}${directoryCard}`;
+    const displayCard = `
+      <div class="card" id="usr-display-card">
+        <div class="card-header">
+          <h3 class="card-title">Display &amp; Accessibility Preferences</h3>
+          <span class="sm muted">Saved to your operator profile</span>
+        </div>
+        ${buildDisplaySettingsMarkup()}
+      </div>`;
+
+    $('#view-content').innerHTML = `${ownPwCard}${displayCard}${directoryCard}`;
+    bindDisplaySettingsHandlers($('#usr-display-card'));
 
     $('#own-pw-form').onsubmit = async (e) => {
       e.preventDefault();
