@@ -65,6 +65,20 @@ REQUIRED_TABLES_AND_COLUMNS = {
         'po_item_id', 'po_number', 'product_id', 'quantity_ordered',
         'quantity_received', 'unit_cost',
     ),
+    'product_vendors': (
+        'product_id', 'brand_id', 'vendor_sku', 'vendor_cost',
+        'lead_time_days', 'is_preferred', 'notes',
+    ),
+    'expense_purchase_orders': (
+        'epo_number', 'vendor_name', 'department', 'order_date',
+        'expected_delivery_date', 'status', 'ap_status', 'shipping_tax_cost',
+        'notes', 'created_by', 'approved_by', 'approved_at',
+        'received_date', 'paid_date',
+    ),
+    'expense_po_items': (
+        'expense_item_id', 'epo_number', 'expense_category', 'description',
+        'unit', 'quantity', 'unit_cost',
+    ),
     'inventory_transactions': (
         'transaction_id', 'product_id', 'transaction_type', 'quantity_delta',
         'quantity_before', 'quantity_after', 'reference_id', 'notes', 'created_at',
@@ -178,6 +192,50 @@ def ensure_schema_updates(connection):
             FOREIGN KEY (po_number) REFERENCES purchase_orders(po_number) ON DELETE CASCADE,
             FOREIGN KEY (product_id) REFERENCES products(product_id),
             UNIQUE(po_number, product_id)
+        );
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS product_vendors (
+            product_id INTEGER NOT NULL,
+            brand_id INTEGER NOT NULL,
+            vendor_sku TEXT,
+            vendor_cost REAL NOT NULL,
+            lead_time_days INTEGER NOT NULL DEFAULT 14,
+            is_preferred INTEGER NOT NULL DEFAULT 0,
+            notes TEXT,
+            FOREIGN KEY (product_id) REFERENCES products(product_id) ON DELETE CASCADE,
+            FOREIGN KEY (brand_id) REFERENCES brands(brand_id) ON DELETE CASCADE,
+            PRIMARY KEY (product_id, brand_id)
+        );
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS expense_purchase_orders (
+            epo_number INTEGER PRIMARY KEY AUTOINCREMENT,
+            vendor_name TEXT NOT NULL,
+            department TEXT NOT NULL DEFAULT 'Warehouse',
+            order_date TEXT NOT NULL,
+            expected_delivery_date TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'PENDING_APPROVAL',
+            ap_status TEXT NOT NULL DEFAULT 'UNBILLED',
+            shipping_tax_cost REAL NOT NULL DEFAULT 0.0,
+            notes TEXT,
+            created_by TEXT DEFAULT 'system',
+            approved_by TEXT,
+            approved_at TEXT,
+            received_date TEXT,
+            paid_date TEXT
+        );
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS expense_po_items (
+            expense_item_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            epo_number INTEGER NOT NULL,
+            expense_category TEXT NOT NULL DEFAULT 'Warehouse Consumables',
+            description TEXT NOT NULL,
+            unit TEXT NOT NULL DEFAULT 'EA',
+            quantity REAL NOT NULL,
+            unit_cost REAL NOT NULL,
+            FOREIGN KEY (epo_number) REFERENCES expense_purchase_orders(epo_number) ON DELETE CASCADE
         );
     """)
 
