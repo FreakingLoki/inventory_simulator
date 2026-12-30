@@ -40,16 +40,30 @@ REQUIRED_TABLES_AND_COLUMNS = {
     'customers': (
         'account_number', 'customer_name', 'credit_limit',
         'unpaid_balance', 'last_payment_date',
+        'primary_contact_name', 'phone', 'fax', 'email', 'billing_terms', 'crm_notes',
+    ),
+    'customer_addresses': (
+        'address_id', 'account_number', 'address_type', 'label',
+        'recipient_name', 'street_line1', 'street_line2', 'city',
+        'state', 'postal_code', 'delivery_instructions', 'is_default',
+    ),
+    'customer_payment_methods': (
+        'method_id', 'account_number', 'method_type', 'provider_brand',
+        'masked_last4', 'processor_token', 'exp_month', 'exp_year',
+        'billing_name', 'is_default', 'created_at',
     ),
     'orders': (
         'invoice_number', 'account_number', 'order_date',
-        'order_status', 'shipped_date', 'created_by',
+        'order_status', 'shipped_date', 'created_by', 'ship_to_address',
     ),
     'order_items': (
         'order_item_id', 'invoice_number', 'product_id',
         'quantity', 'price_at_sale', 'cost_at_sale',
     ),
-    'payments': ('payment_id', 'account_number', 'payment_amount', 'payment_date', 'recorded_by'),
+    'payments': (
+        'payment_id', 'account_number', 'payment_amount',
+        'payment_date', 'recorded_by', 'payment_method_summary',
+    ),
     'warehouse_locations': (
         'location_id', 'building', 'floor', 'room', 'aisle', 'rack',
         'level', 'location_type', 'pallet_capacity', 'barcode',
@@ -335,6 +349,60 @@ def ensure_schema_updates(connection):
         existing = {row[1] for row in cursor.fetchall()}
         if col_name not in existing:
             cursor.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} TEXT DEFAULT 'system';")
+
+    # 8. Ensure Customer Service & CRM tables and extended columns exist
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS customer_addresses (
+            address_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_number INTEGER NOT NULL,
+            address_type TEXT NOT NULL DEFAULT 'DELIVERY',
+            label TEXT NOT NULL,
+            recipient_name TEXT,
+            street_line1 TEXT NOT NULL,
+            street_line2 TEXT,
+            city TEXT NOT NULL,
+            state TEXT NOT NULL,
+            postal_code TEXT NOT NULL,
+            delivery_instructions TEXT,
+            is_default INTEGER NOT NULL DEFAULT 0,
+            FOREIGN KEY (account_number) REFERENCES customers(account_number) ON DELETE CASCADE
+        );
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS customer_payment_methods (
+            method_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_number INTEGER NOT NULL,
+            method_type TEXT NOT NULL,
+            provider_brand TEXT NOT NULL,
+            masked_last4 TEXT NOT NULL,
+            processor_token TEXT NOT NULL UNIQUE,
+            exp_month INTEGER,
+            exp_year INTEGER,
+            billing_name TEXT,
+            is_default INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (account_number) REFERENCES customers(account_number) ON DELETE CASCADE
+        );
+    """)
+
+    crm_column_upgrades = (
+        ('customers', 'primary_contact_name', 'TEXT'),
+        ('customers', 'phone', 'TEXT'),
+        ('customers', 'fax', 'TEXT'),
+        ('customers', 'email', 'TEXT'),
+        ('customers', 'billing_terms', "TEXT NOT NULL DEFAULT 'Net 30'"),
+        ('customers', 'crm_notes', 'TEXT'),
+        ('orders', 'ship_to_address', 'TEXT'),
+        ('payments', 'payment_method_summary', 'TEXT'),
+    )
+    for table_name, col_name, col_def in crm_column_upgrades:
+        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name=?;", (table_name,))
+        if not cursor.fetchone():
+            continue
+        cursor.execute(f"PRAGMA table_info({table_name});")
+        existing = {row[1] for row in cursor.fetchall()}
+        if col_name not in existing:
+            cursor.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def};")
 
     connection.commit()
 

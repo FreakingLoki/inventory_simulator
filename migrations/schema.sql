@@ -76,7 +76,45 @@ CREATE TABLE customers (
     customer_name TEXT NOT NULL,
     credit_limit REAL NOT NULL,
     unpaid_balance REAL NOT NULL,
-    last_payment_date TEXT
+    last_payment_date TEXT,
+    primary_contact_name TEXT,
+    phone TEXT,
+    fax TEXT,
+    email TEXT,
+    billing_terms TEXT NOT NULL DEFAULT 'Net 30',
+    crm_notes TEXT
+);
+
+CREATE TABLE customer_addresses (
+    address_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_number INTEGER NOT NULL,
+    address_type TEXT NOT NULL DEFAULT 'DELIVERY',
+    label TEXT NOT NULL,
+    recipient_name TEXT,
+    street_line1 TEXT NOT NULL,
+    street_line2 TEXT,
+    city TEXT NOT NULL,
+    state TEXT NOT NULL,
+    postal_code TEXT NOT NULL,
+    delivery_instructions TEXT,
+    is_default INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY (account_number) REFERENCES customers(account_number) ON DELETE CASCADE
+);
+
+-- Strictly tokenized payment methods (never store raw card PANs or bank account numbers)
+CREATE TABLE customer_payment_methods (
+    method_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_number INTEGER NOT NULL,
+    method_type TEXT NOT NULL,
+    provider_brand TEXT NOT NULL,
+    masked_last4 TEXT NOT NULL,
+    processor_token TEXT NOT NULL UNIQUE,
+    exp_month INTEGER,
+    exp_year INTEGER,
+    billing_name TEXT,
+    is_default INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (account_number) REFERENCES customers(account_number) ON DELETE CASCADE
 );
 
 CREATE TABLE orders (
@@ -86,6 +124,7 @@ CREATE TABLE orders (
     order_status TEXT NOT NULL DEFAULT 'ALLOCATED', -- 'ALLOCATED', 'SHIPPED', or 'CANCELLED'
     shipped_date TEXT,               -- ISO-8601 date of Hard Fulfillment (NULL until shipped)
     created_by TEXT DEFAULT 'system', -- Operator username who entered the order
+    ship_to_address TEXT,            -- Immutable delivery address snapshot captured at checkout
     FOREIGN KEY (account_number) REFERENCES customers(account_number)
 );
 
@@ -103,7 +142,8 @@ CREATE TABLE payments (
     account_number INTEGER,
     payment_amount REAL,
     payment_date TEXT,
-    recorded_by TEXT DEFAULT 'system' -- Operator username who recorded the payment
+    recorded_by TEXT DEFAULT 'system', -- Operator username who recorded the payment
+    payment_method_summary TEXT        -- Masked display label (e.g. 'Visa •••• 4242')
 );
 
 -- -----------------------------------------------------------------------------

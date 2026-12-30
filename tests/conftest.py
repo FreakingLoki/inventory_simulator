@@ -89,7 +89,44 @@ def mock_db():
             customer_name TEXT,
             credit_limit REAL,
             unpaid_balance REAL,
-            last_payment_date TEXT
+            last_payment_date TEXT,
+            primary_contact_name TEXT,
+            phone TEXT,
+            fax TEXT,
+            email TEXT,
+            billing_terms TEXT NOT NULL DEFAULT 'Net 30',
+            crm_notes TEXT
+        );
+
+        CREATE TABLE customer_addresses (
+            address_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_number INTEGER NOT NULL,
+            address_type TEXT NOT NULL DEFAULT 'DELIVERY',
+            label TEXT NOT NULL,
+            recipient_name TEXT,
+            street_line1 TEXT NOT NULL,
+            street_line2 TEXT,
+            city TEXT NOT NULL,
+            state TEXT NOT NULL,
+            postal_code TEXT NOT NULL,
+            delivery_instructions TEXT,
+            is_default INTEGER NOT NULL DEFAULT 0,
+            FOREIGN KEY (account_number) REFERENCES customers(account_number) ON DELETE CASCADE
+        );
+
+        CREATE TABLE customer_payment_methods (
+            method_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_number INTEGER NOT NULL,
+            method_type TEXT NOT NULL,
+            provider_brand TEXT NOT NULL,
+            masked_last4 TEXT NOT NULL,
+            processor_token TEXT NOT NULL UNIQUE,
+            exp_month INTEGER,
+            exp_year INTEGER,
+            billing_name TEXT,
+            is_default INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (account_number) REFERENCES customers(account_number) ON DELETE CASCADE
         );
         
         CREATE TABLE orders (
@@ -98,7 +135,8 @@ def mock_db():
             order_date TEXT,
             order_status TEXT DEFAULT 'ALLOCATED',
             shipped_date TEXT,
-            created_by TEXT DEFAULT 'system'
+            created_by TEXT DEFAULT 'system',
+            ship_to_address TEXT
         );
         
         CREATE TABLE order_items (
@@ -115,7 +153,8 @@ def mock_db():
             account_number INTEGER,
             payment_amount REAL,
             payment_date TEXT,
-            recorded_by TEXT DEFAULT 'system'
+            recorded_by TEXT DEFAULT 'system',
+            payment_method_summary TEXT
         );
         
         CREATE TABLE warehouse_locations (
