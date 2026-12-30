@@ -190,15 +190,18 @@ manager-gated pricing and plain-English BOM guide), Purchasing (Manual & Auto PO
 Warehouse Bins (live search, Putaway & Post-Receiving PO Capacity Projection with `>100%` overflow alerts), Auditing
 (Manager-gated period KPIs, Blind Cycle Count Books & stock ledger), Customers & AR (search/risk filters, Payment History
 & Finance Manager KPIs), and Users & Roles / Team & Account (self-service password changes & manager team resets).
+- **Display Themes & Color Vision Accessibility:** Per-user **Light**, **Dark**, and **High-Contrast** (WCAG AAA)
+themes composable with **Deuteranopia**, **Protanopia**, **Tritanopia**, and **Achromatopsia** palettes, reinforced
+with non-hue border patterns and hatched SVG chart bars, persisted in SQLite (`PATCH /api/auth/preferences`).
 - **Interactive API Docs & Desktop Launcher:** Auto-generated Swagger UI at `/docs` once launched with `python run_web.py`
 or by double-clicking `launch_web.bat` (or the Desktop shortcut).
 
 ## Technical Architecture
 
 ### The Stack
-Python 3.10+ using the standard library (`sqlite3`, `csv`, `abc`, `datetime`, `hmac`, `hashlib`) with zero runtime
-`pandas` dependency. `fastapi`, `uvicorn`, and `httpx` power the REST API and web server; `pytest` and `pytest-cov`
-are used for automated testing.
+Python 3.10+ using the standard library (`sqlite3`, `csv`, `abc`, `datetime`, `hmac`, `hashlib`) with a lean
+5-package `requirements.txt` (`fastapi`, `uvicorn`, `httpx`, `pytest`, `pytest-cov`) — zero `pandas` or `numpy`
+dependencies in runtime or seeding scripts.
 
 ### Data Model
 The project relies on a 3NF relational layout with 17 core operational tables:
@@ -236,7 +239,7 @@ tables plus their required columns are present via `PRAGMA table_info`, and runs
 application exits safely after warning the user.
 
 ### Automated Testing
-The application employs a comprehensive unit and API integration testing suite built with `pytest` (**173 passing tests
+The application employs a comprehensive unit and API integration testing suite built with `pytest` (**176 passing tests
 achieving 96% statement coverage** across all **15 core modules + `web/`**, with `.coveragerc` excluding the standard
 `if __name__ == "__main__":` CLI guard). To protect the integrity of live data, tests route calls from
 `database.get_connection()` through an isolated, in-memory SQLite database initialized via a shared `conftest.py`
@@ -327,7 +330,7 @@ As the application moved toward a browser interface, modules such as `catalog.py
 transactions. Duplicating queries inside FastAPI routes would have created immediate drift between the CLI and web app.
 Instead, I extracted pure, JSON-serializable service functions with explicit actor parameters (`created_by`, `performed_by`,
 `recorded_by`) across every core module while leaving existing CLI menus as thin wrappers—preserving 100% backward
-compatibility across all 173 automated tests.
+compatibility across all 176 automated tests.
 
 ### Server-Side RBAC, Token Revocation & Blind Count Masking Over HTTP
 Moving an internal WMS to a REST API introduces risks that do not exist in a single-user terminal session. Deactivated
@@ -348,17 +351,19 @@ trucks arrive at the dock.
 
 ## Planned Future Features
 
-### Visual Accessibility & Theme Settings
-User-configurable dark theme, high-contrast mode, and colorblindness-safe palettes persisted per operator profile.
-
 ### Dynamic Category Estimator Builder
 A UI-driven formula builder layered on top of `estimators.py`'s Strategy + Registry pattern so managers can add, edit,
 and remove category-specific site calculators dynamically whenever product categories are added or retired—without code changes.
 
-### Smart Demand Forecasting & Long-Range Capacity Prediction
-Combining historical sales velocity, seasonality, and incoming freight schedules to forecast inventory depletion and
-warehouse space utilization beyond the current 1-day / 7-day / 30-day projection windows (paired with seasonal space
-reallocation).
+### Advanced WMS Data Analysis & Forecasting
+Expanding beyond SQL-based descriptive KPIs into statistical & predictive analytics (introducing numerical libraries
+such as `numpy`, `scipy`, or `statsmodels` purposefully when implemented):
+- **ABC-XYZ Inventory Classification:** Combining Pareto revenue impact (ABC) with demand volatility ($\text{CV} = \sigma/\mu$, XYZ) to guide stocking and slotting policies.
+- **Statistical Safety Stock & Dynamic Reorder Points:** Computing ROPs from real demand variance and observed PO supplier lead-time variance to replace static thresholds.
+- **EOQ, GMROI & Dead-Stock Aging:** Recommending optimal purchase batch sizes and surfacing cash/bin space trapped in slow-moving inventory.
+- **Seasonal Demand Forecasting & Long-Range Capacity Prediction:** Time-series forecasting (e.g., Holt-Winters exponential smoothing) combined with inbound PO schedules to project bin utilization beyond the current 1-day / 7-day / 30-day windows.
+- **Shrinkage & Margin Anomaly Detection:** Flagging abnormal cycle-count variances, freight-cost spikes, and margin leaks via rolling Z-score/IQR checks.
+- **Market-Basket & Slotting Optimization:** Mining `order_items` co-occurrences to suggest Kits/BOMs and adjacent bin slotting that cuts picker travel time.
 
 ### Customer Service & CRM Profile Module
 A dedicated Customer Service tab managing delivery/billing addresses, contact names, phone/fax numbers, email addresses,

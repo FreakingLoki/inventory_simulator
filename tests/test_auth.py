@@ -282,4 +282,54 @@ def test_auth_db_error_rollbacks(monkeypatch, failing_db_factory):
     assert res is False
     assert c_pw.rollback_calls == 1
 
+    res, c_pref = _run_with_failing(
+        lambda: auth.update_user_display_preferences('bob', theme_preference='dark')
+    )
+    assert res['ok'] is False
+    assert c_pref.rollback_calls == 1
+
+
+def test_update_user_display_preferences(mock_db):
+    """Verify theme and color-vision accessibility preferences validate and persist per user."""
+    auth.ensure_default_admin()
+    user = auth.get_user_by_username('admin')
+    assert user['theme_preference'] == 'light'
+    assert user['color_vision_mode'] == 'default'
+
+    # Validation guards
+    assert auth.update_user_display_preferences('', theme_preference='dark')['ok'] is False
+    assert auth.update_user_display_preferences('admin')['ok'] is False
+    assert auth.update_user_display_preferences('admin', theme_preference='neon')['ok'] is False
+    assert auth.update_user_display_preferences('admin', color_vision_mode='xray')['ok'] is False
+    assert auth.update_user_display_preferences('nobody', theme_preference='dark')['ok'] is False
+
+    # Valid update persists & syncs active session
+    auth.set_current_user(user)
+    try:
+        res = auth.update_user_display_preferences(
+            'ADMIN', theme_preference='High-Contrast', color_vision_mode='Deuteranopia'
+        )
+        assert res['ok'] is True
+        assert res['user']['theme_preference'] == 'high-contrast'
+        assert res['user']['color_vision_mode'] == 'deuteranopia'
+        assert auth.get_current_user()['theme_preference'] == 'high-contrast'
+        assert auth.get_current_user()['color_vision_mode'] == 'deuteranopia'
+
+        # Re-read from DB & authenticate
+        reloaded = auth.get_user_by_username('admin')
+        assert reloaded['theme_preference'] == 'high-contrast'
+        assert reloaded['color_vision_mode'] == 'deuteranopia'
+
+        authed = auth.authenticate_user('admin', auth.DEFAULT_ADMIN_PASSWORD)
+        assert authed['theme_preference'] == 'high-contrast'
+        assert authed['color_vision_mode'] == 'deuteranopia'
+
+        # Partial update preserves other field
+        partial = auth.update_user_display_preferences('admin', theme_preference='dark')
+        assert partial['ok'] is True
+        assert partial['user']['theme_preference'] == 'dark'
+        assert partial['user']['color_vision_mode'] == 'deuteranopia'
+    finally:
+        auth.clear_current_user()
+
 

@@ -329,3 +329,55 @@ def test_manager_rbac_department_kpis_passwords_uom_and_capacity(mock_db):
     aud_sum = client.get('/api/auditing/summary?period=all', headers=imgr_hdr).json()
     assert aud_sum['total_books'] == aud_sum['open_books'] + aud_sum['completed_books'] + aud_sum['cancelled_books']
     assert aud_sum['total_books'] >= 5
+
+
+def test_display_preferences_api_and_static_theme_assets(mock_db):
+    """Verify PATCH /api/auth/preferences works for every role and static CSS/JS expose all modes."""
+    auth.ensure_default_admin()
+    client = TestClient(app)
+    admin_hdr, _ = _auth_headers(client, 'admin', auth.DEFAULT_ADMIN_PASSWORD)
+    assert client.post('/api/users', headers=admin_hdr, json={
+        'username': 'theme_sales', 'full_name': 'Taylor Theme', 'role': 'SALES', 'password': 'password1',
+    }).status_code == 201
+    sales_hdr, _ = _auth_headers(client, 'theme_sales', 'password1')
+
+    # Unauthenticated blocked
+    assert client.patch('/api/auth/preferences', json={'theme_preference': 'dark'}).status_code == 401
+
+    # Invalid theme / color vision rejected
+    assert client.patch('/api/auth/preferences', headers=sales_hdr, json={'theme_preference': 'sepia'}).status_code == 400
+    assert client.patch('/api/auth/preferences', headers=sales_hdr, json={'color_vision_mode': 'invalid'}).status_code == 400
+
+    # Valid update works for non-admin SALES user and persists on /me and login
+    upd = client.patch('/api/auth/preferences', headers=sales_hdr, json={
+        'theme_preference': 'dark',
+        'color_vision_mode': 'tritanopia',
+    })
+    assert upd.status_code == 200
+    assert upd.json()['user']['theme_preference'] == 'dark'
+    assert upd.json()['user']['color_vision_mode'] == 'tritanopia'
+
+    me = client.get('/api/auth/me', headers=sales_hdr).json()
+    assert me['user']['theme_preference'] == 'dark'
+    assert me['user']['color_vision_mode'] == 'tritanopia'
+    assert set(me['valid_themes']) == {'light', 'dark', 'high-contrast'}
+    assert 'achromatopsia' in me['valid_color_vision_modes']
+
+    _, relogin = _auth_headers(client, 'theme_sales', 'password1')
+    assert relogin['user']['theme_preference'] == 'dark'
+    assert relogin['user']['color_vision_mode'] == 'tritanopia'
+
+    # Static assets contain all required themes, color vision modes, and API hook
+    css = client.get('/static/styles.css').text
+    for token in (
+        'data-theme="dark"',
+        'data-theme="high-contrast"',
+        'deuteranopia',
+        'protanopia',
+        'tritanopia',
+        'achromatopsia',
+    ):
+        assert token in css
+
+    js = client.get('/static/app.js').text
+    assert '/api/auth/preferences' in js

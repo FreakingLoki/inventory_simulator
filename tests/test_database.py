@@ -44,6 +44,15 @@ def test_ensure_schema_updates_upgrades_legacy_db_idempotently(tmp_path):
             payment_amount REAL,
             payment_date TEXT
         );
+        CREATE TABLE users (
+            user_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL UNIQUE,
+            full_name TEXT NOT NULL,
+            role TEXT NOT NULL,
+            password_hash TEXT NOT NULL,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL
+        );
         INSERT INTO orders (invoice_number, account_number, order_date)
         VALUES (1001, 0, '2025-11-20');
     """)
@@ -72,10 +81,12 @@ def test_ensure_schema_updates_upgrades_legacy_db_idempotently(tmp_path):
     po_cols = {row[1] for row in cursor.execute("PRAGMA table_info(purchase_orders);")}
     txn_cols = {row[1] for row in cursor.execute("PRAGMA table_info(inventory_transactions);")}
     book_cols = {row[1] for row in cursor.execute("PRAGMA table_info(cycle_count_books);")}
+    user_cols = {row[1] for row in cursor.execute("PRAGMA table_info(users);")}
     assert 'recorded_by' in pay_cols
     assert 'created_by' in po_cols
     assert 'performed_by' in txn_cols
     assert 'created_by' in book_cols
+    assert {'theme_preference', 'color_vision_mode'}.issubset(user_cols)
 
     # Verify legacy order was backfilled as SHIPPED with shipped_date = order_date
     cursor.execute("SELECT order_status, shipped_date FROM orders WHERE invoice_number = 1001")
