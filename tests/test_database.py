@@ -44,6 +44,13 @@ def test_ensure_schema_updates_upgrades_legacy_db_idempotently(tmp_path):
             payment_amount REAL,
             payment_date TEXT
         );
+        CREATE TABLE customers (
+            account_number INTEGER PRIMARY KEY,
+            customer_name TEXT NOT NULL,
+            credit_limit REAL NOT NULL,
+            unpaid_balance REAL NOT NULL,
+            last_payment_date TEXT
+        );
         CREATE TABLE users (
             user_id INTEGER PRIMARY KEY AUTOINCREMENT,
             username TEXT NOT NULL UNIQUE,
@@ -74,16 +81,20 @@ def test_ensure_schema_updates_upgrades_legacy_db_idempotently(tmp_path):
     assert {
         'purchase_orders', 'po_items',
         'product_vendors', 'expense_purchase_orders', 'expense_po_items',
+        'customer_addresses', 'customer_payment_methods',
         'inventory_transactions', 'cycle_count_books', 'cycle_count_items',
         'requirements', 'rules', 'users',
     }.issubset(tables)
 
     pay_cols = {row[1] for row in cursor.execute("PRAGMA table_info(payments);")}
+    cust_cols = {row[1] for row in cursor.execute("PRAGMA table_info(customers);")}
     po_cols = {row[1] for row in cursor.execute("PRAGMA table_info(purchase_orders);")}
     txn_cols = {row[1] for row in cursor.execute("PRAGMA table_info(inventory_transactions);")}
     book_cols = {row[1] for row in cursor.execute("PRAGMA table_info(cycle_count_books);")}
     user_cols = {row[1] for row in cursor.execute("PRAGMA table_info(users);")}
-    assert 'recorded_by' in pay_cols
+    assert {'recorded_by', 'payment_method_summary'}.issubset(pay_cols)
+    assert {'primary_contact_name', 'phone', 'fax', 'email', 'billing_terms', 'crm_notes'}.issubset(cust_cols)
+    assert 'ship_to_address' in order_cols
     assert 'created_by' in po_cols
     assert 'performed_by' in txn_cols
     assert 'created_by' in book_cols

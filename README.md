@@ -159,10 +159,11 @@ role-scoped access and operator attribution across the entire application:
 - **Salted Password Security (`users` table):** Credentials are stored using stdlib `hashlib.pbkdf2_hmac('sha256', ...)`
 with random 16-byte per-user salts and constant-time `hmac.compare_digest` verification. No password hashes are ever
 returned by service-layer functions.
-- **Nine Built-in Roles (Department Managers + Staff):**
+- **Eleven Built-in Roles (Department Managers + Staff):**
   - `ADMIN`: Unrestricted wildcard access to every module, KPI, pricing control, and User & Role Management.
-  - `SALES` / `SALES_MANAGER`: Quotes, orders, customers; managers unlock **pricing updates**, **Sales KPIs**, and **password resets for `SALES` staff**.
-  - `SELECTOR` / `FULFILLMENT_MANAGER`: Fulfillment & pick tickets; managers unlock **Warehouse Capacity KPIs** and **password resets for `SELECTOR` staff**.
+  - `SALES` / `SALES_MANAGER`: Quotes, orders, customers, CRM profiles; managers unlock **pricing updates**, **Sales KPIs**, **tokenized payment vault writes**, and **password resets for `SALES` staff**.
+  - `CUSTOMER_SERVICE` / `CUSTOMER_SERVICE_MANAGER`: Dedicated 360° CRM profiles, delivery/billing addresses, tokenized payment vault management, orders, and quotes; managers unlock **Sales KPIs**, **Expense PO approvals**, and **password resets for `CUSTOMER_SERVICE` staff**.
+  - `SELECTOR` / `FULFILLMENT_MANAGER`: Fulfillment & pick tickets; managers unlock **CRM read access**, **Warehouse Capacity KPIs**, and **password resets for `SELECTOR` staff**.
   - `INVENTORY_CONTROL` / `INVENTORY_MANAGER`: Catalog, logistics, bins, purchasing, auditing; managers unlock **pricing updates**, **Auditing & Warehouse KPIs**, and **password resets for `INVENTORY_CONTROL` staff**.
   - `FINANCE` / `FINANCE_MANAGER`: AR payments, credit limits, order history; managers unlock **pricing updates**, **Executive Dashboard / AR / Sales KPIs**, and **password resets for `FINANCE` staff**.
 - **Self-Service & Team Password Controls:** Every user can change their own password in **My Account** (verifying current password); managers can reset passwords only for staff in their own department.
@@ -182,15 +183,17 @@ functions reused identically by both the CLI and REST API.
 - **Stateless Bearer-Token Auth & RBAC (`web/auth_tokens.py`):** HMAC-SHA256 signed tokens validated against the live
 `users` table on every request so deactivated accounts and role changes take effect immediately. Server-side blind
 count masking prevents uncounted `OPEN` blind audit books from leaking `live_on_hand` / `expected_qty` over HTTP.
-- **10 Interactive Web Views:** Executive KPI Dashboard (period tabs: `All / Daily / Weekly / Monthly / Quarterly / FY / YoY`,
+- **11 Interactive Web Views:** Executive KPI Dashboard (period tabs: `All / Daily / Weekly / Monthly / Quarterly / FY / YoY`,
 inline SVG charts & CSV downloads), Multi-Line Quote & Cart Builder (type-to-search SKU/customer comboboxes, dynamic
-UOM selector flagging disallowed units, all 4 modes including Mode 3 Custom Accessories & dynamic Mode 2 site estimators),
-Order History (invoice/customer search & Sales Manager KPIs), Fulfillment & Pick Tickets, Catalog & Kit/BOM Rules (with
-manager-gated pricing, multi-supplier matrices, and plain-English BOM guide), Purchasing (Multi-Supplier sourcing, Manual
-& Auto Inventory POs, Non-Inventory / Expense PO approval & AP workflow, ROP updates & Dock Receiving),
-Warehouse Bins (live search, Putaway & Post-Receiving PO Capacity Projection with `>100%` overflow alerts), Auditing
-(Manager-gated period KPIs, Blind Cycle Count Books & stock ledger), Customers & AR (search/risk filters, Payment History
-& Finance Manager KPIs), and Users & Roles / Team & Account (self-service password changes & manager team resets).
+UOM selector flagging disallowed units, job-site delivery address picker, all 4 modes including Mode 3 Custom Accessories
+& dynamic Mode 2 site estimators), Order History (invoice/customer search & Sales Manager KPIs), Fulfillment & Pick Tickets
+(with delivery address & contact snapshots), Catalog & Kit/BOM Rules (with manager-gated pricing, multi-supplier matrices,
+and plain-English BOM guide), Purchasing (Multi-Supplier sourcing, Manual & Auto Inventory POs, Non-Inventory / Expense PO
+approval & AP workflow, ROP updates & Dock Receiving), Warehouse Bins (live search, Putaway & Post-Receiving PO Capacity
+Projection with `>100%` overflow alerts), Auditing (Manager-gated period KPIs, Blind Cycle Count Books & stock ledger),
+Customers & AR (search/risk filters, Payment History with masked method summaries & Finance Manager KPIs), **Customer
+Service** (360° CRM profiles, delivery/billing addresses, PCI/NACHA-safe tokenized payment vault & activity history), and
+Users & Roles / Team & Account (self-service password changes & manager team resets).
 - **Display Themes & Color Vision Accessibility:** Per-user **Light**, **Dark**, and **High-Contrast** (WCAG AAA)
 themes composable with **Deuteranopia**, **Protanopia**, **Tritanopia**, and **Achromatopsia** palettes, reinforced
 with non-hue border patterns and hatched SVG chart bars, persisted in SQLite (`PATCH /api/auth/preferences`).
@@ -205,14 +208,17 @@ Python 3.10+ using the standard library (`sqlite3`, `csv`, `abc`, `datetime`, `h
 dependencies in runtime or seeding scripts.
 
 ### Data Model
-The project relies on a 3NF relational layout with 20 core operational tables (+ 2 persistent rulebook tables):
+The project relies on a 3NF relational layout with 22 core operational tables (+ 2 persistent rulebook tables):
 - **Lookup Tables (`brands`, `categories`, `sub_categories`):** Independent structures defining hierarchies so
 categories can exist without products.
 - **`products`:** The core catalog containing static descriptions (`id`, `brand_id`, `sub_category_id`, `name`,
 `sub_type`, `unit`, `unit_price`, `base_cost`, `avg_freight_cost`, `units_per_pallet`).
 - **`inventory_status`:** The logistical layer tracking fluid data independently (`product_id`, `quantity_on_hand`,
 `quantity_allocated`, `quantity_incoming`, `expected_restock_date`, `reorder_point`).
-- **`customers` & `payments`:** Client profiles, active credit/balance ledgers, and immutable payment transaction records.
+- **`customers`, `customer_addresses`, `customer_payment_methods` & `payments`:** Client CRM profiles (contact,
+phone/fax/email, billing terms, notes), multiple billing & delivery addresses with default flags, strictly tokenized
+payment method placeholders (opaque processor tokens + 4-digit last4 masks only), active credit/balance ledgers, and
+immutable payment transaction records storing masked method summaries.
 - **`orders` & `order_items`:** Transactional headers (`invoice_number`, `account_number`, `order_date`, `order_status`,
 `shipped_date`) and specific line items tracking historical point-of-sale prices and locked-in landed costs.
 - **`warehouse_locations` & `product_locations`:** The physical facility grid (buildings, floors, rooms, aisles, racks,
@@ -238,13 +244,13 @@ The `data/requirements.csv` and `data/category_rules.csv` serve as initial seed 
 All runtime modules open SQLite connections through `database.get_connection()`, which anchors the database path to the
 project root and enables `PRAGMA foreign_keys = ON` on every connection. Before launching the menu loop, `check_setup()`
 verifies Python runtime compatibility (`>= 3.10`), reports virtual environment status, confirms required operational
-CSV rulebooks (`data/requirements.csv` and `data/category_rules.csv`) exist, checks that all 22 core 3NF and rulebook
+CSV rulebooks (`data/requirements.csv` and `data/category_rules.csv`) exist, checks that all 24 core 3NF and rulebook
 tables plus their required columns are present via `PRAGMA table_info`, and runs `PRAGMA integrity_check` and
 `PRAGMA foreign_key_check`. If any structural or referential problem is detected, `check_setup()` returns `False` so the
 application exits safely after warning the user.
 
 ### Automated Testing
-The application employs a comprehensive unit and API integration testing suite built with `pytest` (**180 passing tests
+The application employs a comprehensive unit and API integration testing suite built with `pytest` (**183 passing tests
 achieving 96% statement coverage** across all **15 core modules + `web/`**, with `.coveragerc` excluding the standard
 `if __name__ == "__main__":` CLI guard). To protect the integrity of live data, tests route calls from
 `database.get_connection()` through an isolated, in-memory SQLite database initialized via a shared `conftest.py`
@@ -335,7 +341,7 @@ As the application moved toward a browser interface, modules such as `catalog.py
 transactions. Duplicating queries inside FastAPI routes would have created immediate drift between the CLI and web app.
 Instead, I extracted pure, JSON-serializable service functions with explicit actor parameters (`created_by`, `performed_by`,
 `recorded_by`) across every core module while leaving existing CLI menus as thin wrappers—preserving 100% backward
-compatibility across all 180 automated tests.
+compatibility across all 183 automated tests.
 
 ### Server-Side RBAC, Token Revocation & Blind Count Masking Over HTTP
 Moving an internal WMS to a REST API introduces risks that do not exist in a single-user terminal session. Deactivated
@@ -362,6 +368,14 @@ distort bin capacity projections, and allow unapproved supply spend. Separating 
 `product_vendors` junction table lets a single SKU carry multiple approved suppliers with negotiated costs and lead
 times that feed directly into Manual and Auto-PO replenishment routing.
 
+### PCI/NACHA Tokenized Payment Vaults & Immutable Delivery Snapshots
+Supporting customer-service billing and multi-site job delivery introduces two classic data-integrity and security
+risks: storing raw credit card/ACH numbers inside an internal WMS database creates severe breach liability, and editing
+a customer's delivery address retroactively must never alter old invoices or warehouse pick tickets. I addressed both
+by rejecting raw PAN/account numbers (8+ consecutive digits or non-4-digit masks) at both the service and API layers in
+favor of opaque `tok_cc_...` / `tok_ach_...` processor tokens (`customer_payment_methods`), and by snapshotting
+`ship_to_address` directly onto `orders` (and `payment_method_summary` onto `payments`) at transaction time.
+
 ## Planned Future Features
 
 ### Dynamic Category Estimator Builder
@@ -377,10 +391,6 @@ such as `numpy`, `scipy`, or `statsmodels` purposefully when implemented):
 - **Seasonal Demand Forecasting & Long-Range Capacity Prediction:** Time-series forecasting (e.g., Holt-Winters exponential smoothing) combined with inbound PO schedules to project bin utilization beyond the current 1-day / 7-day / 30-day windows.
 - **Shrinkage & Margin Anomaly Detection:** Flagging abnormal cycle-count variances, freight-cost spikes, and margin leaks via rolling Z-score/IQR checks.
 - **Market-Basket & Slotting Optimization:** Mining `order_items` co-occurrences to suggest Kits/BOMs and adjacent bin slotting that cuts picker travel time.
-
-### Customer Service & CRM Profile Module
-A dedicated Customer Service tab managing delivery/billing addresses, contact names, phone/fax numbers, email addresses,
-and **tokenized** payment methods on file (credit card / ACH payment processor tokens — never raw card or account numbers).
 
 ### Enterprise Data Security, Encryption, IT Backups & Password Lifecycle
 Zero-cost, portfolio-ready production security architecture keeping local SQLite as the quick-start default while

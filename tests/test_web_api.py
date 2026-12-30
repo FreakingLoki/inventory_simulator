@@ -453,3 +453,100 @@ def test_multi_supplier_and_expense_po_api_rbac(mock_db):
     })
     assert epo2.json()['status'] == 'APPROVED'
     assert client.post(f"/api/purchasing/expense-pos/{epo2.json()['epo_number']}/cancel", headers=im_hdr).status_code == 200
+
+
+def test_customer_service_crm_api_rbac_and_ship_to_flow(mock_db):
+    """Verify Customer Service roles, CRM/address/tokenized vault APIs, PCI rejection, and ship-to snapshots."""
+    auth.ensure_default_admin()
+    client = TestClient(app)
+    admin_hdr, _ = _auth_headers(client, 'admin', auth.DEFAULT_ADMIN_PASSWORD)
+
+    for uname, role in (
+        ('csmgr', 'CUSTOMER_SERVICE_MANAGER'),
+        ('csrep', 'CUSTOMER_SERVICE'),
+        ('picker', 'SELECTOR'),
+    ):
+        assert client.post('/api/users', headers=admin_hdr, json={
+            'username': uname, 'full_name': uname, 'role': role, 'password': 'password1',
+        }).status_code == 201
+
+    csmgr_hdr, _ = _auth_headers(client, 'csmgr', 'password1')
+    csrep_hdr, _ = _auth_headers(client, 'csrep', 'password1')
+    pick_hdr, _ = _auth_headers(client, 'picker', 'password1')
+
+    # Manager team visibility isolated to CUSTOMER_SERVICE
+    visible = {u['username'] for u in client.get('/api/users', headers=csmgr_hdr).json()['users']}
+    assert visible == {'csmgr', 'csrep'}
+
+    # Create customer with CRM fields via CS rep
+    c_resp = client.post('/api/customers', headers=csrep_hdr, json={
+        'customer_name': 'Harborview Builders',
+        'credit_limit': 50000,
+        'primary_contact_name': 'Dana Hart',
+        'phone': '614-555-0123',
+        'email': 'dana@harborview.example.com',
+        'billing_terms': 'Net 30',
+    })
+    assert c_resp.status_code == 201
+    acct = c_resp.json()['customer']['account_number']
+
+    # Selector cannot view CRM payment vault or manage addresses
+    assert client.get(f'/api/customers/{acct}/payment-methods', headers=pick_hdr).status_code == 403
+    assert client.post(f'/api/customers/{acct}/addresses', headers=pick_hdr, json={
+        'address_type': 'DELIVERY', 'label': 'Blocked', 'street_line1': '1 St',
+        'city': 'Columbus', 'state': 'OH', 'postal_code': '43215',
+    }).status_code == 403
+
+    # Update CRM profile + add/update/delete address
+    assert client.patch(f'/api/customers/{acct}/crm', headers=csrep_hdr, json={
+        'fax': '614-555-0199', 'billing_terms': 'Net 15',
+    }).status_code == 200
+    addr1 = client.post(f'/api/customers/{acct}/addresses', headers=csrep_hdr, json={
+        'address_type': 'DELIVERY', 'label': 'North Jobsite',
+        'street_line1': '400 Ridge Rd', 'city': 'Columbus', 'state': 'OH',
+        'postal_code': '43215', 'delivery_instructions': 'Call gate 30m prior',
+    })
+    assert addr1.status_code == 201
+    addr_id = addr1.json()['address_id']
+    assert client.put(f'/api/customers/{acct}/addresses/{addr_id}', headers=csrep_hdr, json={
+        'label': 'North Jobsite Gate 2', 'is_default': True,
+    }).status_code == 200
+
+    # Tokenized payment vault: raw 16-digit PAN rejected with 400
+    assert client.post(f'/api/customers/{acct}/payment-methods', headers=csrep_hdr, json={
+        'method_type': 'CREDIT_CARD', 'provider_brand': 'Visa',
+        'masked_last4': '4111222233334444', 'exp_month': 12, 'exp_year': 2029,
+    }).status_code == 400
+
+    pm = client.post(f'/api/customers/{acct}/payment-methods', headers=csrep_hdr, json={
+        'method_type': 'CREDIT_CARD', 'provider_brand': 'Visa',
+        'masked_last4': '4242', 'exp_month': 12, 'exp_year': 2029,
+    })
+    assert pm.status_code == 201
+    mid = pm.json()['method_id']
+    assert client.patch(f'/api/customers/{acct}/payment-methods/{mid}/default', headers=csrep_hdr).status_code == 200
+
+    # 360° CRM profile returns full snapshot + missing 404 guards
+    assert client.get('/api/customers/9999/crm', headers=csrep_hdr).status_code == 404
+    assert client.get('/api/customers/9999/addresses', headers=csrep_hdr).status_code == 404
+    assert client.get('/api/customers/9999/payment-methods', headers=csrep_hdr).status_code == 404
+    crm = client.get(f'/api/customers/{acct}/crm', headers=csrep_hdr).json()
+    assert crm['billing_terms'] == 'Net 15'
+    assert len(crm['addresses']) == 1
+    assert len(crm['payment_methods']) == 1
+
+    # Place order with saved delivery address -> invoice & pick ticket carry ship_to_address
+    ord_resp = client.post('/api/orders', headers=csrep_hdr, json={
+        'account_number': acct,
+        'ship_to_address_id': addr_id,
+        'items': [{'product_id': 100001, 'quantity': 2}],
+    })
+    assert ord_resp.status_code == 201
+    inv = ord_resp.json()['invoice_number']
+    assert 'North Jobsite Gate 2' in client.get(f'/api/orders/{inv}', headers=csrep_hdr).json()['header']['ship_to_address']
+    pick = client.get(f'/api/fulfillment/{inv}/pick-ticket', headers=pick_hdr).json()
+    assert 'North Jobsite Gate 2' in pick['header']['ship_to_address']
+
+    # Clean up address & token endpoints
+    assert client.delete(f'/api/customers/{acct}/payment-methods/{mid}', headers=csrep_hdr).status_code == 200
+    assert client.delete(f'/api/customers/{acct}/addresses/{addr_id}', headers=csrep_hdr).status_code == 200
