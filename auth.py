@@ -430,7 +430,7 @@ def ensure_default_admin(connection=None):
             conn.close()
 
 
-def create_user(username, full_name, role, password):
+def create_user(username, full_name, role, password, performed_by=None):
     """
     Validate and create a new WMS user account with a salted PBKDF2 password hash.
 
@@ -461,6 +461,16 @@ def create_user(username, full_name, role, password):
             VALUES (?, ?, ?, ?, 1, ?)
         """, (uname, fname, role_up, pw_hash, created_at))
         new_id = cursor.lastrowid
+        import auditing
+        auditing.log_audit_event(
+            cursor, 'USER', uname, 'USER_CREATE',
+            changes={
+                'username': {'old': None, 'new': uname},
+                'full_name': {'old': None, 'new': fname},
+                'role': {'old': None, 'new': role_up},
+            },
+            actor=performed_by,
+        )
         connection.commit()
 
         cursor.execute("SELECT * FROM users WHERE user_id = ?", (new_id,))
@@ -515,7 +525,7 @@ def list_users(include_inactive=True):
         connection.close()
 
 
-def update_user_role(username, new_role):
+def update_user_role(username, new_role, performed_by=None):
     """
     Change a user's RBAC role while preventing demotion of the last active `ADMIN`.
 
@@ -539,7 +549,15 @@ def update_user_role(username, new_role):
             if _count_active_admins(cursor, exclude_username=row['username']) == 0:
                 return False
 
+        old_role = row['role']
         cursor.execute("UPDATE users SET role = ? WHERE user_id = ?", (role_up, row['user_id']))
+        if old_role != role_up:
+            import auditing
+            auditing.log_audit_event(
+                cursor, 'USER', row['username'], 'USER_ROLE_CHANGE',
+                changes={'role': {'old': old_role, 'new': role_up}},
+                actor=performed_by,
+            )
         connection.commit()
 
         # Keep active session role synchronized if user edited their own account
@@ -553,7 +571,7 @@ def update_user_role(username, new_role):
         connection.close()
 
 
-def set_user_active(username, is_active):
+def set_user_active(username, is_active, performed_by=None):
     """
     Activate or deactivate a user account while safeguarding the last active `ADMIN`.
 
@@ -577,7 +595,15 @@ def set_user_active(username, is_active):
             if _count_active_admins(cursor, exclude_username=row['username']) == 0:
                 return False
 
+        old_flag = int(row['is_active'])
         cursor.execute("UPDATE users SET is_active = ? WHERE user_id = ?", (flag, row['user_id']))
+        if old_flag != flag:
+            import auditing
+            auditing.log_audit_event(
+                cursor, 'USER', row['username'], 'USER_STATUS_CHANGE',
+                changes={'is_active': {'old': old_flag, 'new': flag}},
+                actor=performed_by,
+            )
         connection.commit()
         return True
     except sqlite3.Error:
@@ -587,7 +613,7 @@ def set_user_active(username, is_active):
         connection.close()
 
 
-def change_password(username, new_password):
+def change_password(username, new_password, performed_by=None):
     """
     Update a user's password hash (minimum 4 characters).
 
@@ -601,13 +627,19 @@ def change_password(username, new_password):
     connection = database.get_connection(row_factory=True)
     try:
         cursor = connection.cursor()
-        cursor.execute("SELECT user_id FROM users WHERE LOWER(username) = LOWER(?)", (uname,))
+        cursor.execute("SELECT user_id, username FROM users WHERE LOWER(username) = LOWER(?)", (uname,))
         row = cursor.fetchone()
         if not row:
             return False
 
         pw_hash = hash_password(new_password)
         cursor.execute("UPDATE users SET password_hash = ? WHERE user_id = ?", (pw_hash, row['user_id']))
+        import auditing
+        auditing.log_audit_event(
+            cursor, 'USER', row['username'], 'USER_PASSWORD_CHANGE',
+            changes={'password': {'old': '[REDACTED]', 'new': '[UPDATED]'}},
+            actor=performed_by,
+        )
         connection.commit()
         return True
     except sqlite3.Error:

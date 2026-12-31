@@ -1129,6 +1129,21 @@ def create_product(
                 performed_by=performed_by,
             )
 
+        auditing.log_audit_event(
+            cursor,
+            'PRODUCT',
+            new_pid,
+            'PRODUCT_CREATE',
+            changes={
+                'product_name': {'old': None, 'new': name_clean},
+                'sub_type': {'old': None, 'new': sub_clean},
+                'unit_price': {'old': None, 'new': price},
+                'base_cost': {'old': None, 'new': cost},
+                'qty_on_hand': {'old': 0, 'new': on_hand},
+            },
+            reason='New catalog product created',
+            actor=performed_by,
+        )
         connection.commit()
         return {'ok': True, 'product_id': new_pid, 'message': f"Product #{new_pid} created."}
     except sqlite3.Error as e:
@@ -1140,7 +1155,7 @@ def create_product(
             connection.close()
 
 
-def update_product_details(product_id, product_name=None, sub_type=None, unit=None, units_per_pallet=None, allowed_units=None):
+def update_product_details(product_id, product_name=None, sub_type=None, unit=None, units_per_pallet=None, allowed_units=None, performed_by=None):
     """Update non-pricing product metadata and keep bin unit capacities synchronized."""
     try:
         pid = int(product_id)
@@ -1187,6 +1202,19 @@ def update_product_details(product_id, product_name=None, sub_type=None, unit=No
                 WHERE product_id = ?
             """, (new_pallet, pid))
 
+        diff = {}
+        for col, old_v, new_v in (
+            ('product_name', prod['product_name'], new_name),
+            ('sub_type', prod['sub_type'], new_sub),
+            ('unit', prod['unit'], new_unit),
+            ('units_per_pallet', int(prod['units_per_pallet'] or 0), new_pallet),
+            ('allowed_units', prod['allowed_units'], new_allowed),
+        ):
+            if old_v != new_v:
+                diff[col] = {'old': old_v, 'new': new_v}
+        if diff:
+            auditing.log_audit_event(cursor, 'PRODUCT', pid, 'PRODUCT_UPDATE', changes=diff, actor=performed_by)
+
         connection.commit()
         return {'ok': True, 'message': f"Product #{pid} updated."}
     except sqlite3.Error as e:
@@ -1198,7 +1226,7 @@ def update_product_details(product_id, product_name=None, sub_type=None, unit=No
             connection.close()
 
 
-def set_product_pricing(product_id, unit_price=None, base_cost=None):
+def set_product_pricing(product_id, unit_price=None, base_cost=None, performed_by=None, reason=None):
     """Update selling price and/or wholesale base cost without altering historical invoices."""
     try:
         pid = int(product_id)
@@ -1218,8 +1246,10 @@ def set_product_pricing(product_id, unit_price=None, base_cost=None):
             return {'ok': False, 'message': f"Product #{pid} not found."}
 
         try:
-            new_price = float(prod['unit_price'] if unit_price is None else unit_price)
-            new_cost = float(prod['base_cost'] if base_cost is None else base_cost)
+            old_price = float(prod['unit_price'] or 0.0)
+            old_cost = float(prod['base_cost'] or 0.0)
+            new_price = float(old_price if unit_price is None else unit_price)
+            new_cost = float(old_cost if base_cost is None else base_cost)
         except (TypeError, ValueError):
             return {'ok': False, 'message': 'Price and cost must be numeric.'}
 
@@ -1230,6 +1260,16 @@ def set_product_pricing(product_id, unit_price=None, base_cost=None):
             "UPDATE products SET unit_price = ?, base_cost = ? WHERE product_id = ?",
             (new_price, new_cost, pid),
         )
+        diff = {}
+        if round(old_price, 2) != round(new_price, 2):
+            diff['unit_price'] = {'old': round(old_price, 2), 'new': round(new_price, 2)}
+        if round(old_cost, 2) != round(new_cost, 2):
+            diff['base_cost'] = {'old': round(old_cost, 2), 'new': round(new_cost, 2)}
+        if diff:
+            auditing.log_audit_event(
+                cursor, 'PRICING', pid, 'PRICE_UPDATE',
+                changes=diff, reason=reason, actor=performed_by,
+            )
         connection.commit()
         return {'ok': True, 'unit_price': new_price, 'base_cost': new_cost, 'message': f"Pricing updated for #{pid}."}
     except sqlite3.Error as e:
@@ -1241,7 +1281,7 @@ def set_product_pricing(product_id, unit_price=None, base_cost=None):
             connection.close()
 
 
-def delete_product_by_id(product_id):
+def delete_product_by_id(product_id, performed_by=None):
     """Delete an unreferenced product while enforcing order, PO, and audit safeguards."""
     try:
         pid = int(product_id)
@@ -1271,6 +1311,11 @@ def delete_product_by_id(product_id):
 
         cursor.execute("DELETE FROM inventory_status WHERE product_id = ?", (pid,))
         cursor.execute("DELETE FROM products WHERE product_id = ?", (pid,))
+        auditing.log_audit_event(
+            cursor, 'PRODUCT', pid, 'PRODUCT_DELETE',
+            changes={'product_name': {'old': prod[0], 'new': None}, 'sub_type': {'old': prod[1], 'new': None}},
+            actor=performed_by,
+        )
         connection.commit()
         return {'ok': True, 'message': f"Product #{pid} deleted."}
     except sqlite3.Error as e:

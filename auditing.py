@@ -15,12 +15,141 @@ persistent multi-SKU Cycle Count Books (`cycle_count_books`, `cycle_count_items`
       interactive Auditing CLI submenu (`auditing_menu`).
 """
 
+import json
 import math
 import random
 import sqlite3
 from datetime import datetime
 import auth
 import database
+
+VALID_AUDIT_ENTITY_TYPES = ('INVENTORY', 'PRICING', 'PRODUCT', 'CUSTOMER', 'USER')
+
+
+def _sanitize_audit_changes(changes):
+    """Redact any password or secret values before persisting change diffs to `audit_logs`."""
+    if not isinstance(changes, dict):
+        return {}
+    safe = {}
+    for key, val in changes.items():
+        k_str = str(key)
+        if 'password' in k_str.lower() or 'secret' in k_str.lower():
+            safe[k_str] = {'old': '[REDACTED]', 'new': '[UPDATED]'}
+        elif isinstance(val, dict) and ('old' in val or 'new' in val):
+            safe[k_str] = {'old': val.get('old'), 'new': val.get('new')}
+        else:
+            safe[k_str] = {'old': None, 'new': val}
+    return safe
+
+
+def log_audit_event(
+    cursor,
+    entity_type,
+    entity_id,
+    action,
+    changes=None,
+    reason=None,
+    actor=None,
+    actor_role=None,
+):
+    """
+    Append an immutable database change record to `audit_logs`.
+
+    Must run on the caller's open `cursor` so audit logging commits or rolls
+    back atomically alongside the underlying mutation.
+    """
+    created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    resolved_actor = (actor or auth.get_current_username() or 'system').strip()
+    active_user = auth.get_current_user()
+    if actor_role is not None:
+        resolved_role = str(actor_role).upper()
+    elif active_user and str(active_user.get('username', '')).lower() == resolved_actor.lower():
+        resolved_role = str(active_user.get('role', '')).upper()
+    else:
+        resolved_role = None
+
+    reason_clean = str(reason).strip() if reason is not None and str(reason).strip() else None
+    safe_changes = _sanitize_audit_changes(changes)
+    cursor.execute("""
+        INSERT INTO audit_logs (
+            created_at, actor, actor_role, entity_type, entity_id,
+            action, reason, changes_json
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+        created_at,
+        resolved_actor,
+        resolved_role,
+        str(entity_type).upper(),
+        str(entity_id),
+        str(action).upper(),
+        reason_clean,
+        json.dumps(safe_changes),
+    ))
+
+
+def get_audit_logs(
+    entity_type=None,
+    actor=None,
+    entity_id=None,
+    action=None,
+    search=None,
+    limit=150,
+):
+    """Query `audit_logs` newest-first with optional filters and parsed `changes` dicts."""
+    try:
+        safe_limit = max(1, min(500, int(limit or 150)))
+    except (TypeError, ValueError):
+        safe_limit = 150
+
+    connection = None
+    try:
+        connection = database.get_connection(row_factory=True)
+        cursor = connection.cursor()
+        clauses = []
+        params = []
+
+        if entity_type and str(entity_type).strip().upper() != 'ALL':
+            clauses.append("UPPER(entity_type) = ?")
+            params.append(str(entity_type).strip().upper())
+        if actor and str(actor).strip():
+            clauses.append("LOWER(actor) = LOWER(?)")
+            params.append(str(actor).strip())
+        if entity_id is not None and str(entity_id).strip():
+            clauses.append("entity_id = ?")
+            params.append(str(entity_id).strip())
+        if action and str(action).strip():
+            clauses.append("UPPER(action) = ?")
+            params.append(str(action).strip().upper())
+        if search and str(search).strip():
+            like = f"%{str(search).strip().lower()}%"
+            clauses.append(
+                "(LOWER(actor) LIKE ? OR LOWER(entity_id) LIKE ? OR LOWER(action) LIKE ? "
+                "OR LOWER(COALESCE(reason, '')) LIKE ? OR LOWER(changes_json) LIKE ?)"
+            )
+            params.extend([like, like, like, like, like])
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(safe_limit)
+        cursor.execute(
+            f"SELECT * FROM audit_logs {where_sql} ORDER BY log_id DESC LIMIT ?",
+            tuple(params),
+        )
+        rows = []
+        for r in cursor.fetchall():
+            item = dict(r)
+            try:
+                item['changes'] = json.loads(item.get('changes_json') or '{}')
+            except (TypeError, ValueError):
+                item['changes'] = {}
+            rows.append(item)
+        return rows
+    except sqlite3.Error as e:
+        print(f"Database Error:\n{e}")
+        return []
+    finally:
+        if connection:
+            connection.close()
 
 
 def _geo_sort_key(row):
@@ -813,6 +942,17 @@ def execute_cycle_count_book(book_id=None):
                     reference_id=f"BOOK-{target_id}",
                     notes=f"Cycle count book '{book['book_name']}'",
                 )
+                log_audit_event(
+                    cursor,
+                    'INVENTORY',
+                    line['product_id'],
+                    'BOOK_STOCK_ADJUST',
+                    changes={
+                        'quantity_on_hand': {'old': live_on_hand, 'new': raw_qty},
+                        'delta': {'old': 0, 'new': variance},
+                    },
+                    reason=f"Cycle count book '{book['book_name']}' (#{target_id})",
+                )
                 print(f"  [ADJUSTED] Variance: {variance:+d} units (${variance * landed_cost:+,.2f}).")
             else:
                 exact_this_run += 1
@@ -1266,6 +1406,18 @@ def record_book_counts(book_id, counts, performed_by=None):
                     reference_id=f"BOOK-{target_id}",
                     notes=f"Cycle count book '{book['book_name']}'",
                     performed_by=performed_by,
+                )
+                log_audit_event(
+                    cursor,
+                    'INVENTORY',
+                    pid,
+                    'BOOK_STOCK_ADJUST',
+                    changes={
+                        'quantity_on_hand': {'old': live_on_hand, 'new': qty},
+                        'delta': {'old': 0, 'new': variance},
+                    },
+                    reason=f"Cycle count book '{book['book_name']}' (#{target_id})",
+                    actor=performed_by,
                 )
             else:
                 exact += 1

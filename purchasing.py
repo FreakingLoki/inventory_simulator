@@ -1106,7 +1106,7 @@ def purchasing_menu():
 # PURE JSON-SERIALIZABLE SERVICE LAYER (ZERO CLI I/O)
 # =============================================================================
 
-def set_reorder_point(product_id, new_rop):
+def set_reorder_point(product_id, new_rop, performed_by=None):
     """Update `inventory_status.reorder_point` for one SKU."""
     try:
         pid = int(product_id)
@@ -1122,10 +1122,18 @@ def set_reorder_point(product_id, new_rop):
     try:
         connection = database.get_connection()
         cursor = connection.cursor()
-        cursor.execute("SELECT 1 FROM inventory_status WHERE product_id = ?", (pid,))
-        if not cursor.fetchone():
+        cursor.execute("SELECT reorder_point FROM inventory_status WHERE product_id = ?", (pid,))
+        row = cursor.fetchone()
+        if not row:
             return {'ok': False, 'message': f"Product #{pid} not found."}
+        old_rop = int(row[0] if row[0] is not None else 20)
         cursor.execute("UPDATE inventory_status SET reorder_point = ? WHERE product_id = ?", (rop, pid))
+        if old_rop != rop:
+            auditing.log_audit_event(
+                cursor, 'INVENTORY', pid, 'ROP_UPDATE',
+                changes={'reorder_point': {'old': old_rop, 'new': rop}},
+                actor=performed_by,
+            )
         connection.commit()
         return {'ok': True, 'product_id': pid, 'reorder_point': rop, 'message': f"Reorder point updated to {rop}."}
     except sqlite3.Error as e:
@@ -1457,6 +1465,7 @@ def upsert_product_vendor(
     vendor_sku=None,
     is_preferred=False,
     notes=None,
+    performed_by=None,
 ):
     """Add or update an approved supplier entry for a product in `product_vendors`."""
     try:
@@ -1497,6 +1506,11 @@ def upsert_product_vendor(
         if pref_flag == 1:
             cursor.execute("UPDATE product_vendors SET is_preferred = 0 WHERE product_id = ?", (pid,))
 
+        cursor.execute(
+            "SELECT vendor_cost, lead_time_days, is_preferred FROM product_vendors WHERE product_id = ? AND brand_id = ?",
+            (pid, bid),
+        )
+        prev_pv = cursor.fetchone()
         cursor.execute("""
             INSERT INTO product_vendors (
                 product_id, brand_id, vendor_sku, vendor_cost, lead_time_days, is_preferred, notes
@@ -1509,6 +1523,16 @@ def upsert_product_vendor(
                 is_preferred = excluded.is_preferred,
                 notes = excluded.notes
         """, (pid, bid, sku_clean, cost, lead, pref_flag, notes_clean))
+        auditing.log_audit_event(
+            cursor, 'PRICING', pid, 'VENDOR_COST_UPDATE',
+            changes={
+                'vendor': {'old': brand_row[0], 'new': brand_row[0]},
+                'vendor_cost': {'old': float(prev_pv[0]) if prev_pv else None, 'new': cost},
+                'lead_time_days': {'old': int(prev_pv[1]) if prev_pv else None, 'new': lead},
+                'is_preferred': {'old': int(prev_pv[2]) if prev_pv else None, 'new': pref_flag},
+            },
+            actor=performed_by,
+        )
         connection.commit()
         return {
             'ok': True,
@@ -1525,7 +1549,7 @@ def upsert_product_vendor(
             connection.close()
 
 
-def remove_product_vendor(product_id, brand_id):
+def remove_product_vendor(product_id, brand_id, performed_by=None):
     """Remove an explicit approved supplier mapping from `product_vendors`."""
     try:
         if isinstance(product_id, bool) or isinstance(brand_id, bool):
@@ -1545,6 +1569,11 @@ def remove_product_vendor(product_id, brand_id):
         )
         if cursor.rowcount == 0:
             return {'ok': False, 'message': f"No explicit supplier link found for Product #{pid} and Brand #{bid}."}
+        auditing.log_audit_event(
+            cursor, 'PRICING', pid, 'VENDOR_LINK_REMOVE',
+            changes={'brand_id': {'old': bid, 'new': None}},
+            actor=performed_by,
+        )
         connection.commit()
         return {'ok': True, 'message': f"Removed supplier Brand #{bid} link from Product #{pid}."}
     except sqlite3.Error as e:

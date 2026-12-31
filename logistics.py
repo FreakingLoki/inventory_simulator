@@ -344,6 +344,17 @@ def cycle_count():
                     reference_id="MANUAL",
                     notes="Manual single-item cycle count",
                 )
+                auditing.log_audit_event(
+                    cursor,
+                    'INVENTORY',
+                    product_id,
+                    'STOCK_ADJUST',
+                    changes={
+                        'quantity_on_hand': {'old': current_stock, 'new': new_stock},
+                        'delta': {'old': 0, 'new': new_stock - current_stock},
+                    },
+                    reason="Manual single-item cycle count",
+                )
                 connection.commit()
                 print(f"[SUCCESS] Inventory adjusted by {new_stock - current_stock} units. New total: {new_stock}")
             else:
@@ -382,8 +393,8 @@ def get_stock_summary(product_id):
     }
 
 
-def adjust_stock_cycle_count(product_id, new_stock, performed_by=None, notes=None):
-    """Reconcile a single SKU's physical count and log a `CYCLE_COUNT` transaction."""
+def adjust_stock_cycle_count(product_id, new_stock, performed_by=None, notes=None, reason=None):
+    """Reconcile a single SKU's physical count; requires a change reason when stock changes."""
     try:
         pid = int(product_id)
         if isinstance(new_stock, bool):
@@ -393,6 +404,8 @@ def adjust_stock_cycle_count(product_id, new_stock, performed_by=None, notes=Non
         return {'ok': False, 'message': 'Product ID and physical count must be whole numbers.'}
     if target < 0:
         return {'ok': False, 'message': 'Physical count cannot be negative.'}
+
+    resolved_reason = str(reason if reason is not None else (notes or '')).strip()
 
     connection = None
     try:
@@ -409,6 +422,11 @@ def adjust_stock_cycle_count(product_id, new_stock, performed_by=None, notes=Non
         delta = target - current
         below_alloc = target < allocated
         if delta != 0:
+            if len(resolved_reason) < 3:
+                return {
+                    'ok': False,
+                    'message': 'A change reason (at least 3 characters) is required when adjusting on-hand inventory.',
+                }
             cursor.execute("UPDATE inventory_status SET quantity_on_hand = ? WHERE product_id = ?", (target, pid))
             auditing.log_inventory_transaction(
                 cursor,
@@ -418,8 +436,20 @@ def adjust_stock_cycle_count(product_id, new_stock, performed_by=None, notes=Non
                 current,
                 target,
                 reference_id='MANUAL',
-                notes=notes or 'Manual single-item cycle count',
+                notes=resolved_reason,
                 performed_by=performed_by,
+            )
+            auditing.log_audit_event(
+                cursor,
+                'INVENTORY',
+                pid,
+                'STOCK_ADJUST',
+                changes={
+                    'quantity_on_hand': {'old': current, 'new': target},
+                    'delta': {'old': 0, 'new': delta},
+                },
+                reason=resolved_reason,
+                actor=performed_by,
             )
             connection.commit()
         return {

@@ -10,6 +10,7 @@ import re
 import secrets
 import sqlite3
 from datetime import datetime
+import auditing
 import auth
 import database
 
@@ -477,6 +478,7 @@ def create_customer(
     email=None,
     billing_terms='Net 30',
     crm_notes=None,
+    performed_by=None,
 ):
     """Validate and create a new unique customer account starting at #1001."""
     clean_name = (customer_name or '').strip()
@@ -523,6 +525,15 @@ def create_customer(
             )
             VALUES (?, ?, ?, 0.0, ?, ?, ?, ?, ?, ?)
         """, (new_acct, clean_name, limit, contact_clean, phone_clean, fax_clean, email_clean, terms_clean, notes_clean))
+        auditing.log_audit_event(
+            cursor, 'CUSTOMER', new_acct, 'CUSTOMER_CREATE',
+            changes={
+                'customer_name': {'old': None, 'new': clean_name},
+                'credit_limit': {'old': None, 'new': limit},
+                'billing_terms': {'old': None, 'new': terms_clean},
+            },
+            actor=performed_by,
+        )
         connection.commit()
         return {
             'ok': True,
@@ -599,8 +610,17 @@ def apply_customer_payment(
             "UPDATE customers SET unpaid_balance = unpaid_balance - ?, last_payment_date = ? WHERE account_number = ?",
             (amount, payment_date, acct),
         )
-        connection.commit()
         new_balance = round(float(cust['unpaid_balance'] or 0.0) - amount, 2)
+        auditing.log_audit_event(
+            cursor, 'CUSTOMER', acct, 'PAYMENT_RECORDED',
+            changes={
+                'unpaid_balance': {'old': round(float(cust['unpaid_balance'] or 0.0), 2), 'new': new_balance},
+                'payment_amount': {'old': None, 'new': round(amount, 2)},
+                'payment_method': {'old': None, 'new': summary},
+            },
+            actor=actor,
+        )
+        connection.commit()
         return {
             'ok': True,
             'account_number': acct,
@@ -646,7 +666,7 @@ def get_customer_payments(account_number):
             connection.close()
 
 
-def set_customer_credit_limit(account_number, new_limit):
+def set_customer_credit_limit(account_number, new_limit, performed_by=None, reason=None):
     """Update a registered customer's approved credit limit."""
     try:
         acct = int(account_number)
@@ -660,11 +680,19 @@ def set_customer_credit_limit(account_number, new_limit):
     try:
         connection = database.get_connection()
         cursor = connection.cursor()
-        cursor.execute("SELECT customer_name FROM customers WHERE account_number = ?", (acct,))
+        cursor.execute("SELECT customer_name, credit_limit FROM customers WHERE account_number = ?", (acct,))
         row = cursor.fetchone()
         if not row:
             return {'ok': False, 'message': f"Customer #{acct} not found."}
+        old_limit = round(float(row[1] or 0.0), 2)
         cursor.execute("UPDATE customers SET credit_limit = ? WHERE account_number = ?", (limit, acct))
+        if old_limit != round(limit, 2):
+            auditing.log_audit_event(
+                cursor, 'CUSTOMER', acct, 'CREDIT_LIMIT_UPDATE',
+                changes={'credit_limit': {'old': old_limit, 'new': round(limit, 2)}},
+                reason=reason,
+                actor=performed_by,
+            )
         connection.commit()
         return {'ok': True, 'account_number': acct, 'credit_limit': limit, 'message': f"Credit limit updated for {row[0]}."}
     except sqlite3.Error as e:
@@ -770,6 +798,7 @@ def update_customer_crm_profile(
     email=None,
     billing_terms=None,
     crm_notes=None,
+    performed_by=None,
 ):
     """Update a customer's CRM contact details, billing terms, or internal notes."""
     try:
@@ -826,8 +855,9 @@ def update_customer_crm_profile(
     try:
         connection = database.get_connection(row_factory=True)
         cursor = connection.cursor()
-        cursor.execute("SELECT account_number FROM customers WHERE account_number = ?", (acct,))
-        if not cursor.fetchone():
+        cursor.execute("SELECT * FROM customers WHERE account_number = ?", (acct,))
+        before_row = cursor.fetchone()
+        if not before_row:
             return {'ok': False, 'customer': None, 'message': f"Customer #{acct} not found."}
 
         if customer_name is not None:
@@ -840,10 +870,19 @@ def update_customer_crm_profile(
 
         params.append(acct)
         cursor.execute(f"UPDATE customers SET {', '.join(updates)} WHERE account_number = ?", tuple(params))
-        connection.commit()
-
         cursor.execute("SELECT * FROM customers WHERE account_number = ?", (acct,))
         updated = dict(cursor.fetchone())
+        before_dict = dict(before_row)
+        diff = {}
+        for col in ('customer_name', 'primary_contact_name', 'phone', 'fax', 'email', 'billing_terms', 'crm_notes'):
+            if before_dict.get(col) != updated.get(col):
+                diff[col] = {'old': before_dict.get(col), 'new': updated.get(col)}
+        if diff:
+            auditing.log_audit_event(
+                cursor, 'CUSTOMER', acct, 'CUSTOMER_CRM_UPDATE',
+                changes=diff, actor=performed_by,
+            )
+        connection.commit()
         updated['available_credit'] = round(
             max(0.0, float(updated['credit_limit'] or 0.0) - float(updated['unpaid_balance'] or 0.0)), 2
         )
@@ -908,6 +947,7 @@ def add_customer_address(
     street_line2=None,
     delivery_instructions=None,
     is_default=False,
+    performed_by=None,
 ):
     """Create a billing or delivery address and enforce a single default per type."""
     try:
@@ -969,11 +1009,15 @@ def add_customer_address(
             cleaned['city'], cleaned['state'], cleaned['postal_code'], instr_clean, default_flag,
         ))
         new_id = int(cursor.lastrowid)
-        connection.commit()
-
         cursor.execute("SELECT * FROM customer_addresses WHERE address_id = ?", (new_id,))
         addr = dict(cursor.fetchone())
         addr['formatted'] = _format_address_line(addr)
+        auditing.log_audit_event(
+            cursor, 'CUSTOMER', acct, 'CUSTOMER_ADDRESS_ADD',
+            changes={'address_type': {'old': None, 'new': atype}, 'address': {'old': None, 'new': addr['formatted']}},
+            actor=performed_by,
+        )
+        connection.commit()
         return {'ok': True, 'address_id': new_id, 'address': addr, 'message': f"Added {atype.lower()} address '{cleaned['label']}'."}
     except sqlite3.Error as e:
         if connection:
@@ -997,6 +1041,7 @@ def update_customer_address(
     postal_code=None,
     delivery_instructions=None,
     is_default=None,
+    performed_by=None,
 ):
     """Update an existing customer address and keep per-type default flags consistent."""
     try:
@@ -1060,11 +1105,19 @@ def update_customer_address(
             f"UPDATE customer_addresses SET {', '.join(updates)} WHERE address_id = ? AND account_number = ?",
             tuple(params),
         )
-        connection.commit()
-
         cursor.execute("SELECT * FROM customer_addresses WHERE address_id = ?", (addr_id,))
         addr = dict(cursor.fetchone())
         addr['formatted'] = _format_address_line(addr)
+        auditing.log_audit_event(
+            cursor, 'CUSTOMER', acct, 'CUSTOMER_ADDRESS_UPDATE',
+            changes={
+                'address_id': {'old': addr_id, 'new': addr_id},
+                'label': {'old': existing['label'], 'new': addr['label']},
+                'is_default': {'old': int(existing['is_default'] or 0), 'new': int(addr['is_default'] or 0)},
+            },
+            actor=performed_by,
+        )
+        connection.commit()
         return {'ok': True, 'address': addr, 'message': f"Updated address '{addr['label']}'."}
     except sqlite3.Error as e:
         if connection:
@@ -1075,7 +1128,7 @@ def update_customer_address(
             connection.close()
 
 
-def delete_customer_address(account_number, address_id):
+def delete_customer_address(account_number, address_id, performed_by=None):
     """Delete a customer address and promote a sibling address if it was the default."""
     try:
         if isinstance(account_number, bool) or isinstance(address_id, bool):
@@ -1112,6 +1165,11 @@ def delete_customer_address(account_number, address_id):
             nxt = cursor.fetchone()
             if nxt:
                 cursor.execute("UPDATE customer_addresses SET is_default = 1 WHERE address_id = ?", (nxt['address_id'],))
+        auditing.log_audit_event(
+            cursor, 'CUSTOMER', acct, 'CUSTOMER_ADDRESS_DELETE',
+            changes={'address_id': {'old': addr_id, 'new': None}, 'address_type': {'old': atype, 'new': None}},
+            actor=performed_by,
+        )
         connection.commit()
         return {'ok': True, 'message': f"Deleted address #{addr_id}."}
     except sqlite3.Error as e:
@@ -1164,6 +1222,7 @@ def add_customer_payment_method(
     exp_year=None,
     billing_name=None,
     is_default=False,
+    performed_by=None,
 ):
     """
     Store a strictly tokenized payment method placeholder (PCI-DSS / NACHA safe).
@@ -1250,11 +1309,19 @@ def add_customer_payment_method(
             norm_exp_m, norm_exp_y, billing_clean, default_flag, created_at,
         ))
         new_id = int(cursor.lastrowid)
-        connection.commit()
-
         cursor.execute("SELECT * FROM customer_payment_methods WHERE method_id = ?", (new_id,))
         method = dict(cursor.fetchone())
         method['display_label'] = _format_payment_method_label(method)
+        auditing.log_audit_event(
+            cursor, 'CUSTOMER', acct, 'PAYMENT_METHOD_ADD',
+            changes={
+                'method_type': {'old': None, 'new': mtype},
+                'display_label': {'old': None, 'new': method['display_label']},
+                'processor_token': {'old': None, 'new': tok_clean},
+            },
+            actor=performed_by,
+        )
+        connection.commit()
         return {
             'ok': True,
             'method_id': new_id,
@@ -1270,7 +1337,7 @@ def add_customer_payment_method(
             connection.close()
 
 
-def set_default_customer_payment_method(account_number, method_id):
+def set_default_customer_payment_method(account_number, method_id, performed_by=None):
     """Mark one tokenized payment method as the default for `account_number`."""
     try:
         if isinstance(account_number, bool) or isinstance(method_id, bool):
@@ -1293,6 +1360,11 @@ def set_default_customer_payment_method(account_number, method_id):
 
         cursor.execute("UPDATE customer_payment_methods SET is_default = 0 WHERE account_number = ?", (acct,))
         cursor.execute("UPDATE customer_payment_methods SET is_default = 1 WHERE method_id = ? AND account_number = ?", (mid, acct))
+        auditing.log_audit_event(
+            cursor, 'CUSTOMER', acct, 'PAYMENT_METHOD_DEFAULT',
+            changes={'default_method_id': {'old': None, 'new': mid}},
+            actor=performed_by,
+        )
         connection.commit()
         return {'ok': True, 'message': f"Payment method #{mid} set as default."}
     except sqlite3.Error as e:
@@ -1304,7 +1376,7 @@ def set_default_customer_payment_method(account_number, method_id):
             connection.close()
 
 
-def delete_customer_payment_method(account_number, method_id):
+def delete_customer_payment_method(account_number, method_id, performed_by=None):
     """Revoke a tokenized payment method and promote the earliest remaining one if needed."""
     try:
         if isinstance(account_number, bool) or isinstance(method_id, bool):
@@ -1339,6 +1411,11 @@ def delete_customer_payment_method(account_number, method_id):
             nxt = cursor.fetchone()
             if nxt:
                 cursor.execute("UPDATE customer_payment_methods SET is_default = 1 WHERE method_id = ?", (nxt['method_id'],))
+        auditing.log_audit_event(
+            cursor, 'CUSTOMER', acct, 'PAYMENT_METHOD_REVOKE',
+            changes={'method_id': {'old': mid, 'new': None}},
+            actor=performed_by,
+        )
         connection.commit()
         return {'ok': True, 'message': f"Removed tokenized payment method #{mid}."}
     except sqlite3.Error as e:
