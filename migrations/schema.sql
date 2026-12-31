@@ -328,3 +328,20 @@ CREATE TABLE users (
     theme_preference TEXT NOT NULL DEFAULT 'light',
     color_vision_mode TEXT NOT NULL DEFAULT 'default'
 );
+
+-- -----------------------------------------------------------------------------
+-- 10. Database Change Audit Trail (Management Investigation Log)
+-- Immutable log capturing who changed what (old -> new diffs) and why across
+-- inventory, pricing, product, customer, and user records.
+-- -----------------------------------------------------------------------------
+CREATE TABLE audit_logs (
+    log_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    actor_role TEXT,
+    entity_type TEXT NOT NULL,           -- 'INVENTORY', 'PRICING', 'PRODUCT', 'CUSTOMER', 'USER'
+    entity_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    reason TEXT,
+    changes_json TEXT NOT NULL
+);

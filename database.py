@@ -113,6 +113,10 @@ REQUIRED_TABLES_AND_COLUMNS = {
         'password_hash', 'is_active', 'created_at',
         'theme_preference', 'color_vision_mode',
     ),
+    'audit_logs': (
+        'log_id', 'created_at', 'actor', 'actor_role',
+        'entity_type', 'entity_id', 'action', 'reason', 'changes_json',
+    ),
 }
 
 
@@ -403,6 +407,21 @@ def ensure_schema_updates(connection):
         existing = {row[1] for row in cursor.fetchall()}
         if col_name not in existing:
             cursor.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def};")
+
+    # 9. Ensure immutable database change audit log table exists
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS audit_logs (
+            log_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT NOT NULL,
+            actor TEXT NOT NULL,
+            actor_role TEXT,
+            entity_type TEXT NOT NULL,
+            entity_id TEXT NOT NULL,
+            action TEXT NOT NULL,
+            reason TEXT,
+            changes_json TEXT NOT NULL
+        );
+    """)
 
     connection.commit()
 

@@ -310,6 +310,18 @@ def mock_db():
             color_vision_mode TEXT NOT NULL DEFAULT 'default'
         );
 
+        CREATE TABLE audit_logs (
+            log_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT NOT NULL,
+            actor TEXT NOT NULL,
+            actor_role TEXT,
+            entity_type TEXT NOT NULL,
+            entity_id TEXT NOT NULL,
+            action TEXT NOT NULL,
+            reason TEXT,
+            changes_json TEXT NOT NULL
+        );
+
         -- Seed baseline hierarchy and Hero product (#100001) used across unit tests
         INSERT INTO brands (brand_id, brand_name) VALUES (1, 'Vertex Premium');
         INSERT INTO categories (category_id, category_name) VALUES (1, 'Siding');
