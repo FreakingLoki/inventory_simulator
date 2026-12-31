@@ -181,9 +181,11 @@ def test_quotes_orders_logistics_purchasing_and_auditing_services(mock_db):
     assert placed['ok'] is True and placed['invoice_number'] == 1001
     assert orders.get_invoice_data(1001)[0]['created_by'] == 'sales_api'
 
-    # Logistics service
+    # Logistics service: missing reason blocked when stock changes
     assert logistics.get_stock_summary(100001)['available'] == 77
-    cc = logistics.adjust_stock_cycle_count(100001, 5, performed_by='inv_api')
+    assert logistics.adjust_stock_cycle_count(100001, 5, performed_by='inv_api')['ok'] is False
+    assert logistics.adjust_stock_cycle_count(100001, 5, performed_by='inv_api', reason='   ')['ok'] is False
+    cc = logistics.adjust_stock_cycle_count(100001, 5, performed_by='inv_api', reason='Physical floor recount')
     assert cc['ok'] is True and cc['below_allocated_warning'] is True
     assert logistics.adjust_stock_cycle_count(100001, -1)['ok'] is False
     rec = logistics.receive_sku_stock(100001, 20, freight_bill=100.0, performed_by='dock_api')
@@ -303,7 +305,7 @@ def test_phase1_services_handle_db_errors(monkeypatch, failing_db_factory):
     assert _fail(lambda: warehouse.assign_product_to_location(100001, 'A-1'))[1].rollback_calls == 1
     assert _fail(lambda: warehouse.unassign_product_from_location(100001, 'A-1'))[1].rollback_calls == 1
 
-    assert _fail(lambda: logistics.adjust_stock_cycle_count(100001, 5))[1].rollback_calls == 1
+    assert _fail(lambda: logistics.adjust_stock_cycle_count(100001, 5, reason='Physical recount'))[1].rollback_calls == 1
     assert _fail(lambda: logistics.receive_sku_stock(100001, 5))[1].rollback_calls == 1
     assert _fail(lambda: quotes.get_contrasting_colors(100001))[0]['found'] is False
     assert _fail(lambda: quotes.build_quote_package(100001, mode=4, hero_qty=1))[0]['ok'] is False

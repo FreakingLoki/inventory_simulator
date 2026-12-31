@@ -194,6 +194,14 @@ Projection with `>100%` overflow alerts), Auditing (Manager-gated period KPIs, B
 Customers & AR (search/risk filters, Payment History with masked method summaries & Finance Manager KPIs), **Customer
 Service** (360° CRM profiles, delivery/billing addresses, PCI/NACHA-safe tokenized payment vault & activity history), and
 Users & Roles / Team & Account (self-service password changes & manager team resets).
+- **Database Change Audit Trail (`audit_logs`) & Mandatory Stock Adjustment Reasons:** Every mutation across
+  **inventory**, **pricing**, **products**, **customers/CRM/credit limits**, and **users/roles/passwords** logs an
+  immutable `old → new` JSON diff stamped with operator username and role (passwords/secrets automatically redacted).
+  Manual on-hand stock adjustments require a reason (≥ 3 chars), and the **Change Audit Log** tab is restricted to
+  Department Managers and `ADMIN` (`CHANGE_LOG_VIEW`).
+- **On-Hover Column & KPI Tooltips:** Accessible, theme-aware `?` tooltips explain domain abbreviations and formulas
+  (e.g., `Pos / ROP`, `Landed Cost`, `Suggest`, `Urgency`, `Rec / Ord`, `AP`, `Utilization`, `Processor Token`) across
+  every web table and KPI card.
 - **Display Themes & Color Vision Accessibility:** Per-user **Light**, **Dark**, and **High-Contrast** (WCAG AAA)
 themes composable with **Deuteranopia**, **Protanopia**, **Tritanopia**, and **Achromatopsia** palettes, reinforced
 with non-hue border patterns and hatched SVG chart bars, persisted in SQLite (`PATCH /api/auth/preferences`).
@@ -208,7 +216,7 @@ Python 3.10+ using the standard library (`sqlite3`, `csv`, `abc`, `datetime`, `h
 dependencies in runtime or seeding scripts.
 
 ### Data Model
-The project relies on a 3NF relational layout with 22 core operational tables (+ 2 persistent rulebook tables):
+The project relies on a 3NF relational layout with 23 core operational tables (+ 2 persistent rulebook tables):
 - **Lookup Tables (`brands`, `categories`, `sub_categories`):** Independent structures defining hierarchies so
 categories can exist without products.
 - **`products`:** The core catalog containing static descriptions (`id`, `brand_id`, `sub_category_id`, `name`,
@@ -231,9 +239,9 @@ the relational source of truth for inbound stock and ETAs.
 with vendor-specific SKU codes, negotiated costs, lead times, and preferred-supplier flags driving replenishment routing.
 - **`expense_purchase_orders` & `expense_po_items`:** Non-inventory / supplies POs (`PENDING_APPROVAL` → `APPROVED` →
 `RECEIVED`/`OPEN_AP` → `PAID`) decoupled from merchandise inventory so consumables never alter sellable stock or bin capacity.
-- **`inventory_transactions`, `cycle_count_books` & `cycle_count_items`:** The immutable stock movement audit ledger and
-persisted multi-SKU Cycle Count Books tracking strategy metadata, blind-mode configuration, counted variances, and
-landed-cost shrinkage snapshots.
+- **`inventory_transactions`, `cycle_count_books`, `cycle_count_items` & `audit_logs`:** The immutable stock movement
+ledger, persisted multi-SKU Cycle Count Books (strategy, blind mode, shrinkage snapshots), and management-only database
+change audit trail capturing field-level `old → new` diffs, operators, roles, and mandatory stock adjustment reasons.
 - **`users`:** Salted PBKDF2-HMAC-SHA256 user credentials, active flags, and RBAC roles (`ADMIN`, `SALES`, `SELECTOR`,
 `INVENTORY_CONTROL`, `FINANCE`) linked to operator attribution columns (`created_by`, `recorded_by`, `performed_by`).
 
@@ -244,13 +252,13 @@ The `data/requirements.csv` and `data/category_rules.csv` serve as initial seed 
 All runtime modules open SQLite connections through `database.get_connection()`, which anchors the database path to the
 project root and enables `PRAGMA foreign_keys = ON` on every connection. Before launching the menu loop, `check_setup()`
 verifies Python runtime compatibility (`>= 3.10`), reports virtual environment status, confirms required operational
-CSV rulebooks (`data/requirements.csv` and `data/category_rules.csv`) exist, checks that all 24 core 3NF and rulebook
+CSV rulebooks (`data/requirements.csv` and `data/category_rules.csv`) exist, checks that all 25 core 3NF and rulebook
 tables plus their required columns are present via `PRAGMA table_info`, and runs `PRAGMA integrity_check` and
 `PRAGMA foreign_key_check`. If any structural or referential problem is detected, `check_setup()` returns `False` so the
 application exits safely after warning the user.
 
 ### Automated Testing
-The application employs a comprehensive unit and API integration testing suite built with `pytest` (**183 passing tests
+The application employs a comprehensive unit and API integration testing suite built with `pytest` (**185 passing tests
 achieving 96% statement coverage** across all **15 core modules + `web/`**, with `.coveragerc` excluding the standard
 `if __name__ == "__main__":` CLI guard). To protect the integrity of live data, tests route calls from
 `database.get_connection()` through an isolated, in-memory SQLite database initialized via a shared `conftest.py`
@@ -341,7 +349,7 @@ As the application moved toward a browser interface, modules such as `catalog.py
 transactions. Duplicating queries inside FastAPI routes would have created immediate drift between the CLI and web app.
 Instead, I extracted pure, JSON-serializable service functions with explicit actor parameters (`created_by`, `performed_by`,
 `recorded_by`) across every core module while leaving existing CLI menus as thin wrappers—preserving 100% backward
-compatibility across all 183 automated tests.
+compatibility across all 185 automated tests.
 
 ### Server-Side RBAC, Token Revocation & Blind Count Masking Over HTTP
 Moving an internal WMS to a REST API introduces risks that do not exist in a single-user terminal session. Deactivated

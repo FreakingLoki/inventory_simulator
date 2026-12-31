@@ -83,7 +83,7 @@ def test_ensure_schema_updates_upgrades_legacy_db_idempotently(tmp_path):
         'product_vendors', 'expense_purchase_orders', 'expense_po_items',
         'customer_addresses', 'customer_payment_methods',
         'inventory_transactions', 'cycle_count_books', 'cycle_count_items',
-        'requirements', 'rules', 'users',
+        'requirements', 'rules', 'users', 'audit_logs',
     }.issubset(tables)
 
     pay_cols = {row[1] for row in cursor.execute("PRAGMA table_info(payments);")}

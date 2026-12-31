@@ -472,3 +472,62 @@ def test_auditing_db_error_rollbacks(monkeypatch, failing_db_factory, capsys):
     assert "Cycle count rolled back." in out
 
 
+def test_change_audit_trail_logging_redaction_and_filters(mock_db, monkeypatch, failing_db_factory):
+    """Verify `audit_logs` captures inventory, pricing, customer, and user mutations with secret redaction."""
+    import auth
+    import catalog
+    import customers
+    import database
+    import logistics
+
+    # Direct helper redaction & malformed JSON resilience
+    conn = database.get_connection()
+    cur = conn.cursor()
+    auditing.log_audit_event(
+        cur, 'USER', 'sec_test', 'SECRET_CHECK',
+        changes={'password_hash': {'old': 'raw1', 'new': 'raw2'}, 'api_secret': 'topsecret', 'note': 'ok'},
+        reason='Verify redaction',
+        actor='tester',
+        actor_role='ADMIN',
+    )
+    cur.execute(
+        "INSERT INTO audit_logs (created_at, actor, entity_type, entity_id, action, changes_json) VALUES (?, ?, ?, ?, ?, ?)",
+        ('2026-12-01 00:00:00', 'corrupt', 'USER', 'bad', 'BROKEN', '{not-json'),
+    )
+    conn.commit()
+    conn.close()
+
+    sec_logs = auditing.get_audit_logs(entity_type='USER', actor='tester', entity_id='sec_test', action='SECRET_CHECK')
+    assert len(sec_logs) == 1
+    assert sec_logs[0]['changes']['password_hash'] == {'old': '[REDACTED]', 'new': '[UPDATED]'}
+    assert sec_logs[0]['changes']['api_secret'] == {'old': '[REDACTED]', 'new': '[UPDATED]'}
+    assert sec_logs[0]['changes']['note'] == {'old': None, 'new': 'ok'}
+    assert auditing.get_audit_logs(actor='corrupt')[0]['changes'] == {}
+
+    # Real domain mutations
+    assert logistics.adjust_stock_cycle_count(100001, 85, performed_by='inv_rep', reason='Damaged: 2 cracked panels')['ok'] is True
+    assert catalog.set_product_pricing(100001, unit_price=275.0, performed_by='sales_mgr', reason='Q1 price update')['ok'] is True
+    cust = customers.create_customer('Audit Builders', 10000, performed_by='cs_rep')
+    acct = cust['customer']['account_number']
+    assert customers.update_customer_crm_profile(acct, phone='614-555-9999', performed_by='cs_rep')['ok'] is True
+    assert customers.set_customer_credit_limit(acct, 20000, performed_by='fin_mgr', reason='Good payment history')['ok'] is True
+    assert auth.create_user('audit_u', 'Audit User', 'SALES', 'pw1234', performed_by='admin') is not None
+    assert auth.update_user_role('audit_u', 'CUSTOMER_SERVICE', performed_by='admin') is True
+    assert auth.set_user_active('audit_u', False, performed_by='admin') is True
+    assert auth.change_password('audit_u', 'newpw99', performed_by='admin') is True
+
+    assert len(auditing.get_audit_logs(entity_type='INVENTORY', search='cracked')) == 1
+    assert len(auditing.get_audit_logs(entity_type='PRICING', entity_id='100001')) == 1
+    cust_logs = auditing.get_audit_logs(entity_type='CUSTOMER', entity_id=str(acct))
+    assert {l['action'] for l in cust_logs} >= {'CUSTOMER_CREATE', 'CUSTOMER_CRM_UPDATE', 'CREDIT_LIMIT_UPDATE'}
+    pw_logs = auditing.get_audit_logs(entity_type='USER', action='USER_PASSWORD_CHANGE', entity_id='audit_u')
+    assert len(pw_logs) == 1
+    assert pw_logs[0]['changes']['password']['old'] == '[REDACTED]'
+
+    # DB failure fallback returns []
+    bad_conn = failing_db_factory()
+    monkeypatch.setattr(database, 'get_connection', lambda row_factory=False: bad_conn)
+    assert auditing.get_audit_logs() == []
+    assert bad_conn.closed is True
+
+

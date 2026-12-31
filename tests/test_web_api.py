@@ -187,7 +187,11 @@ def test_end_to_end_api_workflows_and_blind_audit_masking(mock_db):
         'lines': [{'product_id': pid, 'quantity': 5}], 'freight_bill': 25.0
     }).status_code == 200
     assert client.get(f'/api/logistics/stock/{pid}', headers=hdr).json()['quantity_on_hand'] == 11
-    assert client.post(f'/api/logistics/cycle-count/{pid}', headers=hdr, json={'new_stock': 12}).status_code == 200
+    # Mandatory reason required when stock count changes
+    assert client.post(f'/api/logistics/cycle-count/{pid}', headers=hdr, json={'new_stock': 12}).status_code == 400
+    assert client.post(f'/api/logistics/cycle-count/{pid}', headers=hdr, json={
+        'new_stock': 12, 'reason': 'Floor recount adjustment',
+    }).status_code == 200
 
     # 6. Auditing & Blind Count HTTP Masking (MUST NOT leak live_on_hand/expected_qty!)
     bk = client.post('/api/auditing/books', headers=hdr, json={'strategy': 'ZONE', 'building': 'MAIN', 'aisle': 'A', 'blind_mode': True})
@@ -550,3 +554,54 @@ def test_customer_service_crm_api_rbac_and_ship_to_flow(mock_db):
     # Clean up address & token endpoints
     assert client.delete(f'/api/customers/{acct}/payment-methods/{mid}', headers=csrep_hdr).status_code == 200
     assert client.delete(f'/api/customers/{acct}/addresses/{addr_id}', headers=csrep_hdr).status_code == 200
+
+
+def test_change_audit_log_api_rbac_and_tooltip_assets(mock_db):
+    """Verify manager-only /api/auditing/change-log, mandatory stock reason, and tooltip assets."""
+    auth.ensure_default_admin()
+    client = TestClient(app)
+    admin_hdr, _ = _auth_headers(client, 'admin', auth.DEFAULT_ADMIN_PASSWORD)
+
+    for uname, role in (
+        ('ic_staff2', 'INVENTORY_CONTROL'),
+        ('ic_mgr2', 'INVENTORY_MANAGER'),
+        ('sales2', 'SALES'),
+    ):
+        assert client.post('/api/users', headers=admin_hdr, json={
+            'username': uname, 'full_name': uname, 'role': role, 'password': 'password1',
+        }).status_code == 201
+
+    ic_hdr, _ = _auth_headers(client, 'ic_staff2', 'password1')
+    im_hdr, _ = _auth_headers(client, 'ic_mgr2', 'password1')
+    s_hdr, _ = _auth_headers(client, 'sales2', 'password1')
+
+    # Staff cannot view management Change Audit Log
+    assert client.get('/api/auditing/change-log', headers=ic_hdr).status_code == 403
+    assert client.get('/api/auditing/change-log', headers=s_hdr).status_code == 403
+
+    # Manual stock adjustment without reason fails with 400; with reason logs to audit_logs
+    assert client.post('/api/logistics/cycle-count/100001', headers=ic_hdr, json={'new_stock': 80}).status_code == 400
+    assert client.post('/api/logistics/cycle-count/100001', headers=ic_hdr, json={
+        'new_stock': 80, 'reason': 'Damaged: 7 warped panels',
+    }).status_code == 200
+
+    # Pricing update with reason logs to audit_logs
+    assert client.patch('/api/catalog/products/100001/pricing', headers=im_hdr, json={
+        'unit_price': 265.0, 'reason': 'Supplier surcharge',
+    }).status_code == 200
+
+    log_resp = client.get('/api/auditing/change-log?entity_type=INVENTORY', headers=im_hdr)
+    assert log_resp.status_code == 200
+    inv_logs = log_resp.json()['items']
+    assert any(l['actor'] == 'ic_staff2' and 'warped panels' in (l['reason'] or '') for l in inv_logs)
+
+    price_logs = client.get('/api/auditing/change-log?entity_type=PRICING', headers=admin_hdr).json()['items']
+    assert any(l['actor'] == 'ic_mgr2' and l['action'] == 'PRICE_UPDATE' for l in price_logs)
+
+    # Static assets include floating tooltip engine & Pos / ROP explainer
+    js = client.get('/static/app.js').text
+    css = client.get('/static/styles.css').text
+    assert 'initTooltips' in js
+    assert 'data-tip=' in js
+    assert 'Pos / ROP' in js
+    assert '.wms-tooltip' in css
