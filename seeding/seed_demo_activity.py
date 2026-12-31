@@ -309,6 +309,74 @@ def _seed_crm_profiles_demo(cursor):
         )
 
 
+def _seed_audit_logs_demo(cursor, ref):
+    """Idempotently populate realistic Change Audit Trail entries for management investigation."""
+    import json
+
+    cursor.execute("SELECT COUNT(*) FROM audit_logs")
+    if int(cursor.fetchone()[0]) > 0:
+        return
+
+    demo_entries = [
+        (
+            f"{_iso_days_ago(1, ref)} 14:22:10", 'inv_staff', 'INVENTORY_CONTROL',
+            'INVENTORY', '100001', 'STOCK_ADJUST',
+            'Damaged / Broken: 3 panels cracked during forklift unload',
+            {'quantity_on_hand': {'old': 90, 'new': 87}, 'delta': {'old': 0, 'new': -3}},
+        ),
+        (
+            f"{_iso_days_ago(2, ref)} 10:15:04", 'sales_mgr', 'SALES_MANAGER',
+            'PRICING', '100001', 'PRICE_UPDATE',
+            'Q1 supplier raw material increase pass-through',
+            {'unit_price': {'old': 245.0, 'new': 252.0}},
+        ),
+        (
+            f"{_iso_days_ago(4, ref)} 16:40:28", 'inv_mgr', 'INVENTORY_MANAGER',
+            'INVENTORY', '100001', 'ROP_UPDATE',
+            'Raised safety buffer ahead of spring roofing/siding rush',
+            {'reorder_point': {'old': 20, 'new': 35}},
+        ),
+        (
+            f"{_iso_days_ago(5, ref)} 09:05:51", 'fin_mgr', 'FINANCE_MANAGER',
+            'CUSTOMER', '1001', 'CREDIT_LIMIT_UPDATE',
+            'Approved credit line increase after 12 months on-time payments',
+            {'credit_limit': {'old': 25000.0, 'new': 35000.0}},
+        ),
+        (
+            f"{_iso_days_ago(6, ref)} 13:18:33", 'cs_rep', 'CUSTOMER_SERVICE',
+            'CUSTOMER', '1002', 'CUSTOMER_CRM_UPDATE',
+            'Updated primary AP contact and billing terms',
+            {'billing_terms': {'old': 'Net 30', 'new': 'Net 15'}},
+        ),
+        (
+            f"{_iso_days_ago(8, ref)} 11:30:19", 'inv_mgr', 'INVENTORY_MANAGER',
+            'PRICING', '100001', 'VENDOR_COST_UPDATE',
+            'Negotiated alternate contract cost reduction',
+            {'vendor_cost': {'old': 150.0, 'new': 141.0}, 'lead_time_days': {'old': 14, 'new': 7}},
+        ),
+        (
+            f"{_iso_days_ago(11, ref)} 08:45:00", 'admin', 'ADMIN',
+            'USER', 'cs_rep', 'USER_CREATE',
+            'Onboarded new Customer Service associate',
+            {'username': {'old': None, 'new': 'cs_rep'}, 'role': {'old': None, 'new': 'CUSTOMER_SERVICE'}},
+        ),
+        (
+            f"{_iso_days_ago(14, ref)} 15:12:44", 'admin', 'ADMIN',
+            'USER', 'sales_rep', 'USER_PASSWORD_CHANGE',
+            'Scheduled quarterly operator password reset',
+            {'password': {'old': '[REDACTED]', 'new': '[UPDATED]'}},
+        ),
+    ]
+    for ts, actor, role, etype, eid, action, reason, changes in demo_entries:
+        cursor.execute("""
+            INSERT INTO audit_logs (
+                created_at, actor, actor_role, entity_type, entity_id,
+                action, reason, changes_json
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (ts, actor, role, etype, eid, action, reason, json.dumps(changes)))
+
+
 def seed_demo_data(as_of_date=None):
     """Populate rich multi-period demo users, customers, orders, POs, and audits idempotently."""
     database.initialize_local_database()
@@ -331,6 +399,7 @@ def seed_demo_data(as_of_date=None):
         if cursor.fetchone()[0] > 0:
             _seed_multi_vendor_and_expense_demo(cursor, ref)
             _seed_crm_profiles_demo(cursor)
+            _seed_audit_logs_demo(cursor, ref)
             conn.commit()
             print(f"Demo activity already present (added {users_added} new user(s)).")
             return {'already_seeded': True, 'users_added': users_added}
@@ -550,6 +619,7 @@ def seed_demo_data(as_of_date=None):
 
         _seed_multi_vendor_and_expense_demo(cursor, ref)
         _seed_crm_profiles_demo(cursor)
+        _seed_audit_logs_demo(cursor, ref)
         conn.commit()
         print(
             f"[SUCCESS] Seeded demo activity: {users_added} new user(s), {len(acct_ids)} customers, "

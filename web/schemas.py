@@ -79,6 +79,7 @@ class UpdateProductRequest(BaseModel):
 class UpdatePricingRequest(BaseModel):
     unit_price: Optional[float] = None
     base_cost: Optional[float] = None
+    reason: Optional[str] = None
 
 
 class UpsertKitRuleRequest(BaseModel):
@@ -192,6 +193,7 @@ class RecordPaymentRequest(BaseModel):
 
 class UpdateCreditLimitRequest(BaseModel):
     credit_limit: float
+    reason: Optional[str] = None
 
 
 # --- Purchasing ---
@@ -293,6 +295,7 @@ class RemovePutawayRequest(BaseModel):
 class CycleCountRequest(BaseModel):
     new_stock: int
     notes: Optional[str] = None
+    reason: Optional[str] = None
 
 
 class ReceiveSkuRequest(BaseModel):

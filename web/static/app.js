@@ -55,7 +55,7 @@
     { id: 'catalog', label: 'Catalog & Kits', subtitle: 'Products, manager-gated pricing, counts & BOM rules', perms: ['CATALOG_VIEW'] },
     { id: 'purchasing', label: 'Purchasing', subtitle: 'Multi-supplier sourcing, inventory POs & non-inventory expense POs', perms: ['PURCHASING', 'PURCHASING_VIEW', 'EXPENSE_PO_MANAGE', 'EXPENSE_PO_APPROVE'] },
     { id: 'warehouse', label: 'Warehouse Bins', subtitle: 'Capacity projection, bin search & putaway slotting', perms: ['WAREHOUSE_MANAGE', 'CATALOG_VIEW'] },
-    { id: 'auditing', label: 'Auditing', subtitle: 'Cycle count books, blind counts & stock ledger', perms: ['AUDITING'] },
+    { id: 'auditing', label: 'Auditing', subtitle: 'Cycle count books, stock ledger & database change audit trail', perms: ['AUDITING', 'CHANGE_LOG_VIEW'] },
     { id: 'customers', label: 'Customers & AR', subtitle: 'Searchable accounts, credit limits & payment ledger', perms: ['CUSTOMER_VIEW'] },
     { id: 'crm', label: 'Customer Service', subtitle: '360° CRM profiles, delivery/billing addresses & tokenized payment vault', perms: ['CRM_VIEW', 'CUSTOMER_VIEW'] },
     { id: 'users', label: 'Users & Roles', subtitle: 'Account security, team password resets & RBAC', perms: ['*ANY*'] },
@@ -72,6 +72,56 @@
     return '$0.00';
   };
   const num = (v) => Number(v || 0).toLocaleString('en-US');
+  const tip = (label, text) => `<span class="has-tip" tabindex="0" data-tip="${esc(text)}">${esc(label)}<span class="tip-icon" aria-hidden="true">?</span></span>`;
+
+  function initTooltips() {
+    const el = $('#wms-tooltip');
+    if (!el) return;
+    let activeTarget = null;
+    const position = (target) => {
+      const rect = target.getBoundingClientRect();
+      el.classList.remove('hidden');
+      const tw = el.offsetWidth;
+      const th = el.offsetHeight;
+      let top = rect.bottom + 8;
+      if (top + th > window.innerHeight - 10) top = Math.max(8, rect.top - th - 8);
+      let left = rect.left + rect.width / 2 - tw / 2;
+      left = Math.max(8, Math.min(left, window.innerWidth - tw - 8));
+      el.style.top = `${top}px`;
+      el.style.left = `${left}px`;
+    };
+    const show = (target) => {
+      const text = target?.getAttribute('data-tip');
+      if (!text) return;
+      activeTarget = target;
+      el.textContent = text;
+      position(target);
+    };
+    const hide = (target) => {
+      if (!target || target === activeTarget) {
+        activeTarget = null;
+        el.classList.add('hidden');
+      }
+    };
+    document.addEventListener('mouseover', (e) => {
+      const t = e.target.closest?.('[data-tip]');
+      if (t) show(t);
+    });
+    document.addEventListener('mouseout', (e) => {
+      const t = e.target.closest?.('[data-tip]');
+      if (t && !t.contains(e.relatedTarget)) hide(t);
+    });
+    document.addEventListener('focusin', (e) => {
+      const t = e.target.closest?.('[data-tip]');
+      if (t) show(t);
+    });
+    document.addEventListener('focusout', (e) => {
+      const t = e.target.closest?.('[data-tip]');
+      if (t) hide(t);
+    });
+    window.addEventListener('scroll', () => { if (activeTarget) hide(); }, true);
+  }
+  initTooltips();
 
   function hasPerm(perm) {
     if (!state.user) return false;
@@ -544,22 +594,22 @@
           <div class="kpi-sub">${kpis.total_orders} orders ${yoy ? yoyChip(yoy.revenue_delta_pct) : `&middot; AOV ${money(kpis.average_order_value)}`}</div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-label">Gross Profit</div>
+          <div class="kpi-label">${tip('Gross Profit', 'Revenue minus locked-in landed COGS (wholesale base cost plus freight at sale).')}</div>
           <div class="kpi-value">${money(kpis.gross_profit)}</div>
           <div class="kpi-sub">${kpis.gross_margin_pct.toFixed(1)}% margin ${yoy ? yoyChip(yoy.profit_delta_pct) : 'on landed COGS'}</div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-label">Inventory Asset Value</div>
+          <div class="kpi-label">${tip('Inventory Asset Value', 'Current on-hand units valued at wholesale base cost plus average inbound freight.')}</div>
           <div class="kpi-value">${money(kpis.inventory_asset_value)}</div>
           <div class="kpi-sub">${num(kpis.total_units_on_hand)} units &middot; ${kpis.low_stock_skus} low stock</div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-label">Order Fill Rate</div>
+          <div class="kpi-label">${tip('Order Fill Rate', 'Share of open allocated orders that have enough physical on-hand stock to ship right now.')}</div>
           <div class="kpi-value">${kpis.order_fill_rate_pct.toFixed(1)}%</div>
           <div class="kpi-sub">${kpis.ready_to_ship_orders} ready &middot; ${kpis.awaiting_stock_orders} awaiting stock</div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-label">Accounts Receivable</div>
+          <div class="kpi-label">${tip('Accounts Receivable', 'Total unpaid balance owed by registered credit customers across open invoices.')}</div>
           <div class="kpi-value">${money(kpis.total_receivables)}</div>
           <div class="kpi-sub">${kpis.credit_utilization_pct.toFixed(1)}% of ${money(kpis.total_credit_extended)} limit</div>
         </div>
@@ -1043,7 +1093,7 @@
           <span id="ord-count" class="muted sm"></span>
         </div>
         <div class="table-wrap"><table id="ord-table">
-          <thead><tr><th>INV #</th><th>Date</th><th>Status</th><th>Customer</th><th class="text-right">Total</th><th></th></tr></thead>
+          <thead><tr><th>${tip('INV #', 'Unique sequential invoice / order number.')}</th><th>Date</th><th>Status</th><th>Customer</th><th class="text-right">Total</th><th></th></tr></thead>
           <tbody></tbody>
         </table></div>
       </div>`;
@@ -1087,7 +1137,7 @@
       <div class="card">
         <div class="card-header"><h3 class="card-title">Open Allocated Orders (${rows.length})</h3></div>
         <div class="table-wrap"><table>
-          <thead><tr><th>INV #</th><th>Target Date</th><th>Customer</th><th class="text-right">Items</th><th class="text-right">Total</th><th>Readiness</th><th>Actions</th></tr></thead>
+          <thead><tr><th>${tip('INV #', 'Unique invoice number awaiting warehouse picking and truck loading.')}</th><th>Target Date</th><th>Customer</th><th class="text-right">Items</th><th class="text-right">Total</th><th>${tip('Readiness', 'READY TO SHIP means every line has enough physical stock on hand; AWAITING STOCK is waiting on incoming POs.')}</th><th>Actions</th></tr></thead>
           <tbody>${rows.length ? rows.map((r) => `
             <tr>
               <td><strong>#${r.invoice_number}</strong></td>
@@ -1111,7 +1161,7 @@
           <div class="mb-2 sm muted">Customer: <strong>${esc(data.header.customer_name)}</strong> | Target Date: ${esc(data.header.order_date)}${data.header.customer_phone ? ` | Phone: ${esc(data.header.customer_phone)}` : ''}</div>
           ${data.header.ship_to_address ? `<div class="alert alert-info"><strong>Ship To:</strong> ${esc(data.header.ship_to_address)}</div>` : ''}
           <table>
-            <thead><tr><th>Bin Barcode</th><th>SKU</th><th>Item</th><th class="text-right">Pick Qty</th><th>Check</th></tr></thead>
+            <thead><tr><th>${tip('Bin Barcode', 'Unique physical rack coordinate (Building-Floor-Room-Aisle-Rack-Level) sorted in walking order.')}</th><th>SKU</th><th>Item</th><th class="text-right">${tip('Pick Qty', 'Exact quantity to pull from warehouse racks for this invoice.')}</th><th>Check</th></tr></thead>
             <tbody>${data.lines.map((l) => `
               <tr>
                 <td><code>${esc(l.barcode || '[UNSLOTTED]')}</code></td>
@@ -1166,7 +1216,7 @@
           <div class="card">
             <div class="card-header"><h3 class="card-title">Accessory BOM Ratios</h3></div>
             <div class="table-wrap"><table>
-              <thead><tr><th>Category</th><th>Required Accessory</th><th class="text-right">Multiplier</th>${canEdit ? '<th></th>' : ''}</tr></thead>
+              <thead><tr><th>Category</th><th>Required Accessory</th><th class="text-right">${tip('Multiplier', 'Units of this accessory automatically added per 1 main/hero unit in Standard BOM Kit quotes.')}</th>${canEdit ? '<th></th>' : ''}</tr></thead>
               <tbody>${data.kit_rules.map((r) => `
                 <tr><td>${esc(r.category)}</td><td>${esc(r.required_accessory)}</td><td class="text-right">${Number(r.quantity_multiplier).toFixed(2)}</td>
                 ${canEdit ? `<td><button class="btn btn-outline btn-sm" data-delkit="${esc(r.category)}||${esc(r.required_accessory)}">Delete</button></td>` : ''}</tr>`).join('') || '<tr><td colspan="4" class="muted">No rules configured.</td></tr>'}</tbody>
@@ -1183,7 +1233,7 @@
           <div class="card">
             <h3 class="card-title mb-1">Matching Policies &amp; Estimators</h3>
             <table>
-              <thead><tr><th>Category</th><th>Policy</th><th>Site Estimator</th></tr></thead>
+              <thead><tr><th>Category</th><th>${tip('Policy', 'Required = accessories must match main item color/spec; Optional = allows contrast; Ignore = universal.')}</th><th>${tip('Site Estimator', 'Indicates whether a Mode 2 measurement-based calculator is registered for this category.')}</th></tr></thead>
               <tbody>${Object.entries(data.matching_rules).map(([cat, pol]) => `
                 <tr><td>${esc(cat)}</td><td>${statusBadge(pol)}</td><td>${data.estimators.includes(cat) ? statusBadge('ACTIVE') : '<span class="muted">BOM/Custom</span>'}</td></tr>`).join('')}</tbody>
             </table>
@@ -1235,7 +1285,7 @@
             <span id="cat-meta" class="muted sm"></span>
           </div>
           <div class="table-wrap"><table id="cat-table">
-            <thead><tr><th>SKU</th><th>Category</th><th>Brand</th><th>Product</th><th class="text-right">Price</th><th class="text-right">Landed Cost</th><th class="text-right">OnHand / Avail / Incom</th><th>Actions</th></tr></thead>
+            <thead><tr><th>${tip('SKU', 'Unique catalog Stock Keeping Unit identifier.')}</th><th>Category</th><th>Brand</th><th>Product</th><th class="text-right">Price</th><th class="text-right">${tip('Landed Cost', 'Wholesale base cost plus moving-average inbound freight cost per unit.')}</th><th class="text-right">${tip('OnHand / Avail / Incom', 'On-Hand = physical floor stock; Available = On-Hand minus Allocated orders; Incoming = units on open/partial POs.')}</th><th>Actions</th></tr></thead>
             <tbody></tbody>
           </table></div>
           <div id="cat-pager" class="flex-between mt-2"></div>
@@ -1305,13 +1355,14 @@
                   <div class="form-group"><label>Unit Price ($)</label><input name="unit_price" type="number" step="0.01" min="0" value="${p.unit_price}" required /></div>
                   <div class="form-group"><label>Base Cost ($)</label><input name="base_cost" type="number" step="0.01" min="0" value="${p.base_cost}" required /></div>
                 </div>
+                <div class="form-group"><label>Reason for Change (logged in Change Audit Trail)</label><input name="reason" placeholder="e.g. Supplier cost increase, promo adjustment" /></div>
                 <button class="btn btn-primary" type="submit">Update Pricing</button>
               </form>`);
             $('#price-form').onsubmit = async (e) => {
               e.preventDefault();
               const fd = new FormData(e.target);
               try {
-                await api(`/api/catalog/products/${p.product_id}/pricing`, { method: 'PATCH', body: JSON.stringify({ unit_price: Number(fd.get('unit_price')), base_cost: Number(fd.get('base_cost')) }) });
+                await api(`/api/catalog/products/${p.product_id}/pricing`, { method: 'PATCH', body: JSON.stringify({ unit_price: Number(fd.get('unit_price')), base_cost: Number(fd.get('base_cost')), reason: fd.get('reason') || null }) });
                 closeModal(); toast('Pricing updated.'); renderCatalog();
               } catch (err) { toast(err.message, 'error'); }
             };
@@ -1350,14 +1401,25 @@
               <div class="sm muted mb-1">System On-Hand: ${p.quantity_on_hand} | Allocated: ${p.quantity_allocated}</div>
               <form id="cc-form">
                 <div class="form-group"><label>Physical Count</label><input name="new_stock" type="number" min="0" value="${p.quantity_on_hand}" required /></div>
-                <div class="form-group"><label>Notes</label><input name="notes" placeholder="Reason / note" /></div>
+                <div class="form-group"><label>Reason Category</label>
+                  <select name="reason_cat" required>
+                    <option value="Physical Recount">Physical Recount</option>
+                    <option value="Damaged / Broken">Damaged / Broken</option>
+                    <option value="Found Stock / Mis-pick">Found Stock / Mis-pick</option>
+                    <option value="Shrinkage / Missing">Shrinkage / Missing</option>
+                    <option value="Receiving Correction">Receiving Correction</option>
+                    <option value="Other">Other</option>
+                  </select>
+                </div>
+                <div class="form-group"><label>Required Change Explanation <span class="muted sm">(logged for management audit)</span></label><input name="reason" minlength="3" placeholder="Explain why on-hand count is changing..." required /></div>
                 <button class="btn btn-primary" type="submit">Save Count</button>
               </form>`);
             $('#cc-form').onsubmit = async (e) => {
               e.preventDefault();
               const fd = new FormData(e.target);
+              const fullReason = `${fd.get('reason_cat')}: ${String(fd.get('reason') || '').trim()}`;
               try {
-                const res = await api(`/api/logistics/cycle-count/${p.product_id}`, { method: 'POST', body: JSON.stringify({ new_stock: Number(fd.get('new_stock')), notes: fd.get('notes') }) });
+                const res = await api(`/api/logistics/cycle-count/${p.product_id}`, { method: 'POST', body: JSON.stringify({ new_stock: Number(fd.get('new_stock')), reason: fullReason, notes: fullReason }) });
                 closeModal(); toast(res.message, res.below_allocated_warning ? 'info' : 'success'); renderCatalog();
               } catch (err) { toast(err.message, 'error'); }
             };
@@ -1545,7 +1607,7 @@
       const items = await api('/api/purchasing/low-stock');
       $('#view-content').innerHTML = `${tabsHtml}
         <div class="card"><div class="table-wrap"><table>
-          <thead><tr><th>SKU</th><th>Preferred Vendor</th><th>Product</th><th class="text-right">Pos / ROP</th><th class="text-right">Suggest</th><th>Urgency</th><th>Actions</th></tr></thead>
+          <thead><tr><th>${tip('SKU', 'Unique catalog Stock Keeping Unit identifier.')}</th><th>${tip('Preferred Vendor', 'Active supplier that Auto-PO replenishment routes to (uses alternate vendor contract if marked Preferred).')}</th><th>Product</th><th class="text-right">${tip('Pos / ROP', 'Inventory Position (On-Hand − Allocated + Incoming POs) vs. Reorder Point minimum threshold. Flagged when Position drops below ROP.')}</th><th class="text-right">${tip('Suggest', 'Recommended order quantity to replenish stock up to 2× the Reorder Point buffer.')}</th><th>${tip('Urgency', 'BACKORDERED = net stock below 0; OUT OF STOCK = 0 on hand; LOW STOCK = below ROP.')}</th><th>Actions</th></tr></thead>
           <tbody>${items.length ? items.slice(0, 120).map((i) => `
             <tr>
               <td>#${i.product_id}</td>
@@ -1613,7 +1675,7 @@
             </select>
           </div>
           <div class="table-wrap"><table id="epo-table">
-            <thead><tr><th>EPO #</th><th>Vendor</th><th>Dept</th><th>Status</th><th>AP</th><th>ETA</th><th class="text-right">Total</th><th>Actions</th></tr></thead>
+            <thead><tr><th>${tip('EPO #', 'Non-Inventory / Expense Purchase Order number (9001+). Never affects sellable inventory or bin capacity.')}</th><th>Vendor</th><th>${tip('Dept', 'Department requesting the supplies or expense item.')}</th><th>Status</th><th>${tip('AP', 'Accounts Payable state: UNBILLED (not received), OPEN_AP (received & unpaid), PAID (settled).')}</th><th>${tip('ETA', 'Expected delivery date (YYYY-MM-DD).')}</th><th class="text-right">Total</th><th>Actions</th></tr></thead>
             <tbody></tbody>
           </table></div>
         </div>`;
@@ -1716,7 +1778,7 @@
       const pos = await api(`/api/purchasing/pos?status_filter=${filter}`);
       $('#view-content').innerHTML = `${tabsHtml}
         <div class="card"><div class="table-wrap"><table>
-          <thead><tr><th>PO #</th><th>Brand</th><th>Status</th><th>ETA</th><th class="text-right">Rec / Ord</th><th class="text-right">Merch Total</th>${canEdit ? '<th>Actions</th>' : ''}</tr></thead>
+          <thead><tr><th>PO #</th><th>Brand</th><th>Status</th><th>${tip('ETA', 'Expected dock delivery date (YYYY-MM-DD).')}</th><th class="text-right">${tip('Rec / Ord', 'Units received at the dock vs. total units ordered on this PO.')}</th><th class="text-right">${tip('Merch Total', 'Wholesale merchandise subtotal before outside carrier freight charges.')}</th>${canEdit ? '<th>Actions</th>' : ''}</tr></thead>
           <tbody>${pos.length ? pos.map((p) => `
             <tr><td><strong>#${p.po_number}</strong></td><td>${esc(p.brand_name)}</td><td>${statusBadge(p.status)}</td><td>${esc(p.expected_delivery_date)}</td>
             <td class="text-right">${p.total_received}/${p.total_ordered}</td><td class="text-right">${money(p.merchandise_total)}</td>
@@ -1929,12 +1991,12 @@
           </div>` : ''}
         <div class="cap-grid">
           <div class="cap-meter">
-            <div class="flex-between"><strong>Current Bin Occupancy</strong><strong>${cap.bin_occupancy_pct}%</strong></div>
+            <div class="flex-between"><strong>${tip('Current Bin Occupancy', 'Percentage of warehouse rack bins that currently have at least one SKU assigned.')}</strong><strong>${cap.bin_occupancy_pct}%</strong></div>
             <div class="cap-bar"><div class="cap-fill" style="width:${Math.min(100, cap.bin_occupancy_pct)}%;background:${capColor(cap.bin_occupancy_pct)};"></div></div>
             <div class="sm muted">${cap.occupied_bins} of ${cap.total_bins} bins occupied &middot; ${cap.empty_bins} empty (${cap.empty_pick_bins} Pick / ${cap.empty_storage_bins} Storage)</div>
           </div>
           <div class="cap-meter">
-            <div class="flex-between"><strong>Projected Bins (After POs)</strong><strong style="color:${capColor(cap.projected_bin_occupancy_pct)};">${cap.projected_bin_occupancy_pct}%</strong></div>
+            <div class="flex-between"><strong>${tip('Projected Bins (After POs)', 'Estimated bin utilization once open POs due in the selected window arrive (may exceed 100% to warn of overflow).')}</strong><strong style="color:${capColor(cap.projected_bin_occupancy_pct)};">${cap.projected_bin_occupancy_pct}%</strong></div>
             <div class="cap-bar"><div class="cap-fill" style="width:${Math.min(100, cap.projected_bin_occupancy_pct)}%;background:${capColor(cap.projected_bin_occupancy_pct)};"></div></div>
             <div class="sm muted">${cap.projected_occupied_bins} / ${cap.total_bins} bins (+${cap.additional_bins_needed} needed for incoming)</div>
           </div>
@@ -1962,7 +2024,7 @@
           <span id="wh-count" class="muted sm"></span>
         </div>
         <div class="table-wrap"><table id="wh-table">
-          <thead><tr><th>Barcode</th><th>Type</th><th>Zone</th><th class="text-right">Pallets</th><th>Details</th>${canEdit ? '<th></th>' : ''}</tr></thead>
+          <thead><tr><th>Barcode</th><th>Type</th><th>Zone</th><th class="text-right">${tip('Pallets', 'Maximum number of full pallets this rack slot can hold.')}</th><th>Details</th>${canEdit ? '<th></th>' : ''}</tr></thead>
           <tbody></tbody>
         </table></div>
       </div>`;
@@ -2062,28 +2124,36 @@
 
   // --- 8. AUDITING ---
   async function renderAuditing() {
-    $('#topbar-actions').innerHTML = `<button class="btn btn-primary btn-sm" id="au-new-book">+ Generate Book</button>`;
+    const canAudit = hasPerm('AUDITING');
     const canKpi = hasPerm('AUDITING_KPI');
+    const canChangeLog = hasPerm('CHANGE_LOG_VIEW');
+    if (!canAudit && canChangeLog) {
+      state.auditTab = 'changelog';
+    } else if (!['books', 'ledger', 'changelog'].includes(state.auditTab) || (state.auditTab === 'changelog' && !canChangeLog)) {
+      state.auditTab = canAudit ? 'books' : 'changelog';
+    }
+    $('#topbar-actions').innerHTML = canAudit ? `<button class="btn btn-primary btn-sm" id="au-new-book">+ Generate Book</button>` : '';
     const summary = canKpi ? await api(`/api/auditing/summary?period=${state.auditPeriod}`) : null;
     const summaryHtml = summary ? `
       ${renderPeriodBar(state.auditPeriod, 'data-aper', summary.date_range)}
       <div class="kpi-grid">
         <div class="kpi-card"><div class="kpi-label">Cycle Count Books</div><div class="kpi-value">${summary.total_books}</div><div class="kpi-sub">Open: <strong>${summary.open_books}</strong> &middot; Completed: <strong>${summary.completed_books}</strong>${summary.cancelled_books ? ` &middot; Cancelled: ${summary.cancelled_books}` : ''}</div></div>
         <div class="kpi-card"><div class="kpi-label">Accuracy</div><div class="kpi-value">${summary.accuracy_pct.toFixed(1)}%</div><div class="kpi-sub">${summary.exact_matches}/${summary.total_counted} exact ${summary.yoy_comparison ? yoyChip(summary.yoy_comparison.accuracy_delta_pts, ' pts') : ''}</div></div>
-        <div class="kpi-card"><div class="kpi-label">Net Variance</div><div class="kpi-value">${signedMoney(summary.net_variance_dollars)}</div><div class="kpi-sub">Surplus +${summary.surplus_units} (${money(summary.surplus_dollars)}) | Shrink -${summary.shrinkage_units} (-${money(summary.shrinkage_dollars)})</div></div>
-      </div>` : `<div class="alert alert-info">Audit KPIs are visible to <strong>Inventory Managers</strong> and <strong>Admins</strong>.</div>`;
+        <div class="kpi-card"><div class="kpi-label">${tip('Net Variance', 'Surplus dollar value minus shrinkage dollar value across counted SKUs at landed cost.')}</div><div class="kpi-value">${signedMoney(summary.net_variance_dollars)}</div><div class="kpi-sub">Surplus +${summary.surplus_units} (${money(summary.surplus_dollars)}) | Shrink -${summary.shrinkage_units} (-${money(summary.shrinkage_dollars)})</div></div>
+      </div>` : (canAudit ? `<div class="alert alert-info">Audit KPIs are visible to <strong>Inventory Managers</strong> and <strong>Admins</strong>.</div>` : '');
 
     const tabsHtml = `${summaryHtml}
       <div class="tabs">
-        <button class="tab-btn ${state.auditTab === 'books' ? 'active' : ''}" data-atab="books">Cycle Count Books</button>
-        <button class="tab-btn ${state.auditTab === 'ledger' ? 'active' : ''}" data-atab="ledger">Transaction Ledger</button>
+        ${canAudit ? `<button class="tab-btn ${state.auditTab === 'books' ? 'active' : ''}" data-atab="books">Cycle Count Books</button>
+        <button class="tab-btn ${state.auditTab === 'ledger' ? 'active' : ''}" data-atab="ledger">Transaction Ledger</button>` : ''}
+        ${canChangeLog ? `<button class="tab-btn ${state.auditTab === 'changelog' ? 'active' : ''}" data-atab="changelog">Change Audit Log</button>` : ''}
       </div>`;
 
-    if (state.auditTab === 'books') {
+    if (state.auditTab === 'books' && canAudit) {
       const books = await api('/api/auditing/books?status_filter=ALL');
       $('#view-content').innerHTML = `${tabsHtml}
         <div class="card"><div class="table-wrap"><table>
-          <thead><tr><th>Book #</th><th>Title</th><th>Strategy</th><th>Mode</th><th>Progress</th><th>Status</th><th>Actions</th></tr></thead>
+          <thead><tr><th>Book #</th><th>Title</th><th>Strategy</th><th>${tip('Mode', 'BLIND hides expected system quantities from counters to prevent bias; VISIBLE displays them.')}</th><th>Progress</th><th>Status</th><th>Actions</th></tr></thead>
           <tbody>${books.length ? books.map((b) => `
             <tr><td>#${b.book_id}</td><td>${esc(b.book_name)}</td><td>${esc(b.strategy)}</td>
             <td>${b.blind_mode ? '<span class="badge badge-indigo">BLIND</span>' : '<span class="badge badge-slate">VISIBLE</span>'}</td>
@@ -2132,11 +2202,68 @@
           catch (err) { toast(err.message, 'error'); }
         };
       });
-    } else {
+    } else if (state.auditTab === 'changelog' && canChangeLog) {
+      const data = await api('/api/auditing/change-log?limit=200');
+      const items = data.items || [];
+      const types = data.entity_types || ['INVENTORY', 'PRICING', 'PRODUCT', 'CUSTOMER', 'USER'];
+      $('#view-content').innerHTML = `${tabsHtml}
+        <div class="card">
+          <div class="filter-bar">
+            <select id="cl-type">
+              <option value="ALL">All Record Types</option>
+              ${types.map((t) => `<option value="${t}">${t}</option>`).join('')}
+            </select>
+            <input id="cl-search" type="search" placeholder="Search operator, ID, action, reason, or field..." />
+            <button type="button" class="btn btn-outline btn-sm" id="cl-refresh">Refresh</button>
+            <span id="cl-count" class="muted sm"></span>
+          </div>
+          <div class="table-wrap"><table id="cl-table">
+            <thead><tr><th>Timestamp</th><th>Operator</th><th>${tip('Entity', 'Database record category that was modified (Inventory, Pricing, Product, Customer, or User).')}</th><th>Action</th><th>Target</th><th>${tip('Changes', 'Exact field-by-field before → after values recorded atomically with the database change.')}</th><th>${tip('Reason', 'Required explanation for manual stock adjustments and optional justification for other changes.')}</th></tr></thead>
+            <tbody></tbody>
+          </table></div>
+        </div>`;
+
+      const formatDiffs = (changes) => {
+        const entries = Object.entries(changes || {});
+        if (!entries.length) return '<span class="muted sm">—</span>';
+        return `<div class="diff-list">${entries.map(([k, v]) => {
+          const oldVal = (v && typeof v === 'object' && 'old' in v) ? v.old : null;
+          const newVal = (v && typeof v === 'object' && 'new' in v) ? v.new : v;
+          const oStr = oldVal === null || oldVal === undefined ? '∅' : String(oldVal);
+          const nStr = newVal === null || newVal === undefined ? '∅' : String(newVal);
+          return `<span class="diff-pill">${esc(k)}: ${esc(oStr)} &rarr; ${esc(nStr)}</span>`;
+        }).join('')}</div>`;
+      };
+
+      const paintLogs = () => {
+        const t = $('#cl-type').value;
+        const q = $('#cl-search').value.trim().toLowerCase();
+        const filtered = items.filter((r) => {
+          const matchT = t === 'ALL' || r.entity_type === t;
+          const hay = `${r.actor} ${r.actor_role || ''} ${r.entity_type} ${r.entity_id} ${r.action} ${r.reason || ''} ${r.changes_json || ''}`.toLowerCase();
+          return matchT && (!q || hay.includes(q));
+        });
+        $('#cl-count').textContent = `${filtered.length} of ${items.length} event(s)`;
+        $('#cl-table tbody').innerHTML = filtered.length ? filtered.map((r) => `
+          <tr>
+            <td class="sm">${esc(r.created_at)}</td>
+            <td><strong>${esc(r.actor)}</strong>${r.actor_role ? `<div class="sm muted">${esc(r.actor_role)}</div>` : ''}</td>
+            <td><span class="badge badge-indigo">${esc(r.entity_type)}</span></td>
+            <td><span class="badge badge-slate">${esc(r.action)}</span></td>
+            <td><code>${esc(r.entity_id)}</code></td>
+            <td>${formatDiffs(r.changes)}</td>
+            <td class="sm">${esc(r.reason || '—')}</td>
+          </tr>`).join('') : '<tr><td colspan="7" class="muted">No audit log events match your filters.</td></tr>';
+      };
+      paintLogs();
+      $('#cl-type').onchange = paintLogs;
+      $('#cl-search').oninput = paintLogs;
+      $('#cl-refresh').onclick = () => renderAuditing();
+    } else if (canAudit) {
       const txns = await api('/api/auditing/transactions?limit=150');
       $('#view-content').innerHTML = `${tabsHtml}
         <div class="card"><div class="table-wrap"><table>
-          <thead><tr><th>Timestamp</th><th>Type</th><th>SKU</th><th>Product</th><th class="text-right">Delta</th><th>Ref</th><th>By</th></tr></thead>
+          <thead><tr><th>Timestamp</th><th>Type</th><th>SKU</th><th>Product</th><th class="text-right">${tip('Delta', 'Signed unit quantity change (+ for receipts/surpluses, − for shipments/shrinkage).')}</th><th>Ref</th><th>By</th></tr></thead>
           <tbody>${txns.length ? txns.map((t) => `
             <tr><td class="sm">${esc(t.created_at)}</td><td><span class="badge badge-slate">${esc(t.transaction_type)}</span></td><td>#${t.product_id}</td>
             <td>${esc(t.product_name)}</td><td class="text-right"><strong>${t.quantity_delta >= 0 ? '+' : ''}${t.quantity_delta}</strong></td>
@@ -2150,26 +2277,28 @@
     $('#view-content').querySelectorAll('[data-aper]').forEach((b) => {
       b.onclick = () => { state.auditPeriod = b.dataset.aper; renderAuditing(); };
     });
-    $('#au-new-book').onclick = () => {
-      openModal('Generate Cycle Count Book', `
-        <form id="new-bk-form">
-          <div class="form-row">
-            <div class="form-group"><label>Strategy</label><select name="strategy"><option>RANDOM</option><option>ZONE</option><option>ABC</option></select></div>
-            <div class="form-group"><label>Max SKUs</label><input name="count" type="number" min="1" value="10" /></div>
-          </div>
-          <div class="form-group"><label>Book Name (optional)</label><input name="book_name" placeholder="Auto-generated if blank" /></div>
-          <div class="form-group flex"><input name="blind_mode" type="checkbox" checked /> <label style="margin:0;">Blind Count Mode (hide system quantities)</label></div>
-          <button class="btn btn-primary" type="submit">Generate Book</button>
-        </form>`);
-      $('#new-bk-form').onsubmit = async (e) => {
-        e.preventDefault();
-        const fd = new FormData(e.target);
-        try {
-          const res = await api('/api/auditing/books', { method: 'POST', body: JSON.stringify({ strategy: fd.get('strategy'), count: Number(fd.get('count')), book_name: fd.get('book_name') || null, blind_mode: fd.get('blind_mode') === 'on' }) });
-          closeModal(); toast(res.message); renderAuditing();
-        } catch (err) { toast(err.message, 'error'); }
+    if (canAudit && $('#au-new-book')) {
+      $('#au-new-book').onclick = () => {
+        openModal('Generate Cycle Count Book', `
+          <form id="new-bk-form">
+            <div class="form-row">
+              <div class="form-group"><label>Strategy</label><select name="strategy"><option>RANDOM</option><option>ZONE</option><option>ABC</option></select></div>
+              <div class="form-group"><label>Max SKUs</label><input name="count" type="number" min="1" value="10" /></div>
+            </div>
+            <div class="form-group"><label>Book Name (optional)</label><input name="book_name" placeholder="Auto-generated if blank" /></div>
+            <div class="form-group flex"><input name="blind_mode" type="checkbox" checked /> <label style="margin:0;">Blind Count Mode (hide system quantities)</label></div>
+            <button class="btn btn-primary" type="submit">Generate Book</button>
+          </form>`);
+        $('#new-bk-form').onsubmit = async (e) => {
+          e.preventDefault();
+          const fd = new FormData(e.target);
+          try {
+            const res = await api('/api/auditing/books', { method: 'POST', body: JSON.stringify({ strategy: fd.get('strategy'), count: Number(fd.get('count')), book_name: fd.get('book_name') || null, blind_mode: fd.get('blind_mode') === 'on' }) });
+            closeModal(); toast(res.message); renderAuditing();
+          } catch (err) { toast(err.message, 'error'); }
+        };
       };
-    };
+    }
   }
 
   // --- 9. CUSTOMERS & AR ---
@@ -2204,7 +2333,7 @@
           <span id="cust-count" class="muted sm"></span>
         </div>
         <div class="table-wrap"><table id="cust-table">
-          <thead><tr><th>Acct #</th><th>Customer &amp; Contact</th><th class="text-right">Balance</th><th class="text-right">Limit</th><th>Utilization</th><th>Last Payment</th><th>Actions</th></tr></thead>
+          <thead><tr><th>Acct #</th><th>Customer &amp; Contact</th><th class="text-right">Balance</th><th class="text-right">Limit</th><th>${tip('Utilization', 'Unpaid balance as a percentage of approved credit limit (80%+ flagged High Risk).')}</th><th>Last Payment</th><th>Actions</th></tr></thead>
           <tbody></tbody>
         </table></div>
       </div>`;
@@ -2292,12 +2421,14 @@
             openModal(`Update Credit Limit — Acct #${b.dataset.lim}`, `
               <form id="lim-form">
                 <div class="form-group"><label>New Credit Limit ($)</label><input name="limit" type="number" min="0" step="1" required /></div>
+                <div class="form-group"><label>Reason for Change (logged in Change Audit Trail)</label><input name="reason" placeholder="e.g. Annual credit review" /></div>
                 <button class="btn btn-primary" type="submit">Update Limit</button>
               </form>`);
             $('#lim-form').onsubmit = async (e) => {
               e.preventDefault();
+              const fd = new FormData(e.target);
               try {
-                const res = await api(`/api/customers/${b.dataset.lim}/credit-limit`, { method: 'PATCH', body: JSON.stringify({ credit_limit: Number(new FormData(e.target).get('limit')) }) });
+                const res = await api(`/api/customers/${b.dataset.lim}/credit-limit`, { method: 'PATCH', body: JSON.stringify({ credit_limit: Number(fd.get('limit')), reason: fd.get('reason') || null }) });
                 closeModal(); toast(res.message); renderCustomers();
               } catch (err) { toast(err.message, 'error'); }
             };
@@ -2431,7 +2562,7 @@
           Raw credit card PANs and bank account/routing numbers are actively rejected by the API.
         </div>
         <div class="table-wrap"><table>
-          <thead><tr><th>Type</th><th>Brand / Bank</th><th>Last 4</th><th>Processor Token</th><th>Expires</th><th>Status</th>${canVault ? '<th>Actions</th>' : ''}</tr></thead>
+          <thead><tr><th>Type</th><th>Brand / Bank</th><th>Last 4</th><th>${tip('Processor Token', 'Opaque payment processor reference token stored instead of raw card or bank account numbers.')}</th><th>Expires</th><th>Status</th>${canVault ? '<th>Actions</th>' : ''}</tr></thead>
           <tbody>${p.payment_methods.length ? p.payment_methods.map((m) => `
             <tr>
               <td>${statusBadge(m.method_type)}</td>
@@ -2720,7 +2851,7 @@
           </select>
         </div>
         <div class="table-wrap"><table id="usr-table">
-          <thead><tr><th>ID</th><th>Username</th><th>Full Name</th><th>Role</th><th>Status</th><th>Actions</th></tr></thead>
+          <thead><tr><th>ID</th><th>Username</th><th>Full Name</th><th>${tip('Role', 'Assigned RBAC role controlling which pages, KPIs, pricing, and approval controls this operator can access.')}</th><th>Status</th><th>Actions</th></tr></thead>
           <tbody></tbody>
         </table></div>
       </div>` : '';

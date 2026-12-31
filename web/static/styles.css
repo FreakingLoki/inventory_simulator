@@ -52,6 +52,9 @@
   --chart-axis: #cbd5e1;
   --chart-label: #64748b;
   --overlay-bg: rgba(15, 23, 42, 0.55);
+  --tooltip-bg: #0f172a;
+  --tooltip-text: #f8fafc;
+  --tooltip-border: #334155;
   --radius: 10px;
   --shadow: 0 1px 3px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.04);
   --shadow-lg: 0 20px 45px rgba(15, 23, 42, 0.22);
@@ -115,6 +118,9 @@ html[data-theme="dark"] {
   --chart-axis: #475569;
   --chart-label: #cbd5e1;
   --overlay-bg: rgba(2, 6, 23, 0.72);
+  --tooltip-bg: #1e293b;
+  --tooltip-text: #f8fafc;
+  --tooltip-border: #475569;
   --shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
   --shadow-lg: 0 24px 48px rgba(0, 0, 0, 0.65);
 }
@@ -173,6 +179,9 @@ html[data-theme="high-contrast"] {
   --chart-axis: #ffffff;
   --chart-label: #ffffff;
   --overlay-bg: rgba(0, 0, 0, 0.85);
+  --tooltip-bg: #000000;
+  --tooltip-text: #ffffff;
+  --tooltip-border: #ffdd00;
   --shadow: none;
   --shadow-lg: 0 0 0 2px #ffffff;
 }
@@ -797,3 +806,28 @@ tbody tr:hover { background: var(--bg-table-hover); }
   display: flex; flex-direction: column; gap: 10px;
 }
 .preview-bars { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+
+/* On-Hover Floating Tooltips & Audit Diff Pills */
+.has-tip {
+  display: inline-flex; align-items: center; gap: 4px;
+  cursor: help; border-bottom: 1px dotted var(--border-input);
+}
+.has-tip:hover, .has-tip:focus-visible { border-bottom-color: var(--primary); }
+.tip-icon {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 13px; height: 13px; border-radius: 50%; font-size: 9px; font-weight: 800;
+  line-height: 1; background: var(--slate-bg); color: var(--text-muted);
+  border: 1px solid var(--border-input); flex-shrink: 0;
+}
+.wms-tooltip {
+  position: fixed; z-index: 200; max-width: 290px; pointer-events: none;
+  padding: 8px 11px; border-radius: 8px; font-size: 12px; line-height: 1.45;
+  background: var(--tooltip-bg); color: var(--tooltip-text);
+  border: 1px solid var(--tooltip-border); box-shadow: var(--shadow-lg);
+}
+.diff-list { display: flex; flex-wrap: wrap; gap: 4px; }
+.diff-pill {
+  display: inline-block; padding: 2px 7px; border-radius: 6px; font-size: 11.5px;
+  background: var(--slate-bg); color: var(--text-main); border: 1px solid var(--border);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}

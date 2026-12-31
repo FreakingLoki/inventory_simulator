@@ -301,6 +301,7 @@ def api_update_product(
         unit=payload.unit,
         units_per_pallet=payload.units_per_pallet,
         allowed_units=payload.allowed_units,
+        performed_by=user['username'],
     ))
 
 
@@ -311,7 +312,11 @@ def api_update_pricing(
     user: dict = Depends(require_permissions('PRICING_MANAGE')),
 ):
     return _raise_if_failed(catalog.set_product_pricing(
-        product_id, unit_price=payload.unit_price, base_cost=payload.base_cost
+        product_id,
+        unit_price=payload.unit_price,
+        base_cost=payload.base_cost,
+        performed_by=user['username'],
+        reason=payload.reason,
     ))
 
 
@@ -320,7 +325,7 @@ def api_delete_product(
     product_id: int,
     user: dict = Depends(require_permissions('INVENTORY_MANAGE')),
 ):
-    return _raise_if_failed(catalog.delete_product_by_id(product_id))
+    return _raise_if_failed(catalog.delete_product_by_id(product_id, performed_by=user['username']))
 
 
 @app.post('/api/catalog/brands', status_code=201)
@@ -623,6 +628,7 @@ def api_create_customer(
         email=payload.email,
         billing_terms=payload.billing_terms,
         crm_notes=payload.crm_notes,
+        performed_by=user['username'],
     ))
 
 
@@ -657,7 +663,9 @@ def api_update_credit_limit(
     payload: schemas.UpdateCreditLimitRequest,
     user: dict = Depends(require_permissions('FINANCE_MANAGE')),
 ):
-    return _raise_if_failed(customers.set_customer_credit_limit(account_number, payload.credit_limit))
+    return _raise_if_failed(customers.set_customer_credit_limit(
+        account_number, payload.credit_limit, performed_by=user['username'], reason=payload.reason
+    ))
 
 
 @app.get('/api/customers/{account_number}/crm')
@@ -692,6 +700,7 @@ def api_update_customer_crm(
         email=payload.email,
         billing_terms=payload.billing_terms,
         crm_notes=payload.crm_notes,
+        performed_by=user['username'],
     ))
 
 
@@ -724,6 +733,7 @@ def api_add_customer_address(
         street_line2=payload.street_line2,
         delivery_instructions=payload.delivery_instructions,
         is_default=payload.is_default,
+        performed_by=user['username'],
     ))
 
 
@@ -747,6 +757,7 @@ def api_update_customer_address(
         postal_code=payload.postal_code,
         delivery_instructions=payload.delivery_instructions,
         is_default=payload.is_default,
+        performed_by=user['username'],
     ))
 
 
@@ -756,7 +767,7 @@ def api_delete_customer_address(
     address_id: int,
     user: dict = Depends(require_permissions('CRM_MANAGE', 'CUSTOMER_MANAGE')),
 ):
-    return _raise_if_failed(customers.delete_customer_address(account_number, address_id))
+    return _raise_if_failed(customers.delete_customer_address(account_number, address_id, performed_by=user['username']))
 
 
 @app.get('/api/customers/{account_number}/payment-methods')
@@ -785,6 +796,7 @@ def api_add_customer_payment_method(
         exp_year=payload.exp_year,
         billing_name=payload.billing_name,
         is_default=payload.is_default,
+        performed_by=user['username'],
     ))
 
 
@@ -794,7 +806,9 @@ def api_set_default_payment_method(
     method_id: int,
     user: dict = Depends(require_permissions('PAYMENT_METHODS_MANAGE', 'FINANCE_MANAGE')),
 ):
-    return _raise_if_failed(customers.set_default_customer_payment_method(account_number, method_id))
+    return _raise_if_failed(customers.set_default_customer_payment_method(
+        account_number, method_id, performed_by=user['username']
+    ))
 
 
 @app.delete('/api/customers/{account_number}/payment-methods/{method_id}')
@@ -803,7 +817,9 @@ def api_delete_customer_payment_method(
     method_id: int,
     user: dict = Depends(require_permissions('PAYMENT_METHODS_MANAGE', 'FINANCE_MANAGE')),
 ):
-    return _raise_if_failed(customers.delete_customer_payment_method(account_number, method_id))
+    return _raise_if_failed(customers.delete_customer_payment_method(
+        account_number, method_id, performed_by=user['username']
+    ))
 
 
 # =============================================================================
@@ -894,7 +910,9 @@ def api_set_reorder_point(
     payload: schemas.ReorderPointRequest,
     user: dict = Depends(require_permissions('PURCHASING')),
 ):
-    return _raise_if_failed(purchasing.set_reorder_point(product_id, payload.reorder_point))
+    return _raise_if_failed(purchasing.set_reorder_point(
+        product_id, payload.reorder_point, performed_by=user['username']
+    ))
 
 
 @app.get('/api/catalog/products/{product_id}/vendors')
@@ -921,6 +939,7 @@ def api_upsert_product_vendor(
         vendor_sku=payload.vendor_sku,
         is_preferred=payload.is_preferred,
         notes=payload.notes,
+        performed_by=user['username'],
     ))
 
 
@@ -930,7 +949,7 @@ def api_delete_product_vendor(
     brand_id: int,
     user: dict = Depends(require_permissions('PURCHASING', 'INVENTORY_MANAGE')),
 ):
-    return _raise_if_failed(purchasing.remove_product_vendor(product_id, brand_id))
+    return _raise_if_failed(purchasing.remove_product_vendor(product_id, brand_id, performed_by=user['username']))
 
 
 @app.get('/api/purchasing/vendors/{brand_id}/products')
@@ -1135,7 +1154,11 @@ def api_cycle_count(
     user: dict = Depends(require_permissions('INVENTORY_MANAGE', 'AUDITING')),
 ):
     return _raise_if_failed(logistics.adjust_stock_cycle_count(
-        product_id, payload.new_stock, performed_by=user['username'], notes=payload.notes
+        product_id,
+        payload.new_stock,
+        performed_by=user['username'],
+        notes=payload.notes,
+        reason=payload.reason,
     ))
 
 
@@ -1163,6 +1186,29 @@ def api_audit_summary(
         return auditing.get_audit_summary_data(period=period)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get('/api/auditing/change-log')
+def api_audit_change_log(
+    entity_type: Optional[str] = None,
+    actor: Optional[str] = None,
+    entity_id: Optional[str] = None,
+    action: Optional[str] = None,
+    search: Optional[str] = None,
+    limit: int = Query(default=150, ge=1, le=500),
+    user: dict = Depends(require_permissions('CHANGE_LOG_VIEW')),
+):
+    return {
+        'items': auditing.get_audit_logs(
+            entity_type=entity_type,
+            actor=actor,
+            entity_id=entity_id,
+            action=action,
+            search=search,
+            limit=limit,
+        ),
+        'entity_types': list(auditing.VALID_AUDIT_ENTITY_TYPES),
+    }
 
 
 @app.get('/api/auditing/transactions')
@@ -1274,7 +1320,10 @@ def api_create_user(
     payload: schemas.CreateUserRequest,
     user: dict = Depends(require_permissions('USER_MANAGE')),
 ):
-    created = auth.create_user(payload.username, payload.full_name, payload.role, payload.password)
+    created = auth.create_user(
+        payload.username, payload.full_name, payload.role, payload.password,
+        performed_by=user['username'],
+    )
     if not created:
         raise HTTPException(status_code=400, detail='Could not create user. Check username uniqueness, role, and password (>= 4 chars).')
     return {'ok': True, 'user': created}
@@ -1286,7 +1335,7 @@ def api_update_user_role(
     payload: schemas.UpdateUserRoleRequest,
     user: dict = Depends(require_permissions('USER_MANAGE')),
 ):
-    if not auth.update_user_role(username, payload.role):
+    if not auth.update_user_role(username, payload.role, performed_by=user['username']):
         raise HTTPException(status_code=400, detail='Role update failed (invalid user/role or last active ADMIN safeguard).')
     return {'ok': True, 'message': f"Role updated for '{username}'."}
 
@@ -1297,7 +1346,7 @@ def api_update_user_active(
     payload: schemas.UpdateUserActiveRequest,
     user: dict = Depends(require_permissions('USER_MANAGE')),
 ):
-    if not auth.set_user_active(username, payload.is_active):
+    if not auth.set_user_active(username, payload.is_active, performed_by=user['username']):
         raise HTTPException(status_code=400, detail='Status update failed (invalid user or last active ADMIN safeguard).')
     return {'ok': True, 'message': f"Status updated for '{username}'."}
 
@@ -1313,7 +1362,7 @@ def api_change_password(
         raise HTTPException(status_code=404, detail=f"User '{username}' not found.")
     if not auth.can_reset_password_for(user, target):
         raise HTTPException(status_code=403, detail=f"Access denied: cannot reset password for '{username}'.")
-    if not auth.change_password(username, payload.new_password):
+    if not auth.change_password(username, payload.new_password, performed_by=user['username']):
         raise HTTPException(status_code=400, detail='Password change failed (password must be >= 4 chars).')
     return {'ok': True, 'message': f"Password updated for '{username}'."}
 
